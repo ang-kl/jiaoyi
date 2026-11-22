@@ -43,6 +43,7 @@ async fn expiry_is_not_a_cost_veto_but_final_registered_cost_refusal_is_durable(
         kind: "REFUSED_BEFORE_SEND".into(),
         position_id: None,
         order_id: None,
+        order_status: None,
         deal_id: None,
         symbol_id: Some(9),
         side: None,

@@ -223,6 +223,8 @@ pub struct EventRecord {
     pub kind: String,
     pub position_id: Option<i64>,
     pub order_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_status: Option<String>,
     pub deal_id: Option<i64>,
     pub symbol_id: Option<i64>,
     pub side: Option<Side>,
@@ -309,6 +311,9 @@ pub enum Outcome {
     /// An amend the broker answered with an execution event.
     Amended { kind: String },
     Rejected {
+        kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        order_status: Option<String>,
         code: Option<String>,
         description: Option<String>,
     },
@@ -350,6 +355,7 @@ pub fn decode_execution(account_id: i64, m: &ReceivedExecution) -> Option<EventR
         kind: String::new(),
         position_id: None,
         order_id: None,
+        order_status: None,
         deal_id: None,
         symbol_id: None,
         side: None,
@@ -384,6 +390,11 @@ pub fn decode_execution(account_id: i64, m: &ReceivedExecution) -> Option<EventR
         }
         if let Some(o) = &ev.order {
             e.order_id = Some(o.order_id);
+            e.order_status = Some(
+                pb::ProtoOaOrderStatus::try_from(o.order_status)
+                    .map(|s| s.as_str_name().to_owned())
+                    .unwrap_or_else(|_| format!("UNKNOWN({})", o.order_status)),
+            );
             if e.label.is_none() {
                 e.label = o.trade_data.label.clone();
             }
@@ -1357,6 +1368,7 @@ async fn send_inner<L: Ledger>(
             kind: "REFUSED_BEFORE_SEND".into(),
             position_id: None,
             order_id: None,
+            order_status: None,
             deal_id: None,
             symbol_id: intent.symbol_id,
             side: intent.side,
@@ -1391,6 +1403,7 @@ async fn send_inner<L: Ledger>(
             kind: "ENTRY_VALIDATED_BEFORE_SEND".into(),
             position_id: None,
             order_id: None,
+            order_status: None,
             deal_id: None,
             symbol_id: intent.symbol_id,
             side: intent.side,
@@ -1453,8 +1466,10 @@ async fn send_inner<L: Ledger>(
                 _,
             ) => {
                 break Outcome::Rejected {
-                    code: rec.error_code.clone(),
-                    description: rec.description.clone(),
+                    kind: rec.kind,
+                    order_status: rec.order_status,
+                    code: rec.error_code,
+                    description: rec.description,
                 }
             }
             (kind, Command::AmendStop { .. }) => {

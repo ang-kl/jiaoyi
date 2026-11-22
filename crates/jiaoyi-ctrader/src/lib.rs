@@ -80,6 +80,7 @@ pub mod messages {
         ProtoOaOrder,
         ProtoOaOrderDetailsRes,
         ProtoOaOrderListByPositionIdRes,
+        ProtoOaOrderStatus,
         ProtoOaPayloadType,
         ProtoOaPosition,
         ProtoOaPositionUnrealizedPnL,
