@@ -726,10 +726,73 @@ async fn a_rejected_order_is_reported_as_rejected() {
     assert_eq!(
         sent.outcome,
         Outcome::Rejected {
+            kind: "ORDER_REJECTED".into(),
+            order_status: None,
             code: Some("MARKET_CLOSED".into()),
             description: None
         }
     );
+    assert!(serde_json::to_value(sent.outcome)
+        .unwrap()
+        .get("order_status")
+        .is_none());
+}
+
+#[tokio::test]
+async fn terminal_execution_without_error_text_keeps_its_kind_and_order_status() {
+    use pb::ProtoOaExecutionType::{OrderCancelled, OrderExpired, OrderRejected};
+    use pb::ProtoOaOrderStatus::{OrderStatusCancelled, OrderStatusExpired, OrderStatusRejected};
+
+    for (execution, status) in [
+        (OrderRejected, OrderStatusRejected),
+        (OrderCancelled, OrderStatusCancelled),
+        (OrderExpired, OrderStatusExpired),
+    ] {
+        let broker = FakeBroker {
+            new_order_execution: Some(pb::ProtoOaExecutionEvent {
+                ctid_trader_account_id: ACCOUNT,
+                execution_type: execution as i32,
+                order: Some(pb::ProtoOaOrder {
+                    order_id: 42,
+                    order_status: status as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..fake()
+        };
+        let (conn, _) = broker.spawn();
+        let session = session_on(&conn).await;
+        let ledger = MemLedger::default();
+        let sent = send(
+            &session,
+            &allow(),
+            &ledger,
+            &on(),
+            open(1, 28_457_000),
+            "terminal",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(sent.outcome).unwrap(),
+            serde_json::json!({
+                "outcome": "rejected",
+                "kind": execution.as_str_name(),
+                "order_status": status.as_str_name(),
+                "code": null,
+                "description": null
+            })
+        );
+        let events = ledger.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, execution.as_str_name());
+        assert_eq!(
+            events[0].order_status.as_deref(),
+            Some(status.as_str_name())
+        );
+    }
 }
 
 #[tokio::test]

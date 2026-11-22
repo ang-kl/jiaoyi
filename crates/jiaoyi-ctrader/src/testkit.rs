@@ -134,6 +134,8 @@ pub struct FakeBroker {
     pub fill_quotes: HashMap<i64, (f64, f64)>,
     /// Reject every new order with this error code (ORDER_REJECTED).
     pub reject_orders: Option<String>,
+    /// Answer new orders with this execution event, correlated to the request.
+    pub new_order_execution: Option<pb::ProtoOaExecutionEvent>,
     /// Answer no trading request at all (the client then waits and gives up).
     pub silent_orders: bool,
     /// Reject this many close requests (ORDER_REJECTED), then fill them.
@@ -988,6 +990,12 @@ impl FakeBroker {
                                     let _ = write_frame(&mut *wr.lock().await, &m).await;
                                 }
                             });
+                        } else if let Some(event) = &self.new_order_execution {
+                            out.push(reply(
+                                id,
+                                Oa::ProtoOaExecutionEvent as i32,
+                                event.encode_to_vec(),
+                            ));
                         } else if let Some(code) = &self.reject_orders {
                             let mut m = execution(
                                 id,
