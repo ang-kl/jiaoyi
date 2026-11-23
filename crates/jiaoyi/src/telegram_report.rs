@@ -25,6 +25,10 @@ impl DeliveryConfig {
         {
             return None;
         }
+        Self::owner_from_env()
+    }
+
+    pub(crate) fn owner_from_env() -> Option<Self> {
         let token = std::env::var("TELEGRAM_BOT_TOKEN").ok()?.trim().to_owned();
         if token.is_empty()
             || !token
@@ -265,7 +269,7 @@ pub fn render(period: &Period, daily: &[Value], accounts: &[Value], goals: &Valu
 }
 
 #[derive(Debug)]
-enum SendError {
+pub(crate) enum SendError {
     Rejected,
     Uncertain,
 }
@@ -300,18 +304,32 @@ async fn send_document(
         )
     };
     let form = form.part("document", part);
-    let response = client
+    let request = client
         .post(format!("{origin}/bot{}/{method}", config.token.expose()))
-        .multipart(form)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_connect() {
-                SendError::Rejected
-            } else {
-                SendError::Uncertain
-            }
-        })?;
+        .multipart(form);
+    telegram_receipt(request).await
+}
+
+pub(crate) async fn send_owner_text(
+    client: &Client,
+    origin: &str,
+    config: &DeliveryConfig,
+    text: &str,
+) -> Result<i64, SendError> {
+    let request = client
+        .post(format!("{origin}/bot{}/sendMessage", config.token.expose()))
+        .json(&json!({"chat_id":config.chat_id, "text":text}));
+    telegram_receipt(request).await
+}
+
+async fn telegram_receipt(request: reqwest::RequestBuilder) -> Result<i64, SendError> {
+    let response = request.send().await.map_err(|e| {
+        if e.is_connect() {
+            SendError::Rejected
+        } else {
+            SendError::Uncertain
+        }
+    })?;
     if response.content_length().is_some_and(|n| n > 1024 * 1024) {
         return Err(SendError::Uncertain);
     }
@@ -320,12 +338,14 @@ async fn send_document(
         return Err(SendError::Uncertain);
     }
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| SendError::Uncertain)?;
-    if value["ok"] != true {
-        return Err(SendError::Rejected);
+    match value["ok"].as_bool() {
+        Some(true) => value["result"]["message_id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .ok_or(SendError::Uncertain),
+        Some(false) => Err(SendError::Rejected),
+        None => Err(SendError::Uncertain),
     }
-    value["result"]["message_id"]
-        .as_i64()
-        .ok_or(SendError::Uncertain)
 }
 
 /// Upgrade a delivered legacy layout in place once fresh account marks exist.
@@ -564,6 +584,42 @@ mod tests {
             request
         });
         (origin, task)
+    }
+
+    #[tokio::test]
+    async fn owner_alert_sends_text_and_requires_a_message_id() {
+        let config = DeliveryConfig {
+            token: Secret::new("TEST_TOKEN"),
+            chat_id: 123,
+        };
+        let (origin, request) = server(Some(r#"{"ok":true,"result":{"message_id":42}}"#)).await;
+        assert_eq!(
+            send_owner_text(
+                &Client::new(),
+                &origin,
+                &config,
+                "Live S3 automation blocked"
+            )
+            .await
+            .unwrap(),
+            42
+        );
+        let wire = String::from_utf8(request.await.unwrap()).unwrap();
+        assert!(wire.starts_with("POST /botTEST_TOKEN/sendMessage "));
+        assert!(wire.contains(r#""chat_id":123"#));
+        assert!(wire.contains("Live S3 automation blocked"));
+        for body in [
+            r#"{"ok":true,"result":{}}"#,
+            "{}",
+            r#"{"ok":true,"result":{"message_id":0}}"#,
+        ] {
+            let (origin, server) = server(Some(body)).await;
+            assert!(matches!(
+                send_owner_text(&Client::new(), &origin, &config, "test").await,
+                Err(SendError::Uncertain)
+            ));
+            server.await.unwrap();
+        }
     }
 
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]

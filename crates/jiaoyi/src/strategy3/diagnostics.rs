@@ -64,7 +64,7 @@ impl Trader<'_, '_> {
         result["last_assessment"] =
             json!(latest.map(|(s, at, code)| json!({"session_open":s.open,"at":at,"code":code})));
         let mut gates = Vec::new();
-        if let Some(reason) = self.human_entry_refusal(id) {
+        if let Some(reason) = self.symbol_entry_refusal(id) {
             gates.push(gate(reason, "blocked", format!("Blocked: {reason}")));
         }
         if let Some(reason) = self.entry_policy.s3_refusal(self.env, &sym.name) {

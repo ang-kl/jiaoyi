@@ -11,6 +11,7 @@ pub mod fills;
 pub mod history;
 pub mod http;
 mod http_access;
+pub mod human_alerts;
 pub mod limits;
 pub mod loader;
 pub mod operations;

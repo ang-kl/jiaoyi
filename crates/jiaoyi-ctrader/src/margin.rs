@@ -1,6 +1,8 @@
 //! Read-only margin-buffer admission. Only new entries use this module.
 //! Estimates reserve gross exposure without assuming hedge-margin discounts.
-use crate::trading::{Command, Side};
+use crate::trading::{
+    is_external_entry_label, pending_entry_orders, Command, Side, EXTERNAL_MARGIN_BLOCK,
+};
 use crate::{pb, AccountSession};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -76,6 +78,98 @@ fn same_book(a: &pb::ProtoOaReconcileRes, b: &pb::ProtoOaReconcileRes) -> bool {
         v
     };
     positions(a) == positions(b) && orders(a) == orders(b)
+}
+
+fn position_stop(position: &pb::ProtoOaPosition) -> Option<f64> {
+    position
+        .stop_loss
+        .filter(|stop| stop.is_finite() && *stop > 0.0)
+}
+
+fn pending_volume(order: &pb::ProtoOaOrder) -> Result<i64, &'static str> {
+    let executed = order
+        .executed_volume
+        .ok_or("pending executed volume unknown")?;
+    order
+        .trade_data
+        .volume
+        .checked_sub(executed)
+        .filter(|remaining| *remaining >= 0)
+        .ok_or("pending remaining volume invalid")
+}
+
+fn pending_entry_price(order: &pb::ProtoOaOrder) -> Option<f64> {
+    match order.order_type {
+        2 | 6 => order.limit_price,
+        3 => order.stop_price,
+        _ => None,
+    }
+    .filter(|price| price.is_finite() && *price > 0.0)
+}
+
+fn pending_stop(order: &pb::ProtoOaOrder, entry: f64, direction: f64) -> Result<f64, &'static str> {
+    let stop = order
+        .stop_loss
+        .or_else(|| {
+            order
+                .relative_stop_loss
+                .map(|relative| entry - direction * relative as f64 / 100000.0)
+        })
+        .filter(|stop| stop.is_finite() && *stop > 0.0)
+        .ok_or("pending entry has no verified stop")?;
+    if direction * (entry - stop) <= 0.0 {
+        return Err("pending stop is not on loss side");
+    }
+    Ok(stop)
+}
+
+fn margin_side(side: i32) -> Result<(usize, f64), &'static str> {
+    match side {
+        1 => Ok((0, 1.0)),
+        2 => Ok((1, -1.0)),
+        _ => Err("margin trade side invalid"),
+    }
+}
+
+/// Whether a fresh book still contains potential external exposure without
+/// verified stop evidence. Unknown details keep an existing alert from re-arming.
+pub fn has_unprotected_external_exposure(book: &pb::ProtoOaReconcileRes) -> bool {
+    use pb::ProtoOaOrderStatus::{
+        OrderStatusCancelled, OrderStatusExpired, OrderStatusFilled, OrderStatusRejected,
+    };
+    use pb::ProtoOaPositionStatus::{PositionStatusClosed, PositionStatusCreated};
+
+    book.position.iter().any(|position| {
+        is_external_entry_label(position.trade_data.label.as_deref())
+            && !matches!(
+                pb::ProtoOaPositionStatus::try_from(position.position_status),
+                Ok(PositionStatusClosed | PositionStatusCreated)
+            )
+            && position_stop(position).is_none()
+    }) || pending_entry_orders(book).any(|order| {
+        is_external_entry_label(order.trade_data.label.as_deref())
+            && !matches!(
+                pb::ProtoOaOrderStatus::try_from(order.order_status),
+                Ok(OrderStatusFilled
+                    | OrderStatusRejected
+                    | OrderStatusExpired
+                    | OrderStatusCancelled)
+            )
+            && !pending_volume(order).is_ok_and(|volume| volume == 0)
+            && pending_entry_price(order)
+                .zip(margin_side(order.trade_data.trade_side).ok())
+                .is_none_or(|(entry, (_, direction))| {
+                    pending_stop(order, entry, direction).is_err()
+                })
+    })
+}
+
+fn stop_refusal(external: bool, kind: &str, id: i64, symbol_id: i64, reason: &str) -> String {
+    if external {
+        format!("{EXTERNAL_MARGIN_BLOCK} {reason} (external {kind} {id}, symbol {symbol_id})")
+    } else {
+        reason.into()
+    }
 }
 
 /// Pure numeric decision, also used by the broker-backed gate tests.
@@ -297,13 +391,6 @@ pub async fn check(
         &mut foreign_exposures,
     )?;
     let mut pending = 0;
-    let sign = |s: i32| -> Result<(usize, f64), String> {
-        match s {
-            1 => Ok((0, 1.0)),
-            2 => Ok((1, -1.0)),
-            _ => Err("margin trade side invalid".into()),
-        }
-    };
     let add =
         |map: &mut BTreeMap<i64, [i64; 2]>, id: i64, index: usize, v: i64| -> Result<(), String> {
             if v <= 0 {
@@ -326,7 +413,7 @@ pub async fn check(
                 .map_err(|_| "used margin overflow")?,
             p.money_digits,
         )?;
-        let (index, sgn) = sign(p.trade_data.trade_side)?;
+        let (index, sgn) = margin_side(p.trade_data.trade_side)?;
         add(
             &mut current,
             p.trade_data.symbol_id,
@@ -343,10 +430,15 @@ pub async fn check(
             .price
             .filter(|v| v.is_finite() && *v > 0.0)
             .ok_or("position entry unknown")?;
-        let stop = p
-            .stop_loss
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or("existing position has no verified stop")?;
+        let stop = position_stop(p).ok_or_else(|| {
+            stop_refusal(
+                is_external_entry_label(p.trade_data.label.as_deref()),
+                "position",
+                p.position_id,
+                p.trade_data.symbol_id,
+                "existing position has no verified stop",
+            )
+        })?;
         let gross = money(m.gross_unrealized_pn_l, Some(pnl.money_digits))?;
         add_exposure_reserve(
             quote(p.trade_data.symbol_id)?,
@@ -399,35 +491,22 @@ pub async fn check(
         if o.trade_data.guaranteed_stop_loss == Some(true) {
             return Err("pending GSL entry needs a compatible margin estimate".into());
         }
-        let executed = o.executed_volume.ok_or("pending executed volume unknown")?;
-        let remaining = o
-            .trade_data
-            .volume
-            .checked_sub(executed)
-            .filter(|v| *v >= 0)
-            .ok_or("pending remaining volume invalid")?;
+        let remaining = pending_volume(o)?;
         if remaining == 0 {
             continue;
         }
-        let (index, sgn) = sign(o.trade_data.trade_side)?;
-        let entry = match o.order_type {
-            2 | 6 => o.limit_price,
-            3 => o.stop_price,
-            _ => None,
-        }
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .ok_or("pending trigger price unknown")?;
-        let stop = o
-            .stop_loss
-            .or_else(|| {
-                o.relative_stop_loss
-                    .map(|r| entry - sgn * r as f64 / 100000.0)
-            })
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .ok_or("pending entry has no verified stop")?;
-        if sgn * (entry - stop) <= 0.0 {
-            return Err("pending stop is not on loss side".into());
-        }
+        let (index, sgn) = margin_side(o.trade_data.trade_side)?;
+        let entry = pending_entry_price(o).ok_or("pending trigger price unknown")?;
+        let stop = pending_stop(o, entry, sgn).map_err(|reason| {
+            stop_refusal(
+                o.order_status == pb::ProtoOaOrderStatus::OrderStatusAccepted as i32
+                    && is_external_entry_label(o.trade_data.label.as_deref()),
+                "pending entry order",
+                o.order_id,
+                o.trade_data.symbol_id,
+                reason,
+            )
+        })?;
         add_exposure_reserve(
             quote(o.trade_data.symbol_id)?,
             trader.deposit_asset_id,

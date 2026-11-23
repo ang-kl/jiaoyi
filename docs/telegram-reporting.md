@@ -45,6 +45,16 @@ still count. Reporting itself makes zero LLM calls; Railway costs are separate.
 
 ## Trading service
 
+### Live external-ownership alerts
+
+The Trading service uses `TELEGRAM_BOT_TOKEN` and `TELEGRAM_OWNER_CHAT_ID` for immediate private owner messages when confirmed external inventory blocks Live automation on an eligible symbol or stops an account-level margin check. The startup log reports whether this delivery is enabled. The daily report schedule is configured separately.
+
+A notice identifies the account, strategy, affected symbol or account-wide margin check, reason and SGT observation time. The account-wide notice applies when the broker margin check refuses entry because an external position or pending entry has no verified stop. A fresh broker observation clears the relevant episode so a later block can alert again.
+
+An asynchronous worker records episodes and Telegram receipts in `live_human_block_alerts`. Explicit delivery rejections retry after one minute, up to five total attempts. A timeout, uncertain response or interrupted send is held for inspection. Only a positive Telegram message ID marks a notice delivered.
+
+### Daily trading report
+
 Set `TELEGRAM_TRADING_REPORT_SCHEDULE=ny_close` only on `jiaoyi`. The owner chose
 New York17:00 accounting cutoff and17:15delivery:05:15SGTduringUS daylight
 saving and06:15SGTduringstandardtime. Windows follow the actual New York timezone

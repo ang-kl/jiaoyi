@@ -132,3 +132,9 @@ By <Codex (GPT-6), effort: not exposed>.
 ## Owner amendment — №18,403 human-trade protection
 
 [§CURRENT.18403] 09-11-2026: the owner's Three Laws supersede earlier S1/S3 same-symbol coholding permission for S3. S3 management requires both historical S3 opening authority and current exact label `jiaoyi-s3`. Every other label, including S1, blank or absent labels, on an active position or pending order locks that account/symbol against S3 entry preparation, arming and dispatch. Ownership refresh cancels cached/durable arms; the lock releases when the external book clears. NatGas and JPN225 are permanently reserved from S3 entry and management. These compiled guards have no environment opt-out; existing account/risk/margin/owner-pause guards still apply. Market-data observation does not grant order authority. See [implementation and backup evidence](../doc/THREE_LAW_HUMAN_PROTECTION-18403-2026-11-09.md). By <Codex (GPT-6), effort: not exposed>.
+
+## Demo crypto evaluation and Live ownership alerts
+
+[§CURRENT.18603] 23-11-2026. Demo evaluates the registered BTCUSD and ETHUSD four-hour S3 setups. The crypto opt-in applies to Live entries. Demo uses fresh broker evidence at admission to enforce exposure, margin and order limits. The program manages only positions for which it can establish authority.
+
+Manual trading takes place on Live. When broker evidence of external exposure blocks automation there, the Trading service queues a private Telegram message to the configured owner chat immediately. Each account, strategy and symbol gets one notice per continuous block. A fresh broker book can clear the block so a later occurrence can alert again. Telegram delivery runs independently of trading and of the scheduled reports.

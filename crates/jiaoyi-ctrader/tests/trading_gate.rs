@@ -11,8 +11,9 @@ use jiaoyi_core::secret::Secret;
 use jiaoyi_ctrader::messages as pb;
 use jiaoyi_ctrader::testkit::{FakeBroker, FakeLog};
 use jiaoyi_ctrader::trading::{
-    send, Command, EventRecord, Intent, IntentWrite, Ledger, ManagementAuthority, Outcome, Policy,
-    SendError, Side, VolumeLimits, HEDGED, NETTED,
+    entry_allowed, external_entry_symbols, send, Command, EventRecord, Intent, IntentWrite, Ledger,
+    ManagementAuthority, Outcome, Policy, SendError, Side, VolumeLimits, EXTERNAL_ENTRY_BLOCK,
+    HEDGED, NETTED,
 };
 use jiaoyi_ctrader::Connection;
 
@@ -242,7 +243,7 @@ async fn netted_with_no_position_on_the_symbol_sends() {
 async fn hedged_refuses_an_entry_beside_an_external_position() {
     let f = fake();
     f.positions.lock().unwrap().push(position(9, ETH, None));
-    refused_on(f, "external").await;
+    refused_on(f, EXTERNAL_ENTRY_BLOCK).await;
 }
 
 #[tokio::test]
@@ -255,8 +256,7 @@ async fn hedged_refuses_a_second_position_of_ours_on_a_symbol() {
     refused_on(f, "one per symbol").await;
 }
 
-/// №18,403 supersedes S1/S3 same-symbol coholding: every non-S3 label
-/// now reserves that symbol for the external owner on this account.
+/// №18,403 keeps S3 off S1’s symbol; a sibling strategy is a program reservation.
 #[tokio::test]
 async fn s3_yields_to_every_non_s3_label_including_strategy1() {
     let f = fake();
@@ -276,7 +276,10 @@ async fn s3_yields_to_every_non_s3_label_including_strategy1() {
         Duration::from_secs(2),
     )
     .await;
-    assert!(matches!(result, Err(SendError::Refused(_))));
+    assert!(
+        matches!(&result, Err(SendError::Refused(r)) if r.reason.contains("another program strategy") && !r.reason.starts_with(EXTERNAL_ENTRY_BLOCK)),
+        "{result:?}"
+    );
     assert_eq!(orders(&log), 0);
     // A second Strategy 3 position on the symbol is refused.
     let f = fake();
@@ -326,7 +329,7 @@ async fn netted_refuses_strategy_3_beside_strategy_1() {
     )
     .await;
     assert!(
-        matches!(&r, Err(SendError::Refused(x)) if x.reason.contains("NETTED")),
+        matches!(&r, Err(SendError::Refused(x)) if x.reason.contains("NETTED") && !x.reason.starts_with(EXTERNAL_ENTRY_BLOCK)),
         "{r:?}"
     );
     assert_eq!(orders(&log), 0);
@@ -1056,11 +1059,12 @@ async fn margin_send(
 
 #[tokio::test]
 async fn margin_buffer_refuses_capacity_only_entry_before_intent_or_frame() {
+    use jiaoyi_ctrader::trading::EXTERNAL_MARGIN_BLOCK;
     // $1,000 equity and $600 projected margin: affordable, but only 166.7%.
     let (result, ledger, log) =
         margin_send(margin_fake(1, 60_000, Some(2)), open(1, 28_457_000), on()).await;
     assert!(
-        matches!(result,Err(SendError::Refused(ref r)) if r.reason.contains("below floor")),
+        matches!(result,Err(SendError::Refused(ref r)) if r.reason.contains("below floor") && !r.reason.starts_with(EXTERNAL_MARGIN_BLOCK)),
         "{result:?}"
     );
     assert!(ledger.intents.lock().unwrap().is_empty());
@@ -1181,6 +1185,7 @@ async fn margin_reserves_manual_pending_entry_and_does_not_cancel_it() {
 
 #[tokio::test]
 async fn margin_refuses_unprotected_manual_pending_entry_without_altering_it() {
+    use jiaoyi_ctrader::trading::EXTERNAL_MARGIN_BLOCK;
     let f = fake();
     let book = pb::ProtoOaReconcileRes {
         payload_type: None,
@@ -1204,13 +1209,97 @@ async fn margin_refuses_unprotected_manual_pending_entry_without_altering_it() {
     f.scripted_books.lock().unwrap().push_back(book);
     let (result, ledger, log) = margin_send(f, open(1, 28_457_000), on()).await;
     assert!(
-        matches!(result,Err(SendError::Refused(ref r)) if r.reason.contains("pending entry has no verified stop")),
+        matches!(result,Err(SendError::Refused(ref r)) if r.reason.starts_with(EXTERNAL_MARGIN_BLOCK)
+            && r.reason.contains("pending entry has no verified stop")
+            && r.reason.contains("external pending entry order 7")),
         "{result:?}"
     );
     assert!(ledger.intents.lock().unwrap().is_empty());
     assert_eq!(orders(&log), 0);
     assert!(log.lock().unwrap().amends.is_empty());
     assert!(log.lock().unwrap().closes.is_empty());
+}
+
+#[tokio::test]
+async fn margin_attributes_a_missing_stop_to_an_external_position_only() {
+    use jiaoyi_ctrader::trading::EXTERNAL_MARGIN_BLOCK;
+
+    for label in [None, Some("jiaoyi-s1"), Some("jiaoyi-s3")] {
+        let f = fake();
+        let mut held = position(9, 5, label);
+        held.stop_loss = None;
+        f.positions.lock().unwrap().push(held);
+        let (result, ledger, log) = margin_send(f, open(1, 28_457_000), on()).await;
+        let Err(SendError::Refused(refusal)) = result else {
+            panic!("expected margin refusal, got {result:?}");
+        };
+        assert!(refusal
+            .reason
+            .contains("existing position has no verified stop"));
+        assert_eq!(
+            refusal.reason.starts_with(EXTERNAL_MARGIN_BLOCK),
+            label.is_none()
+        );
+        if label.is_none() {
+            assert!(refusal.reason.contains("external position 9, symbol 5"));
+        }
+        assert!(ledger.intents.lock().unwrap().is_empty());
+        let log = log.lock().unwrap();
+        assert!(log.orders.is_empty() && log.amends.is_empty() && log.closes.is_empty());
+    }
+}
+
+#[test]
+fn margin_alert_rearm_requires_verified_parent_protection_or_clearance() {
+    use jiaoyi_ctrader::margin::has_unprotected_external_exposure;
+
+    let mut parent = pb::ProtoOaOrder {
+        order_id: 7,
+        trade_data: pb::ProtoOaTradeData {
+            symbol_id: ETH,
+            volume: 100,
+            trade_side: 1,
+            ..Default::default()
+        },
+        order_type: 2,
+        order_status: 1,
+        executed_volume: Some(0),
+        limit_price: Some(3000.0),
+        ..Default::default()
+    };
+    let mut owned = position(9, 5, Some("jiaoyi-s3"));
+    owned.stop_loss = None;
+    let mut external = position(10, 5, None);
+    external.stop_loss = None;
+    let child = pb::ProtoOaOrder {
+        order_id: 8,
+        order_type: 4,
+        ..parent.clone()
+    };
+    let close = pb::ProtoOaOrder {
+        order_id: 9,
+        closing_order: Some(true),
+        ..parent.clone()
+    };
+    let mut book = pb::ProtoOaReconcileRes {
+        position: vec![owned, external],
+        order: vec![parent.clone(), child, close],
+        ..Default::default()
+    };
+    assert!(has_unprotected_external_exposure(&book));
+    book.position[1].stop_loss = Some(95.0);
+    assert!(has_unprotected_external_exposure(&book));
+    parent.stop_loss = Some(3100.0);
+    book.order[0] = parent.clone();
+    assert!(has_unprotected_external_exposure(&book));
+    parent.stop_loss = None;
+    parent.relative_stop_loss = Some(100_000);
+    book.order[0] = parent;
+    assert!(!has_unprotected_external_exposure(&book));
+    book.order[0].limit_price = None;
+    assert!(has_unprotected_external_exposure(&book));
+    book.order[0].order_status = pb::ProtoOaOrderStatus::OrderStatusCancelled as i32;
+    assert!(!has_unprotected_external_exposure(&book));
 }
 
 #[tokio::test]
@@ -2170,9 +2259,65 @@ async fn s3_current_label_overrides_historical_authority_for_close_and_amend() {
     }
 }
 
+#[test]
+fn external_inventory_excludes_program_positions_and_protective_orders() {
+    const STOP_LOSS_TAKE_PROFIT: i32 = 4;
+    let order = |symbol_id, label: Option<&str>, order_type, closing_order| pb::ProtoOaOrder {
+        trade_data: pb::ProtoOaTradeData {
+            symbol_id,
+            label: label.map(str::to_owned),
+            ..Default::default()
+        },
+        order_type,
+        closing_order,
+        ..Default::default()
+    };
+    let book = pb::ProtoOaReconcileRes {
+        position: vec![
+            position(1, 11, None),
+            position(2, 12, Some("jiaoyi-s1")),
+            position(3, 13, Some("jiaoyi-s3")),
+        ],
+        order: vec![
+            order(11, Some(""), 2, None), // same symbol counts once
+            order(12, None, STOP_LOSS_TAKE_PROFIT, None),
+            order(13, None, 1, Some(true)),
+            order(14, Some("other-app"), 2, None),
+            order(15, Some("jiaoyi-s1"), 3, None),
+            order(16, Some("jiaoyi-s3"), 2, None),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(
+        external_entry_symbols(&book),
+        [11, 14].into_iter().collect()
+    );
+}
+
+#[test]
+fn external_positions_tag_both_strategies_without_changing_their_coholding_rules() {
+    let positions = |label: &str| [(ETH, Some(label.to_owned()))];
+    for strategy in ["jiaoyi-s1", "jiaoyi-s3"] {
+        for account_type in [HEDGED, NETTED] {
+            let reason = entry_allowed(Some(account_type), &positions("other-app"), ETH, strategy)
+                .unwrap_err();
+            assert!(reason.starts_with(EXTERNAL_ENTRY_BLOCK));
+            let reason =
+                entry_allowed(Some(account_type), &positions(strategy), ETH, strategy).unwrap_err();
+            assert!(!reason.starts_with(EXTERNAL_ENTRY_BLOCK));
+        }
+    }
+    assert!(entry_allowed(Some(HEDGED), &positions("jiaoyi-s3"), ETH, "jiaoyi-s1").is_ok());
+}
+
 #[tokio::test]
-async fn s3_pending_external_order_blocks_then_releases_without_cancellation() {
-    for label in [None, Some(""), Some("jiaoyi-s1")] {
+async fn s3_pending_orders_block_with_distinct_reasons_then_release_without_cancellation() {
+    for (label, expected) in [
+        (None, EXTERNAL_ENTRY_BLOCK),
+        (Some(""), EXTERNAL_ENTRY_BLOCK),
+        (Some("other-bot"), EXTERNAL_ENTRY_BLOCK),
+        (Some("jiaoyi-s1"), "another program strategy"),
+    ] {
         let f = fake();
         f.scripted_books
             .lock()
@@ -2208,7 +2353,7 @@ async fn s3_pending_external_order_blocks_then_releases_without_cancellation() {
         )
         .await;
         assert!(
-            matches!(&result, Err(SendError::Refused(r)) if r.reason.contains("yield_to_human")),
+            matches!(&result, Err(SendError::Refused(r)) if r.reason.contains(expected) && r.reason.starts_with(EXTERNAL_ENTRY_BLOCK) == (expected == EXTERNAL_ENTRY_BLOCK)),
             "{result:?}"
         );
         assert_eq!(orders(&log), 0);
@@ -2235,7 +2380,11 @@ async fn s3_pending_external_order_blocks_then_releases_without_cancellation() {
 #[tokio::test]
 async fn confirmed_prepared_pair_checks_exact_broker_book_before_consuming_intent() {
     use jiaoyi_ctrader::entry_guard::{EntryGuard, Signal};
-    for label in [None, Some("jiaoyi-s3")] {
+    for (label, expected) in [
+        (None, jiaoyi_ctrader::trading::EXTERNAL_PAIR_ENTRY_BLOCK),
+        (Some("jiaoyi-s1"), "pair_risk_reservation_active"),
+        (Some("jiaoyi-s3"), "pair_risk_reservation_active"),
+    ] {
         let mut f = prepared_fake();
         f.quotes
             .insert(5, vec![(Some(20_050_000), Some(20_070_000))]);
@@ -2307,8 +2456,23 @@ async fn confirmed_prepared_pair_checks_exact_broker_book_before_consuming_inten
         )
         .await;
         assert!(
-            matches!(&result,Err(SendError::Refused(r)) if r.reason=="pair_risk_reservation_active"),
+            matches!(&result, Err(SendError::Refused(r)) if r.reason == expected),
             "{result:?}"
+        );
+        let fallback = jiaoyi_ctrader::trading::send_entry(
+            &session,
+            &allow(),
+            &ledger,
+            &policy,
+            command.clone(),
+            "fresh-pair-held",
+            Duration::from_secs(1),
+            &guard,
+        )
+        .await;
+        assert!(
+            matches!(&fallback, Err(SendError::Refused(r)) if r.reason == expected),
+            "{fallback:?}"
         );
         assert!(ledger.intents.lock().unwrap().is_empty());
         assert_eq!(orders(&log), 0);
