@@ -1454,13 +1454,30 @@ struct Reconciled {
 /// the book's grace, stays pending; an older one with nothing at the broker is
 /// released (`RECONCILED_ABSENT`), never resent.
 async fn reconcile(
-    pool: &PgPool,
-    session: &AccountSession<'_>,
+    ctx: &Ctx<'_, '_>,
+    syms: &HashMap<i64, Sym>,
     book: &mut Book,
 ) -> anyhow::Result<Reconciled> {
+    let (pool, session) = (ctx.pool, ctx.session);
     let grace = book.grace;
-    let res = session.reconcile().await?;
     let account_id = session.account().id();
+    let revision = session.connection().entry_revision(account_id);
+    let res = session.reconcile().await?;
+    if ctx.env == Environment::Live && revision == session.connection().entry_revision(account_id) {
+        // S1's ownership admission uses positions. Only a current broker book can clear the block.
+        let external: HashSet<_> = res
+            .position
+            .iter()
+            .filter(|p| gate::is_external_entry_label(p.trade_data.label.as_deref()))
+            .map(|p| p.trade_data.symbol_id)
+            .collect();
+        if !jiaoyi_ctrader::margin::has_unprotected_external_exposure(&res) {
+            crate::human_alerts::margin_cleared(ctx.env, account_id, "S1");
+        }
+        for sym in syms.values().filter(|s| !external.contains(&s.id)) {
+            crate::human_alerts::cleared(ctx.env, account_id, "S1", &sym.name);
+        }
+    }
     let present: HashSet<i64> = res.position.iter().map(|p| p.position_id).collect();
     let mut previous: HashSet<i64> = book.own.keys().copied().collect();
     if let Some(queue) = &book.recovery {
@@ -1883,8 +1900,15 @@ pub async fn run_session_with_policy(
         recovery: Some(recovery_queue),
         ..Book::default()
     };
+    let ctx = Ctx {
+        entry_policy,
+        pool,
+        allowlist,
+        session,
+        env,
+    };
     let mut execs = conn.executions();
-    let rec = reconcile(pool, session, &mut book).await?;
+    let rec = reconcile(&ctx, &syms, &mut book).await?;
     note_reconcile(d, rec).await;
     beat(live, account_id, |l| {
         l.last_reconcile_run_at = Some(Utc::now())
@@ -1927,13 +1951,6 @@ pub async fn run_session_with_policy(
     };
     tokio::pin!(refresh_levels);
     let mut tried: HashSet<String> = HashSet::new();
-    let ctx = Ctx {
-        entry_policy,
-        pool,
-        allowlist,
-        session,
-        env,
-    };
     initializing.complete();
     let mut exits = tokio::time::interval(fast_monitor::INTERVAL);
     exits.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1942,7 +1959,7 @@ pub async fn run_session_with_policy(
             tokio::select! {
                 _ = shutdown.wait() => return Ok(()),
                 _ = recovered.notified() => {
-                    let rec = reconcile(pool, session, &mut book).await?;
+                    let rec = reconcile(&ctx, &syms, &mut book).await?;
                     note_reconcile(d, rec).await;
                     beat(live, account_id, |l| l.last_reconcile_run_at = Some(Utc::now()));
                     // Re-evaluate a still-fresh quote that arrived before
@@ -1979,7 +1996,7 @@ pub async fn run_session_with_policy(
                     d.version = Some(r.version);
                     trail_amend_secs = r.trail_amend_secs;
                     book.grace = grace_of(&r);
-                    let rec = reconcile(pool, session, &mut book).await?;
+                    let rec = reconcile(&ctx, &syms, &mut book).await?;
                     note_reconcile(d, rec).await;
                     beat(live, account_id, |l| l.last_reconcile_run_at = Some(Utc::now()));
                     crate::limits::check(pool, account_id, &crate::limits::S1, limit_detail(), d.version).await?;
@@ -2009,7 +2026,7 @@ pub async fn run_session_with_policy(
                             let fill = ts::FILL_KINDS.contains(&late.kind.as_str());
                             let end = ts::END_KINDS.contains(&late.kind.as_str());
                             if late.new && (fill || (end && book.pending.contains_key(&late.entry_key))) {
-                                let rec = reconcile(pool, session, &mut book).await?;
+                                let rec = reconcile(&ctx, &syms, &mut book).await?;
                                 note_reconcile(d, rec).await;
                                 beat(live, account_id, |l| l.last_reconcile_run_at = Some(Utc::now()));
                             }
@@ -2027,7 +2044,7 @@ pub async fn run_session_with_policy(
                                 .await.map_err(anyhow::Error::msg)?;
                             if let Some(queue) = &book.recovery { queue.invalidate(id); }
                         }
-                        let rec = reconcile(pool, session, &mut book).await?;
+                        let rec = reconcile(&ctx, &syms, &mut book).await?;
                         note_reconcile(d, rec).await;
                     },
                     Err(RecvError::Closed) => anyhow::bail!("the connection closed"),
@@ -2513,7 +2530,7 @@ async fn on_quote(
                 .iter()
                 .any(|e| e.kind == "ORDER_FILLED" || e.kind == "ORDER_PARTIAL_FILL");
             if filled {
-                let rec = reconcile(pool, session, book).await?;
+                let rec = reconcile(ctx, syms, book).await?;
                 note_reconcile(d, rec).await;
             }
             let adopted = book.own.values().any(|o| o.symbol_id == sym.id);
@@ -2570,6 +2587,17 @@ async fn on_quote(
             record_fill(pool, fill, ledger.sent_at(), &sent).await?;
         }
         Err(SendError::Refused(x)) => {
+            if x.reason.starts_with(gate::EXTERNAL_MARGIN_BLOCK) {
+                crate::human_alerts::margin_blocked(ctx.env, account_id, "S1");
+            } else if x.reason.starts_with(gate::EXTERNAL_ENTRY_BLOCK) {
+                crate::human_alerts::blocked(
+                    ctx.env,
+                    account_id,
+                    "S1",
+                    name,
+                    "external position on this symbol",
+                );
+            }
             if x.reason.starts_with("ENTRY_") {
                 // The final guard persisted proof that this attempt sent no
                 // bytes. A later quote may decide again with a new key.

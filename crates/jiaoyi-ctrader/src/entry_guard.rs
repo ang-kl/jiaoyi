@@ -1,6 +1,7 @@
 //! Entry-only validation at the final controlled point before a frame write.
 //! Quotes are supplied by the socket reader, independently of strategy work.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -516,6 +517,7 @@ impl EntryGuard {
     pub(crate) fn validate_pair_occupancy(
         &self,
         occupied_symbols: &[i64],
+        external_symbols: &HashSet<i64>,
     ) -> Result<(), &'static str> {
         if let Signal::PullbackConfirmed { peer, .. } = &self.signal {
             let Some((peer_id, _)) = peer else {
@@ -525,6 +527,9 @@ impl EntryGuard {
                 return Err("pair_risk_reservation_unknown");
             }
             if occupied_symbols.contains(peer_id) {
+                if external_symbols.contains(peer_id) {
+                    return Err(crate::trading::EXTERNAL_PAIR_ENTRY_BLOCK);
+                }
                 return Err("pair_risk_reservation_active");
             }
         }
@@ -1047,9 +1052,10 @@ mod tests {
                 g.validate_peer(None, now).unwrap_err().code,
                 "ENTRY_PEER_HOLD_UNVERIFIED"
             );
-            assert!(g.validate_pair_occupancy(&[999]).is_ok());
+            assert!(g.validate_pair_occupancy(&[999], &HashSet::new()).is_ok());
+            let external = HashSet::from([999]);
             assert_eq!(
-                g.validate_pair_occupancy(&[22]),
+                g.validate_pair_occupancy(&[22, 999], &external),
                 Err("pair_risk_reservation_active")
             );
         }

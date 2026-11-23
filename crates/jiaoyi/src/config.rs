@@ -38,6 +38,7 @@ pub const LIVE_PAUSED: &str = "LIVE_EXECUTION_PAUSED_PRE_QUALIFICATION";
 /// Operator switches for opening new exposure. Read once per strategy session.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EntryPolicy {
+    /// Opt-in for Strategy 3 crypto entries on Live.
     pub crypto_4h: bool,
     pub live_execution: bool,
 }
@@ -65,7 +66,8 @@ impl EntryPolicy {
 
     pub(crate) fn s3_refusal(self, env: Environment, symbol: &str) -> Option<&'static str> {
         self.live_refusal(env).or_else(|| {
-            (!self.crypto_4h && matches!(symbol, "BTCUSD" | "ETHUSD")).then_some(CRYPTO_DISABLED)
+            (env == Environment::Live && !self.crypto_4h && matches!(symbol, "BTCUSD" | "ETHUSD"))
+                .then_some(CRYPTO_DISABLED)
         })
     }
 }
@@ -222,7 +224,7 @@ mod entry_policy_tests {
     }
 
     #[test]
-    fn only_explicit_opt_in_allows_crypto_or_live_entries() {
+    fn demo_crypto_is_enabled_and_live_crypto_requires_both_opt_ins() {
         let default = EntryPolicy::from_values(None, None);
         for sym in [
             "XAUUSD",
@@ -239,9 +241,14 @@ mod entry_policy_tests {
             );
         }
         for symbol in ["BTCUSD", "ETHUSD"] {
+            assert_eq!(default.s3_refusal(Environment::Demo, symbol), None);
             assert_eq!(
-                default.s3_refusal(Environment::Demo, symbol),
-                Some(CRYPTO_DISABLED)
+                EntryPolicy::from_values(Some("false"), None).s3_refusal(Environment::Demo, symbol),
+                None
+            );
+            assert_eq!(
+                default.s3_refusal(Environment::Live, symbol),
+                Some(LIVE_PAUSED)
             );
             assert_eq!(
                 EntryPolicy::from_values(Some("true"), None).s3_refusal(Environment::Live, symbol),

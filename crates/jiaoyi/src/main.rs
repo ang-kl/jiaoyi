@@ -80,6 +80,9 @@ async fn main() -> anyhow::Result<()> {
         cfg.plan.permitted.iter().map(|(a, _)| a.id()).collect(),
         stop.clone(),
     )));
+    if let Some(task) = jiaoyi::human_alerts::start(pool.clone(), stop.clone()) {
+        tasks.push(task);
+    }
     // Reporting is independent; delivery failures never stop trading exits.
     if jiaoyi::telegram_report::DeliveryConfig::from_env().is_some() {
         tasks.push(tokio::spawn(jiaoyi::telegram_report::run(

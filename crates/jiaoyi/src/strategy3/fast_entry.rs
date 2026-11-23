@@ -157,7 +157,7 @@ impl Trader<'_, '_> {
         let mut requests = vec![];
         for sym in self.syms.values() {
             if self.entry_policy.s3_refusal(self.env, &sym.name).is_some()
-                || self.human_entry_refusal(sym.id).is_some()
+                || self.symbol_entry_refusal(sym.id).is_some()
                 || self.pair_entry_refusal(sym.id).is_some()
                 || sym
                     .rule
@@ -263,9 +263,10 @@ impl Trader<'_, '_> {
         outcome: &mut TriggerOutcome,
     ) -> anyhow::Result<()> {
         if let Some(reason) = self
-            .human_entry_refusal(id)
+            .symbol_entry_refusal(id)
             .or_else(|| self.entry_policy.s3_refusal(self.env, &self.syms[&id].name))
         {
+            self.notify_external_refusal(id, reason, now);
             outcome.refuse(reason);
             return Ok(());
         }
@@ -273,8 +274,9 @@ impl Trader<'_, '_> {
         let name = plan.request.name.clone();
         let sym = self.syms[&id].clone();
         let _admission = crate::admission::lock(self.account_id()).await;
-        if self.pair_entry_refusal(id).is_some() {
-            outcome.refuse("pair_risk_reservation_active");
+        if let Some(reason) = self.pair_entry_refusal(id) {
+            self.notify_external_refusal(id, reason, now);
+            outcome.refuse(reason);
             self.skip(
                 id,
                 &name,
@@ -454,6 +456,7 @@ impl Trader<'_, '_> {
                 self.d.note(Some(&name),"sent",&format!("{STRATEGY} prepared {} {} cents: {:?}",dir_side(plan.entry.side).as_str(),plan.sized.volume,sent.outcome),json!({"entry_key":plan.key,"touch_to_intent_ms":latency,"response_wait_ms":started.elapsed().as_millis(),"relative_stop":plan.entry.relative_stop})).await;
             }
             Err(SendError::Refused(e)) => {
+                notify_broker_refusal(self.env, self.account_id(), &name, &e.reason);
                 outcome.refuse(&e.reason);
                 if e.reason.contains("ENTRY_COST_GE_R") {
                     self.syms.get_mut(&id).unwrap().cost_skip_session = Some(arm.session.open);
@@ -556,7 +559,10 @@ async fn prepare(
     // The last argument selects the legacy account-wide one-trade rule only.
     let mut admission = gate::prepare_entry(session, allowlist, &ledger, &policy, &command, false)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            notify_broker_refusal(env, id, &q.name, &e.reason);
+            e.to_string()
+        })?;
     admission.restrict_source_start(q.source_at);
     admission
         .validate(session, &ledger.admission_namespace(), &command, &policy)

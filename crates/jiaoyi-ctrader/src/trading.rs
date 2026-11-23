@@ -37,6 +37,7 @@
 //!    the wait ends (then `Unconfirmed`: the trader's reconcile decides, the
 //!    order is never resent).
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
 
@@ -506,10 +507,54 @@ pub const HEDGED: i32 = 0;
 pub const NETTED: i32 = 1;
 
 /// The labels of this program's strategies: Strategy 1 and Strategy 3.
-/// Owner, 25-10-2026 (Strategy 3 v2): on a HEDGED account each strategy may
-/// hold the same symbol, managing only its own label; a position with any
-/// other label is external.
+/// Exact broker labels distinguish program reservations from external exposure.
 pub const PROGRAM_LABELS: &[&str] = &["jiaoyi-s1", "jiaoyi-s3"];
+
+/// Stable prefix for a same-symbol entry blocked by observed external exposure.
+pub const EXTERNAL_ENTRY_BLOCK: &str = "external_entry_block:";
+
+/// Account-wide margin refusal caused by a verified external stop failure.
+pub const EXTERNAL_MARGIN_BLOCK: &str = "external_margin_block:";
+
+/// Exact refusal for a confirmed peer whose opening exposure has an external label.
+pub const EXTERNAL_PAIR_ENTRY_BLOCK: &str =
+    "external_pair_entry_block: external exposure on the paired instrument";
+
+pub fn is_external_entry_label(label: Option<&str>) -> bool {
+    !label.is_some_and(|value| PROGRAM_LABELS.contains(&value))
+}
+
+/// Pending orders that can open exposure, excluding closing and broker-protection children.
+pub fn pending_entry_orders(
+    book: &pb::ProtoOaReconcileRes,
+) -> impl Iterator<Item = &pb::ProtoOaOrder> {
+    book.order.iter().filter(|o| {
+        o.closing_order != Some(true)
+            && o.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
+    })
+}
+
+// Pair risk uses the entire broker book, including protective orders. Only
+// the smaller external-entry set supplies evidence about the cause of a block.
+fn occupied_symbols(book: &pb::ProtoOaReconcileRes) -> Vec<i64> {
+    book.position
+        .iter()
+        .map(|p| p.trade_data.symbol_id)
+        .chain(book.order.iter().map(|o| o.trade_data.symbol_id))
+        .collect()
+}
+
+/// Active external positions and pending entry orders in one broker reconcile.
+/// Protection/closing orders can have blank labels even on program positions.
+pub fn external_entry_symbols(book: &pb::ProtoOaReconcileRes) -> HashSet<i64> {
+    book.position
+        .iter()
+        .map(|p| &p.trade_data)
+        .chain(pending_entry_orders(book).map(|o| &o.trade_data))
+        .filter(|d| is_external_entry_label(d.label.as_deref()))
+        .map(|d| d.symbol_id)
+        .collect()
+}
 
 /// Whether an entry on `symbol_id` may be sent, given the broker's account
 /// type and the account's open positions as (symbol id, label).
@@ -524,27 +569,28 @@ pub fn entry_allowed(
         .filter(|(s, _)| *s == symbol_id)
         .map(|(_, l)| l)
         .collect();
-    // Claude · № 17,020 25-Oct (ordered: owner's Strategy 3 v2 approval; co-holding)
     let external = on_symbol
         .iter()
-        .filter(|l| {
-            !l.as_deref().is_some_and(|l| {
-                l == label || (label != "jiaoyi-s3" && PROGRAM_LABELS.contains(&l))
-            })
-        })
+        .filter(|l| l.as_deref() != Some(label) && is_external_entry_label(l.as_deref()))
         .count();
     let ours = on_symbol
         .iter()
         .filter(|l| l.as_deref() == Some(label))
         .count();
     match account_type {
+        Some(NETTED) if external > 0 => Err(format!(
+            "{EXTERNAL_ENTRY_BLOCK} NETTED account: a new entry on symbol {symbol_id} would net against a book containing {external} external position(s)"
+        )),
         Some(NETTED) if !on_symbol.is_empty() => Err(format!(
-            "NETTED account: symbol {symbol_id} has {} open position(s) ({external} external); a new order would net against them: refused",
+            "NETTED account: symbol {symbol_id} has {} open position(s); a new order would net against them: refused",
             on_symbol.len()
         )),
         Some(NETTED) => Ok(()),
         Some(HEDGED) if external > 0 => Err(format!(
-            "symbol {symbol_id} has {external} external position(s): never interacted with, no entry"
+            "{EXTERNAL_ENTRY_BLOCK} symbol {symbol_id} has {external} external position(s)"
+        )),
+        Some(HEDGED) if label == "jiaoyi-s3" && on_symbol.len() > ours => Err(format!(
+            "symbol {symbol_id} has another program strategy's position: reserved from S3 entry"
         )),
         Some(HEDGED) if ours > 0 => Err(format!(
             "symbol {symbol_id} already has {ours} position(s) of this strategy ({label}): one per symbol"
@@ -766,6 +812,7 @@ pub struct PreparedEntry {
     revision: u64,
     captured_at: tokio::time::Instant,
     occupied_symbols: Vec<i64>,
+    external_symbols: HashSet<i64>,
     pub receipt: crate::margin::Receipt,
     pub calendar: crate::market_hours::ContractCalendar,
 }
@@ -857,17 +904,27 @@ async fn broker_entry_admission<L: Ledger>(
         .iter()
         .map(|p| (p.trade_data.symbol_id, p.trade_data.label.clone()))
         .collect();
-    // №18,403 LAW 2 includes pending external orders, not only positions.
-    if label == "jiaoyi-s3"
-        && rec.order.iter().any(|o| {
-            o.trade_data.symbol_id == symbol_id
-                && o.trade_data.label.as_deref() != Some("jiaoyi-s3")
+    let other_orders = || {
+        pending_entry_orders(&rec).filter(|o| {
+            o.trade_data.symbol_id == symbol_id && o.trade_data.label.as_deref() != Some(label)
         })
+    };
+    // S3 also yields to pending entries. A sibling program reservation keeps
+    // its own reason so only observed external blockers can trigger an alert.
+    if label == "jiaoyi-s3"
+        && other_orders().any(|o| is_external_entry_label(o.trade_data.label.as_deref()))
     {
-        return refuse("yield_to_human_position_or_order: external pending order on symbol");
+        return refuse(format!(
+            "{EXTERNAL_ENTRY_BLOCK} external pending entry order on symbol {symbol_id}"
+        ));
     }
     entry_allowed(trader.account_type, &positions, symbol_id, label)
         .map_err(|reason| Refused { reason })?;
+    if label == "jiaoyi-s3" && other_orders().next().is_some() {
+        return refuse(format!(
+            "symbol {symbol_id} has another program strategy's pending order: reserved from S3 entry"
+        ));
+    }
     let margin = async {
         if ledger.margin_has_unresolved_open(account_id).await? {
             return Err("unresolved entry prevents a reliable margin reservation".into());
@@ -891,7 +948,10 @@ async fn broker_entry_admission<L: Ledger>(
             })?;
     }
     let receipt = result.map_err(|reason| Refused {
-        reason: format!("margin buffer: {reason}"),
+        reason: match reason.strip_prefix(EXTERNAL_MARGIN_BLOCK) {
+            Some(detail) => format!("{EXTERNAL_MARGIN_BLOCK} margin buffer:{detail}"),
+            None => format!("margin buffer: {reason}"),
+        },
     })?;
     Ok((receipt, trader, rec))
 }
@@ -973,12 +1033,8 @@ pub async fn prepare_entry<L: Ledger>(
         revision,
         epoch,
         captured_at,
-        occupied_symbols: book
-            .position
-            .iter()
-            .map(|p| p.trade_data.symbol_id)
-            .chain(book.order.iter().map(|o| o.trade_data.symbol_id))
-            .collect(),
+        occupied_symbols: occupied_symbols(&book),
+        external_symbols: external_entry_symbols(&book),
         receipt,
         calendar,
     };
@@ -1173,7 +1229,10 @@ async fn send_inner<L: Ledger>(
                 prepared.validate(session, &ledger.admission_namespace(), &cmd, policy)?;
                 if let Some(guard) = guard {
                     guard
-                        .validate_pair_occupancy(&prepared.occupied_symbols)
+                        .validate_pair_occupancy(
+                            &prepared.occupied_symbols,
+                            &prepared.external_symbols,
+                        )
                         .map_err(|reason| Refused {
                             reason: reason.into(),
                         })?;
@@ -1181,14 +1240,11 @@ async fn send_inner<L: Ledger>(
             } else {
                 let (_, _, book) = broker_entry_admission(session, ledger, &cmd, true).await?;
                 if let Some(guard) = guard {
-                    let occupied: Vec<_> = book
-                        .position
-                        .iter()
-                        .map(|p| p.trade_data.symbol_id)
-                        .chain(book.order.iter().map(|o| o.trade_data.symbol_id))
-                        .collect();
                     guard
-                        .validate_pair_occupancy(&occupied)
+                        .validate_pair_occupancy(
+                            &occupied_symbols(&book),
+                            &external_entry_symbols(&book),
+                        )
                         .map_err(|reason| Refused {
                             reason: reason.into(),
                         })?;

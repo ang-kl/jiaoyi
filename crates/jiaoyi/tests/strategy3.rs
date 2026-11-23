@@ -686,13 +686,16 @@ macro_rules! with_trader {
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
-async fn paused_crypto_rejects_entry_and_closes_carried_position(pool: PgPool) {
+async fn paused_live_crypto_rejects_entry_and_closes_carried_position(pool: PgPool) {
     loaded(&pool).await;
     with_trader!(
         &pool,
         fake((60_455.0, 60_462.0)),
-        Environment::Demo,
-        EntryPolicy::default(),
+        Environment::Live,
+        EntryPolicy {
+            live_execution: true,
+            ..EntryPolicy::default()
+        },
         |t, log| {
             t.enter_pullback(BTC, Some(60_455.0), Some(60_462.0), at(30))
                 .await
@@ -2082,7 +2085,7 @@ async fn an_impulse_waits_for_pullback_then_locks_breakeven_and_full_target(pool
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
-async fn a_short_impulse_waits_for_the_fresh_midpoint_retest(pool: PgPool) {
+async fn default_demo_crypto_waits_for_the_fresh_midpoint_retest(pool: PgPool) {
     loaded(&pool).await;
     let mut f = fake((59_540.0, 59_545.0));
     for b in f.m30_bars.get_mut(&BTC).unwrap() {
@@ -2098,10 +2101,12 @@ async fn a_short_impulse_waits_for_the_fresh_midpoint_retest(pool: PgPool) {
             );
         }
     }
-    with_trader!(&pool, f, Environment::Demo, |t, log| {
+    let policy = EntryPolicy::default();
+    with_trader!(&pool, f, Environment::Demo, policy, |t, log| {
         t.on_quote(BTC, Some(59_082.5), Some(59_087.5), at(30))
             .await
             .unwrap();
+        assert!(t.syms[&BTC].pullback.is_some());
         assert!(orders(&log).is_empty());
         t.on_quote(
             BTC,
@@ -5732,13 +5737,73 @@ fn human_laws_are_exact_account_local_and_release_when_the_book_clears() {
         ..Default::default()
     });
     let locks = strategy3::human_symbol_locks(&book);
-    assert_eq!(locks.len(), 5);
-    assert!(!locks.contains(&4));
-    assert!(locks.contains(&6));
+    assert_eq!(locks, [1, 2, 5, 6].into_iter().collect());
     assert!(strategy3::human_symbol_locks(&ProtoOaReconcileRes::default()).is_empty());
     book.position.clear();
     book.order.clear();
     assert!(strategy3::human_symbol_locks(&book).is_empty());
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn demo_can_evaluate_with_unread_ownership_book_while_live_waits(pool: PgPool) {
+    loaded(&pool).await;
+    with_trader!(
+        &pool,
+        fake((60700.0, 60705.0)),
+        Environment::Demo,
+        |t, log| {
+            // Restart without observing the new actor's first ownership snapshot.
+            for env in [Environment::Live, Environment::Demo] {
+                t.inner = entry_enabled_trader(&pool, t.allowlist, env, t.session)
+                    .await
+                    .unwrap();
+                let gates = t.trigger_status(BTC, at(60));
+                let needs_book = gates["entry_gates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|g| g["code"] == "human_ownership_book_requires_refresh");
+                assert_eq!(needs_book, env == Environment::Live);
+                t.on_quote(BTC, Some(60700.0), Some(60705.0), at(60))
+                    .await
+                    .unwrap();
+                assert_eq!(t.syms[&BTC].pullback.is_some(), env == Environment::Demo);
+                assert!(orders(&log).is_empty());
+            }
+        }
+    );
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn same_symbol_occupancy_distinguishes_other_strategy_from_external_exposure(pool: PgPool) {
+    loaded(&pool).await;
+    for (env, label, human_block) in [
+        (Environment::Demo, Some("jiaoyi-s1"), false),
+        (Environment::Live, Some("jiaoyi-s1"), false),
+        (Environment::Demo, None, false),
+        (Environment::Live, None, true),
+    ] {
+        let f = fake((60700.0, 60705.0));
+        let mut other = s3_position(9877, 1, 60705.0);
+        other.trade_data.label = label.map(str::to_owned);
+        f.positions.lock().unwrap().push(other);
+        with_trader!(&pool, f, env, |t, log| {
+            t.on_quote(BTC, Some(60700.0), Some(60705.0), at(60))
+                .await
+                .unwrap();
+            let visible = t.trigger_status(BTC, at(60));
+            let gates = visible["entry_gates"].as_array().unwrap();
+            for (code, expected) in [
+                ("symbol_occupied_by_other_position_or_order", !human_block),
+                ("yield_to_human_position_or_order", human_block),
+            ] {
+                assert_eq!(gates.iter().any(|g| g["code"] == code), expected);
+            }
+            assert!(t.own.is_empty() && t.syms[&BTC].pullback.is_none());
+            assert!(orders(&log).is_empty() && closes(&log).is_empty());
+            assert!(log.lock().unwrap().amends.is_empty());
+        });
+    }
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
@@ -5763,6 +5828,14 @@ async fn external_position_cancels_armed_setup_and_release_requires_a_new_impuls
             t.syms[&BTC].pullback.is_none(),
             "human ownership disarms the cached impulse"
         );
+        let visible = t.trigger_status(BTC, at(60) + Duration::seconds(1));
+        let gates = visible["entry_gates"].as_array().unwrap();
+        assert!(gates
+            .iter()
+            .any(|g| g["code"] == "symbol_occupied_by_other_position_or_order"));
+        assert!(!gates
+            .iter()
+            .any(|g| g["code"] == "yield_to_human_position_or_order"));
         let history_calls = log.lock().unwrap().trendbar_requests.len();
         t.syms.get_mut(&BTC).unwrap().day = None;
         t.on_quote(

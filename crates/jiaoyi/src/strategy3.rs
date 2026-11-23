@@ -82,18 +82,20 @@ pub fn human_reserved(symbol: &str) -> bool {
         .any(|s| s.eq_ignore_ascii_case(symbol))
 }
 
-/// Reconcile contains active broker positions/orders only. Every other label,
-/// including S1, blank and absent labels, is external to S3.
-pub fn human_symbol_locks(
-    book: &jiaoyi_ctrader::messages::ProtoOaReconcileRes,
-) -> std::collections::HashSet<i64> {
-    book.position
-        .iter()
-        .map(|p| &p.trade_data)
-        .chain(book.order.iter().map(|o| &o.trade_data))
-        .filter(|d| d.label.as_deref() != Some(LABEL))
-        .map(|d| d.symbol_id)
-        .collect()
+pub use gate::external_entry_symbols as human_symbol_locks;
+
+const HUMAN_OCCUPANCY: &str = "yield_to_human_position_or_order";
+const OTHER_OCCUPANCY: &str = "symbol_occupied_by_other_position_or_order";
+const PAIR_OCCUPANCY: &str = "pair_risk_reservation_active";
+
+fn notify_broker_refusal(env: Environment, account: i64, name: &str, reason: &str) {
+    if reason.starts_with(gate::EXTERNAL_MARGIN_BLOCK) {
+        crate::human_alerts::margin_blocked(env, account, "S3");
+    } else if reason.starts_with(gate::EXTERNAL_ENTRY_BLOCK) {
+        crate::human_alerts::blocked(env, account, "S3", name, HUMAN_OCCUPANCY);
+    } else if reason == gate::EXTERNAL_PAIR_ENTRY_BLOCK {
+        crate::human_alerts::blocked(env, account, "S3", name, PAIR_OCCUPANCY);
+    }
 }
 /// The pre-registration, relative to the repository root.
 /// v4 (28-10-2026): Kelly skip in front of size(). The 27 Oct file is the
@@ -1316,6 +1318,8 @@ pub struct Trader<'a, 'c> {
     entry_policy: crate::config::EntryPolicy,
     fast_cache: fast_entry::Cache,
     human_locks: std::collections::HashSet<i64>,
+    other_program_symbols: std::collections::HashSet<i64>,
+    owner_pause_active: bool,
     pair_occupied_symbols: std::collections::HashSet<i64>,
     human_book_revision: Option<u64>,
     pub pool: &'a PgPool,
@@ -1350,35 +1354,76 @@ pub struct Trader<'a, 'c> {
 }
 
 impl<'a, 'c> Trader<'a, 'c> {
-    fn human_entry_refusal(&self, symbol_id: i64) -> Option<&'static str> {
-        if self
-            .syms
-            .get(&symbol_id)
-            .is_none_or(|s| human_reserved(&s.name))
-        {
-            return Some("human_reserved_symbol");
+    fn book_is_current(&self) -> bool {
+        self.human_book_revision
+            == Some(self.session.connection().entry_revision(self.account_id()))
+    }
+
+    fn symbol_entry_refusal(&self, symbol_id: i64) -> Option<&'static str> {
+        let Some(sym) = self.syms.get(&symbol_id) else {
+            return Some("unresolved_s3_symbol");
+        };
+        if human_reserved(&sym.name) {
+            return Some(if self.env == Environment::Live {
+                "human_reserved_symbol"
+            } else {
+                "symbol_retired_from_s3_core"
+            });
         }
-        if self.human_book_revision
-            != Some(self.session.connection().entry_revision(self.account_id()))
-        {
-            return Some("human_ownership_book_requires_refresh");
+        if !self.book_is_current() {
+            // Demo can evaluate signals until the next reconcile. Both dispatch paths still
+            // need independent current broker evidence before the writer admits an order.
+            return (self.env == Environment::Live)
+                .then_some("human_ownership_book_requires_refresh");
         }
-        self.human_locks
+        if self.human_locks.contains(&symbol_id) {
+            return Some(if self.env == Environment::Live {
+                HUMAN_OCCUPANCY
+            } else {
+                OTHER_OCCUPANCY
+            });
+        }
+        self.other_program_symbols
             .contains(&symbol_id)
-            .then_some("yield_to_human_position_or_order")
+            .then_some(OTHER_OCCUPANCY)
+    }
+
+    fn peer_id(&self, id: i64) -> Option<i64> {
+        let peer = mp::peer(&self.syms.get(&id)?.name)?;
+        self.syms.values().find(|s| s.name == peer).map(|s| s.id)
     }
 
     fn pair_entry_refusal(&self, symbol_id: i64) -> Option<&'static str> {
-        let symbol = self.syms.get(&symbol_id)?;
-        let peer = mp::peer(&symbol.name)?;
-        let sibling = self.syms.values().find(|s| s.name == peer)?;
-        if self.pair_occupied_symbols.contains(&sibling.id)
-            || self.own.values().any(|p| p.symbol_id == sibling.id)
-            || self.pending.iter().any(|p| p.symbol_id == sibling.id)
+        let peer = self.peer_id(symbol_id)?;
+        let broker_occupied = self.book_is_current() && self.pair_occupied_symbols.contains(&peer);
+        (broker_occupied
+            || self.own.values().any(|p| p.symbol_id == peer)
+            || self.pending.iter().any(|p| p.symbol_id == peer))
+        .then_some(PAIR_OCCUPANCY)
+    }
+
+    fn notify_external_refusal(&self, id: i64, reason: &'static str, now: DateTime<Utc>) {
+        if self.env != Environment::Live || self.owner_pause_active || !self.book_is_current() {
+            return;
+        }
+        let sym = &self.syms[&id];
+        let external_block = match reason {
+            HUMAN_OCCUPANCY => self.human_locks.contains(&id),
+            PAIR_OCCUPANCY => self
+                .peer_id(id)
+                .is_some_and(|peer| self.human_locks.contains(&peer)),
+            _ => false,
+        };
+        if external_block
+            && self.entry_policy.s3_refusal(self.env, &sym.name).is_none()
+            && mp::peer(&sym.name).is_some()
+            && prod::broker_weekly_open(&sym.name, now)
+            && sym
+                .rule
+                .and_then(|r| sessions::session_at(&r, now))
+                .is_some_and(|s| prod::symbol_entry_window(&sym.name, &s, now).is_ok())
         {
-            Some("pair_risk_reservation_active")
-        } else {
-            None
+            crate::human_alerts::blocked(self.env, self.account_id(), "S3", &sym.name, reason);
         }
     }
 
@@ -1388,23 +1433,69 @@ impl<'a, 'c> Trader<'a, 'c> {
         book_revision: u64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
+        self.human_book_revision = (book_revision
+            == self.session.connection().entry_revision(self.account_id()))
+        .then_some(book_revision);
+        if self.human_book_revision.is_none() {
+            return Ok(());
+        }
         self.human_locks = human_symbol_locks(res);
+        self.other_program_symbols = res
+            .position
+            .iter()
+            .map(|p| &p.trade_data)
+            .chain(gate::pending_entry_orders(res).map(|o| &o.trade_data))
+            .filter(|d| {
+                d.label.as_deref() != Some(LABEL)
+                    && !gate::is_external_entry_label(d.label.as_deref())
+            })
+            .map(|d| d.symbol_id)
+            .collect();
         self.pair_occupied_symbols = res
             .position
             .iter()
             .map(|p| p.trade_data.symbol_id)
             .chain(res.order.iter().map(|o| o.trade_data.symbol_id))
             .collect();
-        self.human_book_revision = (book_revision
-            == self.session.connection().entry_revision(self.account_id()))
-        .then_some(book_revision);
+        if self.env == Environment::Live {
+            if !jiaoyi_ctrader::margin::has_unprotected_external_exposure(res) {
+                crate::human_alerts::margin_cleared(self.env, self.account_id(), "S3");
+            }
+            for sym in self.syms.values() {
+                if sym.pullback.is_some() && self.pair_entry_refusal(sym.id).is_some() {
+                    self.notify_external_refusal(sym.id, PAIR_OCCUPANCY, now);
+                }
+                if !self.human_locks.contains(&sym.id)
+                    && self
+                        .peer_id(sym.id)
+                        .is_some_and(|id| !self.human_locks.contains(&id))
+                {
+                    crate::human_alerts::cleared(self.env, self.account_id(), "S3", &sym.name);
+                }
+            }
+        }
         let blocked: Vec<_> = self
             .syms
             .values()
-            .filter(|sym| self.human_locks.contains(&sym.id) || human_reserved(&sym.name))
-            .map(|sym| (sym.id, sym.rule.and_then(|r| sessions::session_at(&r, now))))
+            .filter_map(|sym| {
+                if !human_reserved(&sym.name)
+                    && !self.human_locks.contains(&sym.id)
+                    && !self.other_program_symbols.contains(&sym.id)
+                {
+                    return None;
+                }
+                let reason = self.symbol_entry_refusal(sym.id)?;
+                if reason == "human_ownership_book_requires_refresh" {
+                    return None;
+                }
+                Some((
+                    sym.id,
+                    sym.rule.and_then(|r| sessions::session_at(&r, now)),
+                    reason,
+                ))
+            })
             .collect();
-        for (id, current_window) in blocked {
+        for (id, current_window, reason) in blocked {
             self.fast_cache.plans.remove(&id);
             // A restart may have a durable arm not yet loaded into memory.
             // Load only to tombstone it; the human gate prevents preparation.
@@ -1416,13 +1507,17 @@ impl<'a, 'c> Trader<'a, 'c> {
             let Some(arm) = self.syms[&id].pullback else {
                 continue;
             };
+            if self.symbol_entry_refusal(id) != Some(reason) {
+                continue;
+            }
+            self.notify_external_refusal(id, reason, now);
             self.save_pullback(
                 id,
                 arm.session,
                 now,
                 None,
-                "yield_to_human_position_or_order",
-                json!({"human_protection_law":true}),
+                reason,
+                json!({"human_protection_law":reason == HUMAN_OCCUPANCY}),
             )
             .await?;
         }
@@ -1549,6 +1644,8 @@ impl<'a, 'c> Trader<'a, 'c> {
             entry_policy,
             fast_cache: Default::default(),
             human_locks: Default::default(),
+            other_program_symbols: Default::default(),
+            owner_pause_active: snap.integer(crate::limits::S3.pause_key).ok() != Some(0),
             pair_occupied_symbols: Default::default(),
             human_book_revision: None,
             pool,
@@ -1794,6 +1891,8 @@ impl<'a, 'c> Trader<'a, 'c> {
     pub async fn reconcile(&mut self, now: DateTime<Utc>) -> anyhow::Result<()> {
         self.refresh_resolved_symbols().await?;
         let account_id = self.account_id();
+        let current_rules = rules(self.pool, account_id, self.env).await;
+        self.owner_pause_active = !current_rules.as_ref().is_ok_and(|r| !r.paused);
         let book_revision = self.session.connection().entry_revision(account_id);
         let res = self.session.reconcile().await?;
         self.apply_human_book(&res, book_revision, now).await?;
@@ -2020,7 +2119,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         // until an explicit terminal event or full fill resolves the intent.
         // This also holds its peer pair; known rejected/not-sent intents are
         // excluded by open_intents_unresolved before this reconciliation.
-        let r = rules(self.pool, account_id, self.env).await?;
+        let r = current_rules?;
         self.pending.clear();
         for u in unresolved {
             // What of it is filled: the broker's position when it is held,
@@ -2171,7 +2270,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         s: Session,
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
-        if self.human_entry_refusal(symbol_id).is_some() {
+        if self.symbol_entry_refusal(symbol_id).is_some() {
             return Ok(());
         }
         // Freeze the arm's original evidence before advancing the shared
@@ -3280,20 +3379,6 @@ impl<'a, 'c> Trader<'a, 'c> {
     }
 
     async fn entry(&mut self, symbol_id: i64, now: DateTime<Utc>) -> anyhow::Result<()> {
-        if let Some(reason) = self.human_entry_refusal(symbol_id) {
-            let name = self.syms[&symbol_id].name.clone();
-            // A human lock is not a failed broker attempt. Do not stamp
-            // last_try and impose an artificial 60-second delay after release.
-            self.d
-                .note(
-                    Some(&name),
-                    "skip",
-                    reason,
-                    json!({"human_protection_law":true}),
-                )
-                .await;
-            return Ok(());
-        }
         // The running actor compares queued event time with the wall clock;
         // direct deterministic callers supply their own clock through `now`.
         let checked_at = if self.protect_during_reads {
@@ -3349,8 +3434,22 @@ impl<'a, 'c> Trader<'a, 'c> {
                 .await;
             return Ok(());
         }
+        if let Some(reason) = self.symbol_entry_refusal(symbol_id) {
+            self.notify_external_refusal(symbol_id, reason, now);
+            // An occupancy refusal does not start the broker retry cooldown.
+            self.d
+                .note(
+                    Some(&name),
+                    "skip",
+                    reason,
+                    json!({"human_protection_law":reason == HUMAN_OCCUPANCY}),
+                )
+                .await;
+            return Ok(());
+        }
         self.restore_pullback(symbol_id, s, now).await?;
         if let Some(reason) = self.pair_entry_refusal(symbol_id) {
+            self.notify_external_refusal(symbol_id, reason, now);
             self.fast_cache.plans.remove(&symbol_id);
             if let Some(a) = self.syms[&symbol_id].pullback {
                 self.save_pullback(symbol_id, a.session, now, None, reason, json!({"armed":a}))
@@ -3607,9 +3706,8 @@ impl<'a, 'c> Trader<'a, 'c> {
                 return Ok(());
             }
         };
-        // Historical/cost reads can outlive a broker account change. Never
-        // arm from a book that became stale while those reads were awaited.
-        if self.human_entry_refusal(symbol_id).is_some() {
+        // Recheck occupancy after the historical/cost reads, including Live book freshness.
+        if self.symbol_entry_refusal(symbol_id).is_some() {
             return Ok(());
         }
         let (peer_move, _) = self.peer_evidence(&name, now);
@@ -3661,10 +3759,11 @@ impl<'a, 'c> Trader<'a, 'c> {
         dispatch_revision: u64,
         outcome: &mut TriggerOutcome,
     ) -> anyhow::Result<()> {
-        if let Some(reason) = self.human_entry_refusal(symbol_id).or_else(|| {
+        if let Some(reason) = self.symbol_entry_refusal(symbol_id).or_else(|| {
             self.entry_policy
                 .s3_refusal(self.env, &self.syms[&symbol_id].name)
         }) {
+            self.notify_external_refusal(symbol_id, reason, now);
             outcome.refuse(reason);
             return Ok(());
         }
@@ -3780,6 +3879,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         // held through the send.
         let _admission = crate::admission::lock(self.account_id()).await;
         if let Some(reason) = self.pair_entry_refusal(symbol_id) {
+            self.notify_external_refusal(symbol_id, reason, now);
             outcome.refuse(reason);
             self.skip(symbol_id, &name, reason, detail, now).await;
             return Ok(());
@@ -4032,6 +4132,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                     .await;
             }
             Err(SendError::Refused(x)) => {
+                notify_broker_refusal(self.env, self.account_id(), &name, &x.reason);
                 outcome.refuse(&x.reason);
                 self.d.note(Some(&name), "refused", &x.reason, detail).await;
             }
