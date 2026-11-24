@@ -143,6 +143,8 @@ def bounded_text(path, limit):
 
 
 class Store:
+    database_path = Path("private") / "queue.sqlite3"
+
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
@@ -152,7 +154,7 @@ class Store:
         if self.private.is_symlink() or self.private.stat().st_uid != os.geteuid():
             raise RuntimeError("private state must belong to the coordinator")
         self.private.chmod(0o700)
-        self.db = self.private / "queue.sqlite3"
+        self.db = self.root / self.database_path
         with self.connect() as c:
             c.executescript("""
                 CREATE TABLE IF NOT EXISTS jobs (
@@ -1763,12 +1765,25 @@ def main():
     sub = p.add_subparsers(dest="command", required=True)
     for command in ("serve", "status", "report", "preflight", "stop", "resume"):
         sub.add_parser(command)
+    direction = sub.add_parser("direction-report", help="read a saved private daily Demo S3 direction report")
+    direction.add_argument("--date", type=dt.date.fromisoformat, help="SGT date (YYYY-MM-DD), default latest saved")
     enqueue = sub.add_parser("enqueue")
     enqueue.add_argument("task")
     acceptance = sub.add_parser("accept-repository", help="register private, exact approved artifact receipts; no inference or deployment")
     acceptance.add_argument("--job", type=int, required=True)
     acceptance.add_argument("--receipt", required=True)
     args = p.parse_args()
+    if args.command == "direction-report":
+        from monitoring.direction_schedule import read_saved_report
+        path = Path(os.environ.get("ENGINEERING_STATE_DIR", "/data")) / Store.database_path
+        try:
+            report = read_saved_report(path, args.date)
+        except (OSError, ValueError, sqlite3.Error):
+            p.exit(2, "Unable to read the saved direction report.\n")
+        if report is None:
+            p.exit(1, "No saved direction report for the requested date.\n")
+        print(json.dumps(report, indent=2))
+        return
     config = Config()
     coordinator = Coordinator(config)
     if args.command == "accept-repository":
