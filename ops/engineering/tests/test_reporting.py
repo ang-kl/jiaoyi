@@ -17,6 +17,28 @@ def data():
 
 
 class ReportTests(Fixture, unittest.TestCase):
+    def test_direction_section_shows_stages_and_distinguishes_unknown_from_zero(self):
+        stages = {"band_break": 1, "trend_pass": 0, "pullback_confirmation": None,
+                  "submitted": 0, "filled": 0}
+        result = {"buy": stages, "sell": dict.fromkeys(stages, 0), "unknown": dict.fromkeys(stages),
+                  "observation": "signal_observed", "pre_signal_blocks": {},
+                  "evaluated_rejections": {"buy": {"impulse_below_48bps": 1}},
+                  "admission_results": {}, "evidence_notes": {}}
+        daily = {"date_sgt": "2026-11-18", "source_status": "ok",
+                 "report": {"status": "partial", "symbols": {"BTCUSD": result}}}
+        page = r.render({**data(), "demo_s3_directions": daily})
+        self.assertIn("2026-11-18 SGT", page)
+        self.assertIn("<td>buy</td><td>1</td><td>0</td><td>—</td>", page)
+        self.assertIn("impulse_below_48bps (1)", page)
+        self.assertIn("signal observed", page)
+        self.assertNotIn("<td>unknown</td>", page)
+
+    def test_direction_section_reports_unavailable_day_without_manufacturing_counts(self):
+        section = r.render_demo_directions({"date_sgt": "2026-11-18",
+                                            "source_status": "unavailable", "report": None})
+        self.assertIn("unavailable", section)
+        self.assertNotIn("<table>", section)
+
     def test_source_incident_names_service_and_safe_per_route_receipts(self):
         incident = {"id": "source-1", "kind": "sources_unavailable", "severity": "critical",
                     "account_id": None, "strategy": None, "symbol": None,

@@ -23,6 +23,12 @@ default. `ENGINEERING_TELEGRAM_INTERVAL_SECONDS` optionally changes that cadence
 the requested initial six-hour audit is delivered separately. Delivery status
 and the reporter source digest appear under `/status.telegram_reporting`.
 
+### Daily Demo S3 directions
+
+At 00:05 Singapore time, Engineering starts the report for the preceding Singapore calendar day. The scheduled owner digest includes the latest dated table. The worker also keeps a private copy that the owner can read with `python3 /app/worker.py direction-report --date YYYY-MM-DD` inside the Engineering service.
+
+Read each symbol from the first recorded band break through the first recorded fill of an opening order. Repeated receipts for one setup or order can describe the same event. The table shows observed counts and identifies gaps. A session blocked before evaluation has no observed candidate direction. The report uses the existing read-only monitor database connection.
+
 Owner27October2026: individual stop-loss reviews are internal learning evidence.
 They produce no Telegram message, including retries of historical delivery
 receipts. The scheduled engineering digest excludes their individual rows,

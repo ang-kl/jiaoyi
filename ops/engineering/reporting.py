@@ -156,6 +156,56 @@ def stamp(value):
     return value.astimezone(SGT).strftime("%d %b %Y %H:%M SGT")
 
 
+def render_demo_directions(daily):
+    if daily is None:
+        return "<h2>Demo S3 directions</h2><p>Awaiting the first completed Singapore day report.</p>"
+
+    esc = lambda value: html.escape(str(value), quote=True)
+    heading = "<h2>Demo S3 directions · " + esc(daily["date_sgt"]) + " SGT</h2>"
+    report = daily["report"]
+    if daily["source_status"] != "ok" or report["status"] == "unavailable":
+        if daily.get("source_limit"):
+            return heading + "<p>The evidence exceeded the daily collection limit. Full counts are unavailable.</p>"
+        return heading + "<p>Decision evidence was unavailable for this day.</p>"
+
+    columns = ("band_break", "trend_pass", "pullback_confirmation", "submitted", "filled")
+    rows = []
+    reasons = []
+
+    def counts(label, values):
+        if values:
+            items = ", ".join(f"{esc(key)} ({esc(n)})" for key, n in sorted(values.items()))
+            reasons.append(f"<li>{esc(label)} · {items}</li>")
+
+    for symbol, result in report["symbols"].items():
+        for side in ("buy", "sell", "unknown"):
+            stages = result[side]
+            if side == "unknown" and not any(stages.get(key) for key in columns):
+                continue
+            cells = "".join("<td>" + (esc(stages[key]) if stages.get(key) is not None else "—")
+                            + "</td>" for key in columns)
+            observation = esc(result["observation"].replace("_", " "))
+            rows.append(f"<tr><th>{esc(symbol)}</th><td>{side}</td>{cells}<td>{observation}</td></tr>")
+        counts(symbol + " before signal evaluation", result["pre_signal_blocks"])
+        for side, rejected in (result["evaluated_rejections"] or {}).items():
+            counts(symbol + " " + side + " setup rejections", rejected)
+        for side, rejected in (result.get("post_confirmation_reasons") or {}).items():
+            counts(symbol + " " + side + " after confirmation", rejected)
+        counts(symbol + " order outcomes", result["admission_results"])
+        counts(symbol + " outcomes without a same-day trigger", result.get("admission_results_unpaired"))
+        counts(symbol + " evidence gaps", result["evidence_notes"])
+
+    return (heading + "<p>Band and trend counts use distinct decision marks. Confirmations count setups. "
+            "Submissions and fills count opening orders, including partial fills. Each stage uses its own "
+            "recorded day, so an order can fill the day after submission. A dash means evidence is missing. "
+            "Zero means no matching record was found.</p>"
+            "<table><tr><th>Symbol</th><th>Side</th><th>Band break</th><th>Trend pass</th>"
+            "<th>Pullback confirmed</th><th>Submitted</th><th>Filled</th><th>Evidence</th></tr>"
+            + "".join(rows) + "</table>"
+            + ("<details><summary>Blocks, rejections and evidence gaps</summary><ul>"
+               + "".join(reasons) + "</ul></details>" if reasons else ""))
+
+
 def render(data):
     esc = lambda value: html.escape(str(value), quote=True)
     cutoff = dt.datetime.fromisoformat(data["until"].replace("Z", "+00:00")).astimezone(SGT)
@@ -198,7 +248,8 @@ def render(data):
             "<p><b>Invariant benchmark:</b> each strategy/account's latest20 fully closed owned positions; "
             "≥73% net wins (15/20=75%) and the risk:reward objective1:1.38. Realized net payoff reference1.38 is measured separately from registered stop/target geometry. "
             "Fewer than20 is insufficient evidence; one passing overlapping window is not consistency.</p>"
-            "<h2>Delivered changes on main</h2><ul>" + commits + "</ul>"
+            + render_demo_directions(data.get("demo_s3_directions"))
+            + "<h2>Delivered changes on main</h2><ul>" + commits + "</ul>"
             "<h2>Worker attempts and unreleased candidates</h2><table><tr><th>Job</th><th>State</th><th>Candidate/result</th><th>Release diagnostic</th></tr>"
             + jobs + "</table>" + housekeeping + tests + "<h2>Changes added in this request / pending facts</h2><ul>" + notes + "</ul>"
             "<h2>AI engineering: how this works</h2><div class=flow>Persistent coordinator + SQLite queue → unprivileged Codex main agent → bounded sub-agents → scope checks + Git PR → exact-head CI → merge → Railway revision + behavior check</div>"
@@ -325,7 +376,8 @@ def collect(coordinator, hours=6, until=None):
                      + "; exact expiry instant was not supplied. Rotate before this date.")
     return {"since": since.isoformat(), "until": until.isoformat(), "state": coordinator.status()["state"],
             "sessions": coordinator.store.used(), "limit": coordinator.config.limit, "jobs": jobs, "commits": commits,
-            "notes": notes, "internal_review_count": internal_review_count}
+            "notes": notes, "internal_review_count": internal_review_count,
+            "demo_s3_directions": coordinator.reporter.direction_reports.latest()}
 
 
 class Reporter:
@@ -340,7 +392,9 @@ class Reporter:
             db.execute("CREATE TABLE IF NOT EXISTS engineering_report_delivery (id INTEGER PRIMARY KEY CHECK(id=1), next_due REAL NOT NULL, state TEXT NOT NULL, path TEXT, message_id INTEGER, last_error TEXT, retry_at REAL)")
             db.execute("INSERT OR IGNORE INTO engineering_report_delivery(id,next_due,state) VALUES(1,?,'waiting')", (time.time() + self.interval,))
         from market_validation import MarketValidation
+        from monitoring.direction_schedule import DirectionReports
         self.market_validation = MarketValidation(coordinator)
+        self.direction_reports = DirectionReports(coordinator)
 
     def incident_telegram_enabled(self):
         return self.env.get("ENGINEERING_INCIDENT_TELEGRAM_ENABLED", "1") == "1"
@@ -543,6 +597,7 @@ class Reporter:
         # independent observer and must never inherit this network latency.
         threading.Thread(target=self.incident_delivery_loop, daemon=True).start()
         threading.Thread(target=self.market_validation.run, daemon=True).start()
+        threading.Thread(target=self.direction_reports.run, name="demo-direction-reports", daemon=True).start()
         # Private read-only diagnostics explain retained failed proposals without
         # paying for another model attempt or exposing a public detail endpoint.
         for job in reversed(self.store.jobs(("failed",))[-10:]):
