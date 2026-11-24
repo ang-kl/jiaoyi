@@ -106,6 +106,28 @@ def _admission_counts(consumed, outcomes, notes):
     return matched, unpaired, reasons
 
 
+def _count_opening_orders(orders, start, end, stages, notes):
+    # A partial and its reconciliation share one opening key. Evaluate the two
+    # lifecycle timestamps independently, even for carry-ins across midnight.
+    order_groups = defaultdict(list)
+    for row in orders:
+        key = row.get("entry_key")
+        if isinstance(key, str) and key:
+            order_groups[key].append(row)
+        else:
+            notes["missing_order_identity"] += 1
+    for key, group in order_groups.items():
+        sides = {r.get("side") for r in group if r.get("side") in ("buy", "sell")}
+        side = next(iter(sides)) if len(sides) == 1 else "unknown"
+        for stage, field in (("submitted", "first_sent_at"), ("filled", "first_fill_at")):
+            times = [v for row in group if (v := instant(row.get(field))) is not None]
+            if times and start <= min(times) < end:
+                stages[side][stage].add(key)
+            if stage == "submitted" and not times:
+                notes["submission_time_unverified"] += 1
+    return bool(order_groups)
+
+
 def _symbol(rows, orders, start, end, decisions_complete, orders_complete):
     stages = {s: {k: set() for k in STAGES} for s in SIDES}
     failures = {s: defaultdict(set) for s in SIDES}
@@ -215,6 +237,7 @@ def _symbol(rows, orders, start, end, decisions_complete, orders_complete):
                 stages[side]["trend_pass"].add(identity)
             failures[side][reason].add(identity)
         elif reason == "cost_evidence_unavailable":
+            signal_seen = True
             # This occurs after mark_decision but before arm_window. The
             # producer does not persist the original quote or nominal mark.
             notes["band_crossed_without_quote_or_mark"] += 1
@@ -237,25 +260,7 @@ def _symbol(rows, orders, start, end, decisions_complete, orders_complete):
         stages[side]["trend_pass"].add(identity)
     admission, unpaired, post_reasons = _admission_counts(consumed, outcomes, notes)
 
-    # A partial and its reconciliation share one opening key. Evaluate the two
-    # lifecycle timestamps independently, even for carry-ins across midnight.
-    order_groups = defaultdict(list)
-    for row in orders:
-        key = row.get("entry_key")
-        if isinstance(key, str) and key:
-            order_groups[key].append(row)
-        else:
-            notes["missing_order_identity"] += 1
-    for key, group in order_groups.items():
-        sides = {r.get("side") for r in group if r.get("side") in ("buy", "sell")}
-        side = next(iter(sides)) if len(sides) == 1 else "unknown"
-        for stage, field in (("submitted", "first_sent_at"), ("filled", "first_fill_at")):
-            times = [v for row in group if (v := instant(row.get(field))) is not None]
-            if times and start <= min(times) < end:
-                stages[side][stage].add(key)
-            if stage == "submitted" and not times:
-                notes["submission_time_unverified"] += 1
-
+    has_orders = _count_opening_orders(orders, start, end, stages, notes)
     if not decisions_complete and not orders_complete:
         observation = "unavailable"
     elif not decisions_complete or not orders_complete:
@@ -264,8 +269,11 @@ def _symbol(rows, orders, start, end, decisions_complete, orders_complete):
         observation = "signal_observed"
     elif pre_signal:
         observation = "pre_signal_blocked"
-    elif order_groups:
+    elif has_orders:
         observation = "execution_only"
+    elif any(notes[code] for code in ("running_impulse_extended", "pullback_zone_touched",
+                                        "pullback_not_reached_expired", "invalidated_deep_retracement_gt_61_8pct")):
+        observation = "existing_arm_observed"
     elif preparation_seen:
         observation = "preparation_only"
     else:
@@ -312,7 +320,7 @@ def summarize_direction_evidence(evidence):
             "coverage": "Counts measure persisted evidence. Silent in-band quotes, unrecorded evaluations and unconsumed turns are unmeasured. Zero means zero recorded. Null means the collection is unavailable.",
             "rejections": "Distinct session/mark/side by rejection reason. One mark can carry several reasons as quotes change.",
             "admission": "One status per in-day consumption receipt. Outcomes with no matching same-day consumption are separate and may carry in from an earlier day.",
-            "blocks": "Pre-signal block counts are distinct diagnostic receipts. The producer suppresses unchanged reasons; these are not counts of missed trades.",
+            "blocks": "Pre-signal block counts are distinct diagnostic receipts. The producer suppresses unchanged reasons, so the number of missed trades is unknown.",
         },
         "symbols": {s: _symbol(decisions[s], orders[s], start, end, decisions_ok, orders_ok) for s in CORE_SYMBOLS},
     }

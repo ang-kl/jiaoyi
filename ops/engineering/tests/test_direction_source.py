@@ -2,6 +2,7 @@
 import datetime as dt
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -45,8 +46,10 @@ class SourceTests(unittest.TestCase):
 
     def test_local_sql_keeps_directions_and_first_receipts_in_their_own_window(self):
         container = os.environ.get('DIRECTION_REPORT_TEST_POSTGRES')
-        if container not in ('jiaoyi-direction-test-postgres', 'jiaoyi-dev-postgres'):
+        if not container:
             self.skipTest('set DIRECTION_REPORT_TEST_POSTGRES to a local development fixture container')
+        self.assertTrue(container in ('jiaoyi-direction-test-postgres', 'jiaoyi-dev-postgres')
+                        or re.fullmatch(r'[0-9a-f]{12,64}', container), 'expected a test container name or ID')
         sql = """
 CREATE TEMP TABLE accounts(account_id bigint,environment text);
 CREATE TEMP TABLE trading_decisions(id bigint,account_id bigint,at timestamptz,symbol text,

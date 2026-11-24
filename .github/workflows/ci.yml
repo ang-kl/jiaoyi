@@ -40,6 +40,10 @@ jobs:
         run: node --test crates/jiaoyi/tests/web/owner_assessments.test.mjs
       - name: research scorecards
         run: python3 -m unittest discover -s ops/research -p 'test_*.py'
+      - name: Demo S3 report query against PostgreSQL
+        env:
+          DIRECTION_REPORT_TEST_POSTGRES: ${{ job.services.postgres.id }}
+        run: python3 -m unittest discover -s ops/engineering/tests -p test_direction_source.py -v
       - name: research JSON parity and exit adapter
         run: cargo test -p jiaoyi-core --example class_prediction_study --example context_exit_replay --example macro_pullback_replay --example forensic18407_replay --locked
       - name: test
