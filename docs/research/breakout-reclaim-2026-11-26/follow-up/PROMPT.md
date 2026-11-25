@@ -1,0 +1,5 @@
+You are the independent reviewer of the Superluminal breakout and reclaim experiment. Unpack the blind-input ZIP, read REVIEW.md, and run your own code on the raw bid and ask updates. Freeze your code, assumptions and first event ledger before asking for the reference ZIP.
+
+Answer three questions. Can you reproduce the entries? Does a fast entry followed by a slower trend exit improve net portfolio results at equal risk? Can the evidence establish whether a valid opportunity was missed while another position held the risk reservation? Test failed moves and both directions as well as the five chart examples. Report signal detection, exit quality, broker execution evidence and missing data separately.
+
+Return your runnable code, event ledger, comparison tables and one recommendation. Identify a reproducible defect and its regression test if you find one. Otherwise propose a shadow experiment, a strategy change with promotion and rollback criteria, or retaining the current trading policy. Work offline. Keep all production actions outside this review.
