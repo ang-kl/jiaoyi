@@ -1,0 +1,21 @@
+{
+  "start_utc": "2026-11-05T00:20:00Z",
+  "end_utc_exclusive": "2026-11-05T02:20:00Z",
+  "slippage_bps_per_side": 0,
+  "fee_bps_per_side": 0,
+  "symbols": {
+    "BTCUSD": {
+      "quotes_in_window": 31657,
+      "quotes_with_valid_lookback": 27445,
+      "gaps_over_10s": 1,
+      "breaches_low": 6,
+      "breaches_high": 13,
+      "same_time_rows_collapsed": 0,
+      "same_time_changed_quotes": 0,
+      "signals": 21,
+      "outcomes": {
+        "completed": 21
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+# Breakout and reclaim event study
+
+The target is 25 November 2026 23:00 through 26 November 01:00 Asia/Singapore (15:00–17:00 UTC on 25 November). Use broker quotes from 14:44–17:06 UTC for warm-up and exits. Keep each Live and Demo feed and each connection session separate. Instruments are XAUUSD, BTCUSD, JPN225 and USDJPY. Cash exposure and account-book comparisons require separate account records.
+
+## Rules fixed before reading replay outcomes
+
+- For the available independent 5 November captures, evaluate the two hours from 20 minutes through 140 minutes after the archive's session start. BTCUSD and JPN225 use 00:20–02:20 UTC. XAUUSD and USDJPY use 07:20–09:20 UTC. These are local session samples on one different date, with different hours from the event of interest.
+- At the start of each minute, calculate the highest and lowest midpoint of the prior 15 completed, consecutive minutes. Exclude partial warm-up and reset after a quote gap over 10 seconds. For the archive, only use two-sided quotes with each side at most two seconds old.
+- The first crossing of an edge in a minute arms that edge for up to 60 seconds. Freeze the level and the prevailing full spread. Use a one-basis-point buffer when the spread is zero. A continuation holds beyond the edge by that buffer. A reclaim crosses back inside the same level by that buffer. Require two seconds of persistence on distinct observed quotes. Use the bid for an upside confirmation and the ask for a downside confirmation. Symmetric longs and shorts, with one observation per pattern for that breach.
+- Enter at the first subsequent distinct quote, buying at ask or selling at bid, and exit on the executable side five minutes later. The primary outcome is the signed five-minute return in basis points after crossing the spread. Report an extra one basis point per side as a cost sensitivity. Commission schedules, latency and broker slippage are unmeasured. These are hypothetical quote fills.
+- Show all four symbols, both patterns, event counts and return distributions. As a dependence check, take only the first qualifying signal while a five-minute position is open per symbol and pattern. Small samples and handpicked chart examples cannot establish a deployable strategy. Do not select parameters after seeing the results.
+- Assess the proposed risk reservation only if executable quotes, synchronized book and reservation state, risk and costs allow reconstruction of the competing positions. Comparing independent signal returns is not a portfolio comparison.
