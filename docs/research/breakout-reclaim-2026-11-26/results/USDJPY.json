@@ -1,0 +1,21 @@
+{
+  "start_utc": "2026-11-05T07:20:00Z",
+  "end_utc_exclusive": "2026-11-05T09:20:00Z",
+  "slippage_bps_per_side": 0,
+  "fee_bps_per_side": 0,
+  "symbols": {
+    "USDJPY": {
+      "quotes_in_window": 15067,
+      "quotes_with_valid_lookback": 15067,
+      "gaps_over_10s": 0,
+      "breaches_low": 7,
+      "breaches_high": 23,
+      "same_time_rows_collapsed": 0,
+      "same_time_changed_quotes": 0,
+      "signals": 35,
+      "outcomes": {
+        "completed": 35
+      }
+    }
+  }
+}

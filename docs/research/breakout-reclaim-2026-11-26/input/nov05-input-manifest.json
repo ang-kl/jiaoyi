@@ -1,0 +1,145 @@
+{
+  "source_archive": "docs/Jiaoyi_Fresh_Market_Data_2026-11-05.zip",
+  "archive_sha256": "b1d1c7b7985440755ce8c115a4c71f6f28d6909a2e4f300891924c7a5cd012d5",
+  "source_revision": "20a5a7ebca963c82e6e0482b93f177feca341b96",
+  "max_age_each_side_ms": 2000,
+  "rule": "Same-timestamp updates are combined before use. Repeated prices for a side at one timestamp are collapsed. Differing same-side prices at an instant invalidate that side until the next unambiguous side update. Require both sides positive and bid <= ask. No forward look, no synthetic interpolation, no output outside the half-open original four-hour request.",
+  "feeds": {
+    "XAUUSD": {
+      "member": "data/XAUUSD.json",
+      "sha256_original_json": "dcccfd4cb68751e4633bd298971f8e01fbe65383758a400e6575c88001879f80",
+      "reconstructed_csv": "XAUUSD-20261105.csv",
+      "sha256_csv": "98f9329112af2c194706216993be5878a258087e03da35ad74ece9a62986f93c",
+      "source": "cTrader Open API separate BID/ASK tick history",
+      "environment": "demo",
+      "requested_from": "2026-11-05T07:00:00Z",
+      "requested_to_exclusive": "2026-11-05T11:00:00Z",
+      "first_quote": "2026-11-05T07:00:00.171Z",
+      "last_quote": "2026-11-05T10:59:59.984Z",
+      "counts": {
+        "bids_source_rows": 40184,
+        "bids_outside_requested_bounds": 18,
+        "asks_source_rows": 40120,
+        "asks_outside_requested_bounds": 18,
+        "distinct_source_timestamps": 41596,
+        "emitted": 41588,
+        "dropped_stale": 8
+      },
+      "older_side_age_ms_percentile": {
+        "50": 0,
+        "90": 0,
+        "99": 603,
+        "100": 1992
+      },
+      "accepted_quote_gap_ms_percentile": {
+        "50": 262,
+        "90": 590,
+        "99": 1110,
+        "100": 14841
+      },
+      "accepted_quote_gaps_gt_10_seconds": 1
+    },
+    "BTCUSD": {
+      "member": "data/BTCUSD.json",
+      "sha256_original_json": "642c16bb872dfa28601ba4da1f33891ab8736f0da006d736c3d387af23eeeb21",
+      "reconstructed_csv": "BTCUSD-20261105.csv",
+      "sha256_csv": "281281c70d9cb30c0ced4cf35483ae7f9bc5ae9fba0902e1deb184425acf5b0d",
+      "source": "cTrader Open API separate BID/ASK tick history",
+      "environment": "demo",
+      "requested_from": "2026-11-05T00:00:00Z",
+      "requested_to_exclusive": "2026-11-05T04:00:00Z",
+      "first_quote": "2026-11-05T00:00:00.009Z",
+      "last_quote": "2026-11-05T03:59:59.500Z",
+      "counts": {
+        "bids_source_rows": 63220,
+        "bids_outside_requested_bounds": 23,
+        "asks_source_rows": 63222,
+        "asks_outside_requested_bounds": 23,
+        "distinct_source_timestamps": 63212,
+        "emitted": 63212
+      },
+      "older_side_age_ms_percentile": {
+        "50": 0,
+        "90": 0,
+        "99": 0,
+        "100": 1800
+      },
+      "accepted_quote_gap_ms_percentile": {
+        "50": 201,
+        "90": 283,
+        "99": 601,
+        "100": 14229
+      },
+      "accepted_quote_gaps_gt_10_seconds": 1
+    },
+    "JPN225": {
+      "member": "data/JPN225.json",
+      "sha256_original_json": "f3c550832a902e3e02497f3adcd6dd6cdb9af46ede46b6ae760d00731fadbcbf",
+      "reconstructed_csv": "JPN225-20261105.csv",
+      "sha256_csv": "f4dac15ce66712948f4eb02ecccafdd10de123593557235715c167316fee33a3",
+      "source": "cTrader Open API separate BID/ASK tick history",
+      "environment": "demo",
+      "requested_from": "2026-11-05T00:00:00Z",
+      "requested_to_exclusive": "2026-11-05T04:00:00Z",
+      "first_quote": "2026-11-05T00:00:00.118Z",
+      "last_quote": "2026-11-05T03:59:59.152Z",
+      "counts": {
+        "bids_source_rows": 47530,
+        "bids_outside_requested_bounds": 14,
+        "asks_source_rows": 47524,
+        "asks_outside_requested_bounds": 14,
+        "distinct_source_timestamps": 47522,
+        "emitted": 47522
+      },
+      "older_side_age_ms_percentile": {
+        "50": 0,
+        "90": 0,
+        "99": 0,
+        "100": 931
+      },
+      "accepted_quote_gap_ms_percentile": {
+        "50": 202,
+        "90": 528,
+        "99": 1254,
+        "100": 13888
+      },
+      "accepted_quote_gaps_gt_10_seconds": 1
+    },
+    "USDJPY": {
+      "member": "data/USDJPY.json",
+      "sha256_original_json": "740c70e56c2a58d6a744b508f11ea8596f5bf3ab5ca9857a79574a0783b9fc4e",
+      "reconstructed_csv": "USDJPY-20261105.csv",
+      "sha256_csv": "5fd6ddd54663d465367c460ba33bf749edb661ed22e2cfa6bb650a378ac4fbab",
+      "source": "cTrader Open API separate BID/ASK tick history",
+      "environment": "demo",
+      "requested_from": "2026-11-05T07:00:00Z",
+      "requested_to_exclusive": "2026-11-05T11:00:00Z",
+      "first_quote": "2026-11-05T07:00:00.401Z",
+      "last_quote": "2026-11-05T10:59:59.831Z",
+      "counts": {
+        "bids_source_rows": 22973,
+        "bids_outside_requested_bounds": 13,
+        "asks_source_rows": 22767,
+        "asks_outside_requested_bounds": 18,
+        "distinct_source_timestamps": 28514,
+        "dropped_missing_side": 1,
+        "emitted": 27670,
+        "dropped_stale": 843,
+        "emitted_locked": 368
+      },
+      "older_side_age_ms_percentile": {
+        "50": 0,
+        "90": 735,
+        "99": 1728,
+        "100": 2000
+      },
+      "accepted_quote_gap_ms_percentile": {
+        "50": 259,
+        "90": 1022,
+        "99": 3510,
+        "100": 17161
+      },
+      "accepted_quote_gaps_gt_10_seconds": 7
+    }
+  }
+}
