@@ -40,6 +40,14 @@ jobs:
         run: node --test crates/jiaoyi/tests/web/owner_assessments.test.mjs
       - name: research scorecards
         run: python3 -m unittest discover -s ops/research -p 'test_*.py'
+      - name: breakout observer and exit replay
+        run: |
+          study=docs/research/breakout-reclaim-2026-11-26/follow-up
+          python3 "$study/scripts/verify_shadow_detector.py"
+          python3 -m unittest discover -s "$study/scripts" -p test_trailing_exit.py
+          python3 "$study/scripts/trailing_exit.py" "$RUNNER_TEMP/trailing-exit"
+          diff -u "$study/trailing-exit/events.csv" "$RUNNER_TEMP/trailing-exit/events.csv"
+          diff -u "$study/trailing-exit/summary.csv" "$RUNNER_TEMP/trailing-exit/summary.csv"
       - name: Demo S3 report query against PostgreSQL
         env:
           DIRECTION_REPORT_TEST_POSTGRES: ${{ job.services.postgres.id }}

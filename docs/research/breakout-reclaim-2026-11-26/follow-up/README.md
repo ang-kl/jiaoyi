@@ -1,5 +1,7 @@
 # Superluminal breakout research follow-up
 
+**Subsequent exit test.** On 104 matched entries, the three-bar trailing exit averaged -4.85 bp against -0.74 bp at five minutes. The follow-up decision is to observe breakouts and retain deployed stop management. [Paired results and verification instructions](trailing-exit/README.md)
+
 **26 November 2026 · Singapore.** Retain the current Live reservation. The 5 November broker replay provides evidence for testing whether a position can survive a pullback and capture a longer move. Across the original four markets, two-hour sell reclaims gained 12.44 basis points (bp) on average while buy reclaims lost 4.94 bp. Both results came from a single date. The overnight gold opportunity and its cost relative to holding silver remain unmeasured.
 
 ## The 5 November baseline

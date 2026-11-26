@@ -1317,6 +1317,7 @@ impl<'a> Decisions<'a> {
 pub struct Trader<'a, 'c> {
     entry_policy: crate::config::EntryPolicy,
     fast_cache: fast_entry::Cache,
+    breakout_shadow: Option<crate::breakout_shadow::Observer>,
     human_locks: std::collections::HashSet<i64>,
     other_program_symbols: std::collections::HashSet<i64>,
     owner_pause_active: bool,
@@ -1393,13 +1394,37 @@ impl<'a, 'c> Trader<'a, 'c> {
         self.syms.values().find(|s| s.name == peer).map(|s| s.id)
     }
 
+    fn peer_is_occupied(&self, peer: i64, book_current: bool) -> bool {
+        (book_current && self.pair_occupied_symbols.contains(&peer))
+            || self.own.values().any(|p| p.symbol_id == peer)
+            || self.pending.iter().any(|p| p.symbol_id == peer)
+    }
+
     fn pair_entry_refusal(&self, symbol_id: i64) -> Option<&'static str> {
         let peer = self.peer_id(symbol_id)?;
-        let broker_occupied = self.book_is_current() && self.pair_occupied_symbols.contains(&peer);
-        (broker_occupied
-            || self.own.values().any(|p| p.symbol_id == peer)
-            || self.pending.iter().any(|p| p.symbol_id == peer))
-        .then_some(PAIR_OCCUPANCY)
+        self.peer_is_occupied(peer, self.book_is_current())
+            .then_some(PAIR_OCCUPANCY)
+    }
+
+    /// Sample already-known sibling exposure for research only. The actor
+    /// already checked the connection revision for this tick's book refresh.
+    fn sample_shadow_reservations(&self, book_current: bool) {
+        let Some(observer) = &self.breakout_shadow else {
+            return;
+        };
+        let at = Utc::now();
+        let reservations = observer.reservations();
+        if !book_current {
+            reservations.record(at, []);
+            return;
+        }
+        reservations.record(
+            at,
+            self.syms.values().filter_map(|s| {
+                let peer = self.peer_id(s.id)?;
+                Some((s.id, self.peer_is_occupied(peer, true)))
+            }),
+        );
     }
 
     fn notify_external_refusal(&self, id: i64, reason: &'static str, now: DateTime<Utc>) {
@@ -1643,6 +1668,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         let mut t = Trader {
             entry_policy,
             fast_cache: Default::default(),
+            breakout_shadow: None,
             human_locks: Default::default(),
             other_program_symbols: Default::default(),
             owner_pause_active: snap.integer(crate::limits::S3.pause_key).ok() != Some(0),
@@ -1883,6 +1909,10 @@ impl<'a, 'c> Trader<'a, 'c> {
             self.deposit = fresh.deposit;
         }
         if !added.is_empty() {
+            if let Some(observer) = &self.breakout_shadow {
+                observer
+                    .update_symbols(self.syms.values().map(|s| (s.id, s.name.clone())).collect());
+            }
             self.session.subscribe_spots(&added).await?;
         }
         Ok(())
@@ -4633,6 +4663,16 @@ pub async fn run_session_with_policy(
     let ids: Vec<i64> = t.syms.keys().copied().collect();
     let mut spots = conn.spot_events();
     let mut execs = conn.executions();
+    if crate::breakout_shadow::enabled(std::env::var("JIAOYI_BREAKOUT_SHADOW").ok().as_deref()) {
+        t.breakout_shadow = Some(crate::breakout_shadow::Observer::start(
+            conn.spot_events(),
+            account_id,
+            env,
+            conn.entry_generation(),
+            t.syms.values().map(|s| (s.id, s.name.clone())).collect(),
+            shutdown.clone(),
+        ));
+    }
     session.subscribe_spots(&ids).await?;
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(r0.reconcile_secs));
     reconcile_tick.tick().await;
@@ -4694,7 +4734,9 @@ pub async fn run_session_with_policy(
                     specs_tx.send_replace(preopen::specs(pool, account_id, &t.syms, t.deposit.is_some()).await?);
                 },
                 _ = clock.tick() => {
-                    if t.human_book_revision != Some(conn.entry_revision(account_id)) {
+                    let book_current = t.book_is_current();
+                    t.sample_shadow_reservations(book_current);
+                    if !book_current {
                         t.refresh_human_book(Utc::now()+offset).await?;
                     }
                     crate::fast_monitor::observe(live, account_id, "session_exit", t.session_end(Utc::now()+offset)).await?;
