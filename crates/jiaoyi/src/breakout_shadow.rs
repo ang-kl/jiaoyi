@@ -193,6 +193,51 @@ impl Feed {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support {
+    use std::io::{Result, Write};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Captured {
+        pub(crate) fn install() -> (Self, tracing::subscriber::DefaultGuard) {
+            let bytes = Self::default();
+            let writer = bytes.clone();
+            let guard = tracing::subscriber::set_default(
+                tracing_subscriber::fmt()
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish(),
+            );
+            (bytes, guard)
+        }
+
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    pub(crate) async fn wait_for_closed_feed(observer: &mut super::Observer) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut observer.task)
+            .await
+            .expect("observer did not drain its closed feed")
+            .expect("observer task panicked");
+    }
+
+    impl Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use jiaoyi_ctrader::messages::ProtoOaSpotEvent;
@@ -223,36 +268,12 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn observer_logs_one_hypothetical_reserved_gold_signal_from_the_session_receiver() {
-        use std::io::{Result, Write};
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl Write for Captured {
-            fn write(&mut self, buf: &[u8]) -> Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> Result<()> {
-                Ok(())
-            }
-        }
-
-        let bytes = Captured::default();
-        let writer = bytes.clone();
-        let _capture = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .without_time()
-                .with_ansi(false)
-                .with_writer(move || writer.clone())
-                .finish(),
-        );
+        let (bytes, _capture) = test_support::Captured::install();
         // Synthetic receipt times cover the full warm-up without a 15-minute live feed.
         // This is the same bounded receiver and worker used by the strategy session.
         let (quotes, receiver) = broadcast::channel(2048);
         let (_trigger, stop) = crate::shutdown::channel();
-        let observer = Observer::start(
+        let mut observer = Observer::start(
             receiver,
             ACCOUNT,
             Environment::Demo,
@@ -276,14 +297,8 @@ mod tests {
         }
         drop(quotes);
         // Closing the source drains pending quotes before the receiver reports Closed.
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !observer.task.is_finished() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        let log = String::from_utf8(bytes.0.lock().unwrap().clone()).unwrap();
+        test_support::wait_for_closed_feed(&mut observer).await;
+        let log = bytes.text();
         assert!(log.contains("breakout shadow feed gap"), "{log}");
         let rows: Vec<&str> = log
             .lines()

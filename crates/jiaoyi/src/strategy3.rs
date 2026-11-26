@@ -10,6 +10,8 @@ mod exposure_fx;
 mod fast_entry;
 pub mod preopen;
 mod session_end;
+#[cfg(test)]
+mod shadow_broker_tests;
 mod trigger_outcome;
 pub use session_end::MarketClosedRetry;
 use trigger_outcome::TriggerOutcome;
