@@ -1,7 +1,6 @@
 //! Entry-only validation at the final controlled point before a frame write.
 //! Quotes are supplied by the socket reader, independently of strategy work.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -57,6 +56,7 @@ pub enum Signal {
         admitted_entry: f64,
         price_digits: i32,
         peer: Option<(i64, f64)>,
+        accounted_book: Option<crate::trading::S3BookProof>,
         proof: jiaoyi_core::strategy3::macro_pullback::TurnProof,
         margin: Option<crate::margin::CachedGuard>,
         calendar: Option<crate::market_hours::ContractCalendar>,
@@ -516,24 +516,41 @@ impl EntryGuard {
     /// produced this generation/revision/epoch-bound preparation snapshot.
     pub(crate) fn validate_pair_occupancy(
         &self,
-        occupied_symbols: &[i64],
-        external_symbols: &HashSet<i64>,
-    ) -> Result<(), &'static str> {
-        if let Signal::PullbackConfirmed { peer, .. } = &self.signal {
+        book: &crate::trading::PairBook,
+    ) -> Result<bool, &'static str> {
+        if let Signal::PullbackConfirmed {
+            peer,
+            accounted_book,
+            ..
+        } = &self.signal
+        {
             let Some((peer_id, _)) = peer else {
                 return Err("pair_risk_reservation_unknown");
             };
             if *peer_id == self.symbol_id {
                 return Err("pair_risk_reservation_unknown");
             }
-            if occupied_symbols.contains(peer_id) {
-                if external_symbols.contains(peer_id) {
+            if book.metals_peer.is_some_and(|id| id != *peer_id) {
+                return Err("pair_risk_reservation_unknown");
+            }
+            if book.occupied.contains(peer_id) {
+                if book.external.contains(peer_id) {
                     return Err(crate::trading::EXTERNAL_PAIR_ENTRY_BLOCK);
+                }
+                if let Some(expected) = &book.accounted_book {
+                    return if accounted_book.as_ref() == Some(expected) {
+                        Ok(true)
+                    } else {
+                        Err("pair_risk_reservation_account_changed")
+                    };
                 }
                 return Err("pair_risk_reservation_active");
             }
+            if accounted_book.is_some() {
+                return Err("pair_risk_reservation_account_changed");
+            }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -948,6 +965,7 @@ mod tests {
             admitted_entry: 100.0 + sign * 6.01,
             price_digits: 2,
             peer: Some((22, 200.0)),
+            accounted_book: None,
             proof: jiaoyi_core::strategy3::macro_pullback::TurnProof {
                 origin: 100.0,
                 extreme: 100.0 + sign * 10.0,
@@ -1027,7 +1045,7 @@ mod tests {
         let now = Utc::now();
         for side in [Side::Buy, Side::Sell] {
             let sign = if side == Side::Buy { 1.0 } else { -1.0 };
-            let g = confirmed_guard(side, now);
+            let mut g = confirmed_guard(side, now);
             let peer = |bps: f64, at| {
                 let mid = 200.0 * (1.0 + sign * bps / 10000.0);
                 Quote {
@@ -1052,11 +1070,33 @@ mod tests {
                 g.validate_peer(None, now).unwrap_err().code,
                 "ENTRY_PEER_HOLD_UNVERIFIED"
             );
-            assert!(g.validate_pair_occupancy(&[999], &HashSet::new()).is_ok());
-            let external = HashSet::from([999]);
+            let mut book = crate::trading::PairBook {
+                occupied: [999].into(),
+                external: [999].into(),
+                metals_peer: None,
+                accounted_book: None,
+                pending_order: None,
+            };
+            assert_eq!(g.validate_pair_occupancy(&book), Ok(false));
+            book.occupied.insert(22);
             assert_eq!(
-                g.validate_pair_occupancy(&[22, 999], &external),
+                g.validate_pair_occupancy(&book),
                 Err("pair_risk_reservation_active")
+            );
+            book.metals_peer = Some(22);
+            book.accounted_book = Some(crate::trading::S3BookProof::new(&[], &[]));
+            assert_eq!(
+                g.validate_pair_occupancy(&book),
+                Err("pair_risk_reservation_account_changed")
+            );
+            if let Signal::PullbackConfirmed { accounted_book, .. } = &mut g.signal {
+                *accounted_book = book.accounted_book.clone();
+            }
+            assert_eq!(g.validate_pair_occupancy(&book), Ok(true));
+            book.external.insert(22);
+            assert_eq!(
+                g.validate_pair_occupancy(&book),
+                Err(crate::trading::EXTERNAL_PAIR_ENTRY_BLOCK)
             );
         }
     }

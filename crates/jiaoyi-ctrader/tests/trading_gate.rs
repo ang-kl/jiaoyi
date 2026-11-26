@@ -30,6 +30,8 @@ struct MemLedger {
     fail: bool,
     fail_fill_receipt: bool,
     margin_unavailable: bool,
+    unresolved_open: bool,
+    accounted_peer_order: Arc<Mutex<Option<i64>>>,
     intent_delay: Duration,
     fail_unsent_receipt: bool,
     fail_guard_receipt: bool,
@@ -60,6 +62,19 @@ impl Ledger for MemLedger {
         } else {
             Ok(200.0)
         }
+    }
+
+    async fn margin_has_unresolved_open(&self, _: i64) -> Result<bool, String> {
+        Ok(self.unresolved_open)
+    }
+    async fn accounted_s3_peer_order(
+        &self,
+        _: i64,
+        _: i64,
+        _: &pb::ProtoOaReconcileRes,
+        _: f64,
+    ) -> Result<Option<i64>, String> {
+        Ok(*self.accounted_peer_order.lock().unwrap())
     }
 
     async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
@@ -2377,15 +2392,83 @@ async fn s3_pending_orders_block_with_distinct_reasons_then_release_without_canc
     }
 }
 
+fn confirmed_pair_guard(
+    p: &jiaoyi_ctrader::trading::PreparedEntry,
+    accounted_book: Option<jiaoyi_ctrader::trading::S3BookProof>,
+) -> jiaoyi_ctrader::entry_guard::EntryGuard {
+    use jiaoyi_ctrader::entry_guard::{EntryGuard, Signal};
+    let now = chrono::Utc::now();
+    EntryGuard {
+        connection_generation: p.generation(),
+        account_revision: p.revision(),
+        account_id: ACCOUNT,
+        symbol_id: ETH,
+        side: Side::Buy,
+        signal: Signal::PullbackConfirmed {
+            origin: 2990.,
+            level: 3000.,
+            impulse_range: 20.,
+            admitted_entry: 3002.5,
+            price_digits: 2,
+            peer: Some((5, 200.)),
+            accounted_book,
+            proof: jiaoyi_core::strategy3::macro_pullback::TurnProof {
+                origin: 2990.,
+                extreme: 3010.,
+                long: true,
+                touched_at: now - chrono::Duration::seconds(2),
+                turn_extreme: 2998.8,
+                turn_extreme_at: now - chrono::Duration::seconds(1),
+                confirmed_at: now,
+                confirmed_bid: 3000.,
+                confirmed_ask: 3001.,
+            },
+            margin: p.receipt.fx_guard.clone(),
+            calendar: Some(p.calendar.clone()),
+        },
+        cost: None,
+        expires: p.expires(),
+    }
+}
+
 #[tokio::test]
 async fn confirmed_prepared_pair_checks_exact_broker_book_before_consuming_intent() {
-    use jiaoyi_ctrader::entry_guard::{EntryGuard, Signal};
-    for (label, expected) in [
-        (None, jiaoyi_ctrader::trading::EXTERNAL_PAIR_ENTRY_BLOCK),
-        (Some("jiaoyi-s1"), "pair_risk_reservation_active"),
-        (Some("jiaoyi-s3"), "pair_risk_reservation_active"),
+    for (candidate, sibling, label, expected) in [
+        (
+            "XAUUSD",
+            "XAGUSD",
+            None,
+            jiaoyi_ctrader::trading::EXTERNAL_PAIR_ENTRY_BLOCK,
+        ),
+        (
+            "XAUUSD",
+            "XAGUSD",
+            Some("jiaoyi-s1"),
+            "pair_risk_reservation_active",
+        ),
+        (
+            "ETHUSD",
+            "BTCUSD",
+            Some("jiaoyi-s3"),
+            "pair_risk_reservation_active",
+        ),
+        (
+            "SpotCrude",
+            "SpotBrent",
+            Some("jiaoyi-s3"),
+            "pair_risk_reservation_active",
+        ),
+        (
+            "US500",
+            "NAS100",
+            Some("jiaoyi-s3"),
+            "pair_risk_reservation_active",
+        ),
     ] {
         let mut f = prepared_fake();
+        for (symbol, name) in f.light_symbols.iter_mut().zip([candidate, sibling]) {
+            symbol.symbol_name = Some(name.into());
+        }
         f.quotes
             .insert(5, vec![(Some(20_050_000), Some(20_070_000))]);
         f.positions.lock().unwrap().push(position(777, 5, label));
@@ -2399,39 +2482,6 @@ async fn confirmed_prepared_pair_checks_exact_broker_book_before_consuming_inten
         let ledger = MemLedger::default();
         let command = open_s3(Some(1_000_000));
         let policy = on();
-        let make_guard = |p: &jiaoyi_ctrader::trading::PreparedEntry| {
-            let now = chrono::Utc::now();
-            EntryGuard {
-                connection_generation: p.generation(),
-                account_revision: p.revision(),
-                account_id: ACCOUNT,
-                symbol_id: ETH,
-                side: Side::Buy,
-                signal: Signal::PullbackConfirmed {
-                    origin: 2990.,
-                    level: 3000.,
-                    impulse_range: 20.,
-                    admitted_entry: 3002.5,
-                    price_digits: 2,
-                    peer: Some((5, 200.)),
-                    proof: jiaoyi_core::strategy3::macro_pullback::TurnProof {
-                        origin: 2990.,
-                        extreme: 3010.,
-                        long: true,
-                        touched_at: now - chrono::Duration::seconds(2),
-                        turn_extreme: 2998.8,
-                        turn_extreme_at: now - chrono::Duration::seconds(1),
-                        confirmed_at: now,
-                        confirmed_bid: 3000.,
-                        confirmed_ask: 3001.,
-                    },
-                    margin: p.receipt.fx_guard.clone(),
-                    calendar: Some(p.calendar.clone()),
-                },
-                cost: None,
-                expires: p.expires(),
-            }
-        };
         let prepared = jiaoyi_ctrader::trading::prepare_entry(
             &session,
             &allow(),
@@ -2442,7 +2492,7 @@ async fn confirmed_prepared_pair_checks_exact_broker_book_before_consuming_inten
         )
         .await
         .unwrap();
-        let guard = make_guard(&prepared);
+        let guard = confirmed_pair_guard(&prepared, None);
         let result = jiaoyi_ctrader::trading::send_prepared_entry(
             &session,
             &allow(),
@@ -2489,7 +2539,7 @@ async fn confirmed_prepared_pair_checks_exact_broker_book_before_consuming_inten
         )
         .await
         .unwrap();
-        let guard = make_guard(&released);
+        let guard = confirmed_pair_guard(&released, None);
         let sent = jiaoyi_ctrader::trading::send_prepared_entry(
             &session,
             &allow(),
@@ -2506,4 +2556,150 @@ async fn confirmed_prepared_pair_checks_exact_broker_book_before_consuming_inten
         assert!(matches!(sent.outcome, Outcome::Filled { .. }));
         assert_eq!(orders(&log), 1);
     }
+}
+
+#[tokio::test]
+async fn owned_metals_require_the_same_accounted_book_on_prepared_and_fresh_dispatch() {
+    use jiaoyi_ctrader::trading::{prepare_entry, send_entry, send_prepared_entry, S3BookProof};
+    for prepared_send in [false, true] {
+        let mut f = prepared_fake();
+        for (symbol, name) in f.light_symbols.iter_mut().zip(["XAUUSD", "XAGUSD"]) {
+            symbol.symbol_name = Some(name.into());
+        }
+        f.quotes
+            .insert(5, vec![(Some(20_050_000), Some(20_070_000))]);
+        let metal = position(777, 5, Some("jiaoyi-s3"));
+        f.positions.lock().unwrap().push(metal.clone());
+        let (conn, log) = f.spawn();
+        let session = session_on(&conn).await;
+        let mut quotes = conn.spot_events();
+        session.subscribe_spots(&[ETH, 5]).await.unwrap();
+        quotes.recv().await.unwrap();
+        quotes.recv().await.unwrap();
+        let ledger = MemLedger::default();
+        let cmd = open_s3(Some(1_000_000));
+        let policy = on();
+        let prepared = prepare_entry(&session, &allow(), &ledger, &policy, &cmd, false)
+            .await
+            .unwrap();
+        let mut changed = metal.clone();
+        changed.trade_data.volume += 1;
+        for (key, expected, admitted) in [
+            ("missing-book", None, false),
+            ("old-volume", Some(S3BookProof::new(&[changed], &[])), false),
+            ("exact-book", Some(S3BookProof::new(&[metal], &[])), true),
+        ] {
+            let guard = confirmed_pair_guard(&prepared, expected);
+            let wait = Duration::from_secs(1);
+            let sent = if prepared_send {
+                send_prepared_entry(
+                    &session,
+                    &allow(),
+                    &ledger,
+                    &policy,
+                    cmd.clone(),
+                    key,
+                    wait,
+                    &guard,
+                    &prepared,
+                )
+                .await
+            } else {
+                send_entry(
+                    &session,
+                    &allow(),
+                    &ledger,
+                    &policy,
+                    cmd.clone(),
+                    key,
+                    wait,
+                    &guard,
+                )
+                .await
+            };
+            if admitted {
+                assert!(
+                    matches!(
+                        sent.as_ref().map(|s| &s.outcome),
+                        Ok(Outcome::Filled { .. })
+                    ),
+                    "{sent:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&sent, Err(SendError::Refused(r)) if r.reason == "pair_risk_reservation_account_changed"),
+                    "{sent:?}"
+                );
+            }
+            assert_eq!(orders(&log), usize::from(admitted));
+            assert_eq!(ledger.intents.lock().unwrap().len(), usize::from(admitted));
+        }
+    }
+}
+
+#[tokio::test]
+async fn prepared_metals_cannot_consume_a_pending_reservation_that_disappeared() {
+    use jiaoyi_ctrader::trading::{prepare_entry, send_prepared_entry, S3BookProof};
+    let mut f = prepared_fake();
+    for (symbol, name) in f.light_symbols.iter_mut().zip(["XAUUSD", "XAGUSD"]) {
+        symbol.symbol_name = Some(name.into());
+    }
+    let order = pb::ProtoOaOrder {
+        order_id: 777,
+        trade_data: pb::ProtoOaTradeData {
+            symbol_id: 5,
+            volume: 100,
+            trade_side: 1,
+            label: Some("jiaoyi-s3".into()),
+            ..Default::default()
+        },
+        order_type: 1, // ProtoOAOrderType MARKET
+        order_status: 1,
+        executed_volume: Some(0),
+        relative_stop_loss: Some(100_000),
+        ..Default::default()
+    };
+    let book = pb::ProtoOaReconcileRes {
+        ctid_trader_account_id: ACCOUNT,
+        order: vec![order],
+        ..Default::default()
+    };
+    f.scripted_books
+        .lock()
+        .unwrap()
+        .extend([book.clone(), book.clone()]);
+    let (conn, log) = f.spawn();
+    let session = session_on(&conn).await;
+    let ledger = MemLedger {
+        unresolved_open: true,
+        accounted_peer_order: Arc::new(Mutex::new(Some(777))),
+        ..Default::default()
+    };
+    let command = open_s3(Some(1_000_000));
+    let policy = on();
+    let prepared = prepare_entry(&session, &allow(), &ledger, &policy, &command, false)
+        .await
+        .unwrap();
+    let guard = confirmed_pair_guard(
+        &prepared,
+        Some(S3BookProof::new(&book.position, &book.order)),
+    );
+    *ledger.accounted_peer_order.lock().unwrap() = None;
+    let sent = send_prepared_entry(
+        &session,
+        &allow(),
+        &ledger,
+        &policy,
+        command,
+        "stale-reservation",
+        Duration::from_secs(1),
+        &guard,
+        &prepared,
+    )
+    .await;
+    assert!(
+        matches!(sent, Err(SendError::Refused(r)) if r.reason == "pending metals reservation changed after preparation")
+    );
+    assert!(ledger.intents.lock().unwrap().is_empty());
+    assert_eq!(orders(&log), 0);
 }

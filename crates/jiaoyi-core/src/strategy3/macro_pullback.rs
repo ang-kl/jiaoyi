@@ -54,6 +54,14 @@ pub fn peer(symbol: &str) -> Option<&'static str> {
     }
 }
 
+/// The only pair on which S3 may hold both instruments at the same time.
+pub fn s3_metals_coholding(symbol: &str, sibling: &str) -> bool {
+    matches!(
+        (symbol, sibling),
+        ("XAUUSD", "XAGUSD") | ("XAGUSD", "XAUUSD")
+    )
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Context {
     pub drift_5: f64,

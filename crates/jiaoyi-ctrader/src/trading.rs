@@ -37,6 +37,11 @@
 //!    the wait ends (then `Unconfirmed`: the trader's reconcile decides, the
 //!    order is never resent).
 
+mod pair;
+use pair::metals_peer_id;
+pub(crate) use pair::PairBook;
+pub use pair::{s3_peer_reservations, S3BookProof};
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::time::Duration;
@@ -252,6 +257,17 @@ pub trait Ledger {
         _account_id: i64,
     ) -> impl Future<Output = Result<bool, String>> + Send {
         async { Ok(false) }
+    }
+    /// The sole unresolved S3 open is already accepted by this account's broker,
+    /// fully protected, and covered by its durable risk reservation.
+    fn accounted_s3_peer_order(
+        &self,
+        _account_id: i64,
+        _peer_id: i64,
+        _book: &pb::ProtoOaReconcileRes,
+        _quote_to_deposit: f64,
+    ) -> impl Future<Output = Result<Option<i64>, String>> + Send {
+        async { Ok(None) }
     }
     fn record_margin(
         &self,
@@ -524,24 +540,16 @@ pub fn is_external_entry_label(label: Option<&str>) -> bool {
     !label.is_some_and(|value| PROGRAM_LABELS.contains(&value))
 }
 
+fn opening_order(order: &pb::ProtoOaOrder) -> bool {
+    order.closing_order != Some(true)
+        && order.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
+}
+
 /// Pending orders that can open exposure, excluding closing and broker-protection children.
 pub fn pending_entry_orders(
     book: &pb::ProtoOaReconcileRes,
 ) -> impl Iterator<Item = &pb::ProtoOaOrder> {
-    book.order.iter().filter(|o| {
-        o.closing_order != Some(true)
-            && o.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
-    })
-}
-
-// Pair risk uses the entire broker book, including protective orders. Only
-// the smaller external-entry set supplies evidence about the cause of a block.
-fn occupied_symbols(book: &pb::ProtoOaReconcileRes) -> Vec<i64> {
-    book.position
-        .iter()
-        .map(|p| p.trade_data.symbol_id)
-        .chain(book.order.iter().map(|o| o.trade_data.symbol_id))
-        .collect()
+    book.order.iter().filter(|order| opening_order(order))
 }
 
 /// Active external positions and pending entry orders in one broker reconcile.
@@ -811,8 +819,7 @@ pub struct PreparedEntry {
     generation: u64,
     revision: u64,
     captured_at: tokio::time::Instant,
-    occupied_symbols: Vec<i64>,
-    external_symbols: HashSet<i64>,
+    pair_book: PairBook,
     pub receipt: crate::margin::Receipt,
     pub calendar: crate::market_hours::ContractCalendar,
 }
@@ -876,17 +883,13 @@ async fn broker_entry_admission<L: Ledger>(
     ledger: &L,
     cmd: &Command,
     persist_receipt: bool,
-) -> Result<
-    (
-        crate::margin::Receipt,
-        pb::ProtoOaTrader,
-        pb::ProtoOaReconcileRes,
-    ),
-    Refused,
-> {
+) -> Result<(crate::margin::Receipt, PairBook, pb::ProtoOaReconcileRes), Refused> {
     let account_id = session.account().id();
     let Command::Open {
-        symbol_id, label, ..
+        symbol_id,
+        label,
+        quote_to_deposit,
+        ..
     } = cmd
     else {
         return refuse("prepared admission requires opening command");
@@ -926,18 +929,67 @@ async fn broker_entry_admission<L: Ledger>(
         ));
     }
     let margin = async {
-        if ledger.margin_has_unresolved_open(account_id).await? {
+        // Ordinarily an unresolved entry blocks every new admission. The only
+        // exception is a durable S3 open proved equal to a priced broker order
+        // on the exact sibling metal. The final guard must consume that proof.
+        let mut accounted_orders = HashSet::new();
+        if label == "jiaoyi-s3"
+            && pending_entry_orders(&rec)
+                .any(|o| o.trade_data.label.as_deref() == Some("jiaoyi-s3"))
+        {
+            let catalog = session
+                .cached_symbols_list()
+                .await
+                .map_err(|e| e.to_string())?;
+            if let Some(peer) = metals_peer_id(&catalog, symbol_id) {
+                let deposit_pair = catalog
+                    .symbol
+                    .iter()
+                    .filter(|s| s.symbol_id == symbol_id || s.symbol_id == peer)
+                    .all(|s| s.quote_asset_id == Some(trader.deposit_asset_id));
+                if deposit_pair
+                    && *quote_to_deposit == Some(1.0)
+                    && pending_entry_orders(&rec).any(|o| {
+                        o.trade_data.symbol_id == peer
+                            && o.trade_data.label.as_deref() == Some("jiaoyi-s3")
+                    })
+                {
+                    accounted_orders.extend(
+                        ledger
+                            .accounted_s3_peer_order(account_id, peer, &rec, 1.0)
+                            .await?,
+                    );
+                }
+            }
+        }
+        if accounted_orders.is_empty() && ledger.margin_has_unresolved_open(account_id).await? {
             return Err("unresolved entry prevents a reliable margin reservation".into());
         }
         let floor = ledger.margin_floor_pct(account_id).await?;
-        crate::margin::check(session, &trader, &rec, cmd, floor).await
+        let (receipt, symbols) = crate::margin::check_with_symbols(
+            session,
+            &trader,
+            &rec,
+            cmd,
+            floor,
+            accounted_orders.iter().copied().next(),
+        )
+        .await?;
+        let pair_book = PairBook::new(&rec, &symbols, symbol_id, label, &accounted_orders);
+        if label == "jiaoyi-s3"
+            && metals_peer_id(&symbols, symbol_id).is_some()
+            && pending_entry_orders(&rec).any(|o| o.trade_data.symbol_id == symbol_id)
+        {
+            return Err("pending order on the same metal: one S3 opening per symbol".into());
+        }
+        Ok((receipt, pair_book))
     };
-    let result = tokio::time::timeout(Duration::from_secs(5), margin)
+    let result: Result<_, String> = tokio::time::timeout(Duration::from_secs(5), margin)
         .await
         .unwrap_or_else(|_| Err("margin read timed out; no entry".into()));
     let receipt = result
         .as_ref()
-        .cloned()
+        .map(|(receipt, _)| receipt.clone())
         .unwrap_or_else(|e| crate::margin::Receipt::unavailable(e.clone()));
     if persist_receipt {
         ledger
@@ -947,13 +999,13 @@ async fn broker_entry_admission<L: Ledger>(
                 reason: format!("margin receipt could not be recorded: {reason}"),
             })?;
     }
-    let receipt = result.map_err(|reason| Refused {
+    let (receipt, pair_book) = result.map_err(|reason| Refused {
         reason: match reason.strip_prefix(EXTERNAL_MARGIN_BLOCK) {
             Some(detail) => format!("{EXTERNAL_MARGIN_BLOCK} margin buffer:{detail}"),
             None => format!("margin buffer: {reason}"),
         },
     })?;
-    Ok((receipt, trader, rec))
+    Ok((receipt, pair_book, rec))
 }
 
 /// Read-only work performed before a pullback touch, never an order or durable
@@ -986,7 +1038,7 @@ pub async fn prepare_entry<L: Ledger>(
         broker_entry_admission(session, ledger, command, false),
         session.symbols_by_id(&symbol_ids)
     );
-    let (mut receipt, _, book) = admission?;
+    let (mut receipt, pair_book, book) = admission?;
     let symbols = symbols.map_err(|e| Refused {
         reason: format!("broker calendar unavailable: {e}"),
     })?;
@@ -1033,8 +1085,7 @@ pub async fn prepare_entry<L: Ledger>(
         revision,
         epoch,
         captured_at,
-        occupied_symbols: occupied_symbols(&book),
-        external_symbols: external_entry_symbols(&book),
+        pair_book,
         receipt,
         calendar,
     };
@@ -1223,32 +1274,48 @@ async fn send_inner<L: Ledger>(
         None
     };
     let mut take_profit = None;
+    let mut coholding_guard = None;
     match &cmd {
         Command::Open { .. } => {
-            if let Some(prepared) = prepared {
+            let fresh;
+            let (receipt, pair_book) = if let Some(prepared) = prepared {
                 prepared.validate(session, &ledger.admission_namespace(), &cmd, policy)?;
-                if let Some(guard) = guard {
-                    guard
-                        .validate_pair_occupancy(
-                            &prepared.occupied_symbols,
-                            &prepared.external_symbols,
-                        )
-                        .map_err(|reason| Refused {
-                            reason: reason.into(),
-                        })?;
-                }
+                (&prepared.receipt, &prepared.pair_book)
             } else {
-                let (_, _, book) = broker_entry_admission(session, ledger, &cmd, true).await?;
-                if let Some(guard) = guard {
-                    guard
-                        .validate_pair_occupancy(
-                            &occupied_symbols(&book),
-                            &external_entry_symbols(&book),
-                        )
-                        .map_err(|reason| Refused {
-                            reason: reason.into(),
-                        })?;
+                fresh = broker_entry_admission(session, ledger, &cmd, true).await?;
+                (&fresh.0, &fresh.1)
+            };
+            let coholding = guard
+                .map(|g| g.validate_pair_occupancy(pair_book))
+                .transpose()
+                .map_err(|reason| Refused {
+                    reason: reason.into(),
+                })?
+                .unwrap_or(false);
+            if pair_book.pending_order.is_some() && !coholding {
+                return Err(Refused {
+                    reason: "unresolved entry requires verified metals co-holding".into(),
                 }
+                .into());
+            }
+            if let Some(guard) = guard.filter(|_| coholding) {
+                if prepared.is_some() {
+                    pair_book
+                        .revalidate_ledger(ledger, account_id)
+                        .await
+                        .map_err(|reason| Refused { reason })?;
+                }
+                let mut guard = guard.clone();
+                if let crate::entry_guard::Signal::PullbackConfirmed { margin, .. } =
+                    &mut guard.signal
+                {
+                    let mut proof = receipt
+                        .metals_coholding_guard()
+                        .map_err(|reason| Refused { reason })?;
+                    proof.candidate_max_risk = Some(policy.max_risk);
+                    *margin = Some(proof);
+                }
+                coholding_guard = Some(guard);
             }
             // Every attempted send invalidates all older prepared snapshots,
             // across S1/S3 connections, including uncertain socket outcomes.
@@ -1350,6 +1417,7 @@ async fn send_inner<L: Ledger>(
             }
         }
     }
+    let guard = coholding_guard.as_ref().or(guard);
     let conn = session.connection();
     let client_msg_id = conn.next_trading_id();
     let intent = Intent {
