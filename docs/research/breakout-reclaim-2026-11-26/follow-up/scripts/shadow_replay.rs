@@ -31,24 +31,31 @@ fn main() -> Result<(), Box<dyn Error>> {
             bid,
             ask,
         ) {
-            println!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
-                s.edge,
-                s.pattern,
-                s.side,
-                s.breach_us,
-                s.confirmation_us,
-                s.entry_us,
-                s.level,
-                s.buffer,
-                s.breach_bid_e5,
-                s.breach_ask_e5,
-                s.confirmation_bid_e5,
-                s.confirmation_ask_e5,
-                s.entry_bid_e5,
-                s.entry_ask_e5
-            );
+            write_signal(s);
         }
     }
+    for s in detector.finish() {
+        write_signal(s);
+    }
     Ok(())
+}
+
+fn write_signal(s: detector::Signal) {
+    println!(
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        s.edge,
+        s.pattern,
+        s.side,
+        s.breach_us,
+        s.confirmation_us,
+        s.entry_us,
+        s.level,
+        s.buffer,
+        s.breach_bid_e5,
+        s.breach_ask_e5,
+        s.confirmation_bid_e5,
+        s.confirmation_ask_e5,
+        s.entry_bid_e5,
+        s.entry_ask_e5
+    );
 }

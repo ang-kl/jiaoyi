@@ -159,6 +159,7 @@ impl Confirmation {
 
 #[derive(Default)]
 pub(super) struct Detector {
+    finished: bool,
     group: Option<Updates>,
     bid: Option<(i64, u64)>,
     ask: Option<(i64, u64)>,
@@ -176,12 +177,15 @@ impl Detector {
     /// Combine all updates at a timestamp before admitting it as a quote. An emitted
     /// observation is timestamped at the executable quote, not when this group closes.
     pub(super) fn push(&mut self, at: i64, bid: Option<u64>, ask: Option<u64>) -> Vec<Signal> {
-        if bid.is_none() && ask.is_none() {
+        if self.finished {
             return Vec::new();
         }
         let mut signals = Vec::new();
         if let Some(group) = &self.group {
             if at < group.at {
+                if bid.is_none() && ask.is_none() {
+                    return signals;
+                }
                 // Drop the out-of-order update and conservatively discard continuity. Keep
                 // the watermark so older data cannot replay a previously emitted breach.
                 let watermark = group.at;
@@ -194,9 +198,7 @@ impl Detector {
                 return signals;
             }
             if at > group.at {
-                if let Some(q) = self.finalize_group() {
-                    signals = self.observe(q);
-                }
+                signals = self.flush_group();
             }
         }
         let group = self.group.get_or_insert(Updates {
@@ -209,8 +211,24 @@ impl Detector {
         signals
     }
 
+    /// Close an intact stream. A final price group may complete an already
+    /// confirmed observation. With no later price, a final confirmation is censored.
+    /// On feed loss, discard this detector instead of settling incomplete updates.
+    pub(super) fn finish(&mut self) -> Vec<Signal> {
+        self.finished = true;
+        self.flush_group()
+    }
+
+    fn flush_group(&mut self) -> Vec<Signal> {
+        self.finalize_group()
+            .map_or_else(Vec::new, |q| self.observe(q))
+    }
+
     fn finalize_group(&mut self) -> Option<Quote> {
         let group = self.group.take()?;
+        if matches!((group.bid, group.ask), (Update::Missing, Update::Missing)) {
+            return None; // A heartbeat advances the watermark without refreshing either price.
+        }
         group.bid.apply(&mut self.bid, group.at);
         group.ask.apply(&mut self.ask, group.at);
         let (bid_at, bid) = self.bid?;
@@ -445,6 +463,40 @@ mod tests {
         }
         assert!(d.levels.is_none());
         assert!(d.arms.is_empty());
+    }
+
+    #[test]
+    fn final_executable_group_is_emitted_once_on_clean_end_of_stream() {
+        let mut d = warm(0);
+        for t in [900, 902, 903] {
+            assert!(quote(&mut d, t, 988, 990).is_empty());
+        }
+        let rows = d.finish();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].entry_us, 903 * SECOND);
+        assert!(d.finish().is_empty());
+        assert!(quote(&mut d, 903, 987, 989).is_empty());
+    }
+
+    #[test]
+    fn later_heartbeat_settles_only_prior_prices_and_preserves_watermark() {
+        let mut d = warm(0);
+        for t in [900, 902] {
+            assert!(quote(&mut d, t, 988, 990).is_empty());
+        }
+        // A heartbeat cannot supply the price required after confirmation.
+        for t in [902, 903, 904] {
+            assert!(d.push(t * SECOND, None, None).is_empty());
+        }
+        assert!(quote(&mut d, 905, 985, 987).is_empty());
+        let result = d.push(906 * SECOND, None, None);
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            (result[0].entry_us, result[0].entry_bid_e5),
+            (905 * SECOND, 985)
+        );
+        assert!(quote(&mut d, 905, 985, 987).is_empty());
+        assert!(d.finish().is_empty());
     }
 
     #[test]

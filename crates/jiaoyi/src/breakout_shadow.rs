@@ -48,6 +48,9 @@ impl Observer {
             let mut feed = Feed::default();
             let mut names = updates.borrow_and_update().clone();
             let mut lost_messages = 0u64;
+            let emit = |symbol_id: i64, name: &str, signal: Signal| {
+                log_signal(account, env, &session_id, symbol_id, name, signal, &book);
+            };
             tracing::info!(account, environment = env.as_str(), %session_id, symbols = names.len(),
                 "breakout shadow observer started");
             loop {
@@ -59,9 +62,7 @@ impl Observer {
                         names = updates.borrow_and_update().clone();
                     }
                     result = quotes.recv() => match result {
-                        Ok(spot) => feed.observe(account, &names, spot, |symbol_id, symbol, signal| {
-                            log_signal(account, env, &session_id, symbol_id, symbol, signal, &book);
-                        }),
+                        Ok(spot) => feed.observe(account, &names, spot, emit),
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             lost_messages = lost_messages.saturating_add(n);
                             // Broadcast loss does not identify the affected symbols.
@@ -69,7 +70,11 @@ impl Observer {
                             tracing::warn!(account, %session_id, lost = n, lost_messages,
                                 "breakout shadow feed gap; warming all symbols again");
                         }
-                        Err(broadcast::error::RecvError::Closed) => return,
+                        Err(broadcast::error::RecvError::Closed) => {
+                            // The broadcast was drained. Its last receipt group is complete.
+                            feed.finish(&names, emit);
+                            return;
+                        }
                     }
                 }
             }
@@ -172,6 +177,16 @@ impl Feed {
         }
     }
 
+    fn finish(&mut self, names: &HashMap<i64, String>, mut emit: impl FnMut(i64, &str, Signal)) {
+        for (&id, detector) in &mut self.detectors {
+            if let Some(name) = names.get(&id) {
+                for signal in detector.finish() {
+                    emit(id, name, signal);
+                }
+            }
+        }
+    }
+
     fn reset(&mut self) {
         self.detectors.clear();
     }
@@ -254,7 +269,8 @@ mod tests {
         for _ in 0..2048 {
             quotes.send(spot(ACCOUNT, GOLD + 1, 0, 10_000)).unwrap();
         }
-        for sec in 0..1_030 {
+        // End at the first executable quote. There is no following heartbeat.
+        for sec in 0..=1_023 {
             let bid = if sec < 1_020 { 10_000 } else { 10_010 };
             quotes.send(spot(ACCOUNT, GOLD, sec, bid)).unwrap();
         }
@@ -278,6 +294,7 @@ mod tests {
             "XAUUSD",
             "peer_occupied_at_sample",
             "hypothetical_next_quote",
+            "entry_us=1023000000",
             "buy",
         ] {
             assert!(rows[0].contains(field), "missing {field}: {}", rows[0]);
