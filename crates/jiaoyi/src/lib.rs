@@ -2,6 +2,9 @@
 //! and costs from cTrader into PostgreSQL, record the live quote stream,
 //! and report on them.
 
+#[cfg(test)]
+use jiaoyi_store::MIGRATOR;
+
 pub mod admission;
 pub mod authority;
 mod breakout_shadow;

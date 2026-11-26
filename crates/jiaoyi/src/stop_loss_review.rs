@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 
 #[cfg(test)]
 mod admission_tests;
+#[cfg(test)]
+mod index_tests;
 mod session;
 
 const CANDIDATES: &str = r#"
