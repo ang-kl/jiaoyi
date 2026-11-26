@@ -25,3 +25,4 @@ pub mod settings;
 pub mod strategy3;
 pub mod universe;
 pub mod verdict;
+pub mod watchlist_breakout;
