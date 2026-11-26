@@ -61,7 +61,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::admission::LiveS3Exposure;
+use crate::admission::S3Exposure;
 use crate::config::Config;
 use crate::edge::costs;
 use crate::edge::h1job::QuoteAssets;
@@ -850,6 +850,16 @@ pub fn effective_open_risk_pct(r: &Rules) -> f64 {
     }
 }
 
+/// The metals exception caps the combined risk at stops on the account.
+fn entry_open_risk_pct(r: &Rules, metals_coholding: bool) -> f64 {
+    let pct = effective_open_risk_pct(r);
+    if metals_coholding {
+        pct.min(if r.live { LIVE_MIN_OPEN_RISK_PCT } else { 3.0 })
+    } else {
+        pct
+    }
+}
+
 /// The open-risk budget: Strategy 3's open risk at its stops plus a new
 /// entry's must stay within `pct` of equity.
 pub fn within_budget(open_risk: f64, new_risk: f64, equity: f64, pct: f64) -> Result<(), String> {
@@ -894,6 +904,17 @@ impl Ledger for S3Ledger<'_> {
     }
     async fn margin_has_unresolved_open(&self, account_id: i64) -> Result<bool, String> {
         self.inner.margin_has_unresolved_open(account_id).await
+    }
+    async fn accounted_s3_peer_order(
+        &self,
+        account_id: i64,
+        peer_id: i64,
+        book: &jiaoyi_ctrader::messages::ProtoOaReconcileRes,
+        quote_to_deposit: f64,
+    ) -> Result<Option<i64>, String> {
+        self.inner
+            .accounted_s3_peer_order(account_id, peer_id, book, quote_to_deposit)
+            .await
     }
     async fn record_margin(
         &self,
@@ -1324,6 +1345,7 @@ pub struct Trader<'a, 'c> {
     other_program_symbols: std::collections::HashSet<i64>,
     owner_pause_active: bool,
     pair_occupied_symbols: std::collections::HashSet<i64>,
+    s3_peer_reservations: HashSet<i64>,
     human_book_revision: Option<u64>,
     pub pool: &'a PgPool,
     pub allowlist: &'a Allowlist,
@@ -1402,10 +1424,23 @@ impl<'a, 'c> Trader<'a, 'c> {
             || self.pending.iter().any(|p| p.symbol_id == peer)
     }
 
+    fn metals_peer_id(&self, symbol_id: i64) -> Option<i64> {
+        let peer = self.peer_id(symbol_id)?;
+        mp::s3_metals_coholding(&self.syms[&symbol_id].name, &self.syms[&peer].name).then_some(peer)
+    }
+
     fn pair_entry_refusal(&self, symbol_id: i64) -> Option<&'static str> {
         let peer = self.peer_id(symbol_id)?;
-        self.peer_is_occupied(peer, self.book_is_current())
-            .then_some(PAIR_OCCUPANCY)
+        let book_current = self.book_is_current();
+        let blocked =
+            if mp::s3_metals_coholding(&self.syms[&symbol_id].name, &self.syms[&peer].name) {
+                // The trader's own pending intents still reserve risk and Live slots.
+                // Only broker exposure outside the S3 exemption reserves the sibling.
+                book_current && self.s3_peer_reservations.contains(&peer)
+            } else {
+                self.peer_is_occupied(peer, book_current)
+            };
+        blocked.then_some(PAIR_OCCUPANCY)
     }
 
     /// Sample already-known sibling exposure for research only. The actor
@@ -1467,6 +1502,13 @@ impl<'a, 'c> Trader<'a, 'c> {
             return Ok(());
         }
         self.human_locks = human_symbol_locks(res);
+        // A labelled S3 opening order need not destroy a durable arm. Dispatch
+        // verifies the actual order against its durable risk/margin reservation.
+        let s3_orders = gate::pending_entry_orders(res)
+            .filter(|o| o.trade_data.label.as_deref() == Some(LABEL))
+            .map(|o| o.order_id)
+            .collect();
+        self.s3_peer_reservations = gate::s3_peer_reservations(res, &s3_orders);
         self.other_program_symbols = res
             .position
             .iter()
@@ -1675,6 +1717,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             other_program_symbols: Default::default(),
             owner_pause_active: snap.integer(crate::limits::S3.pause_key).ok() != Some(0),
             pair_occupied_symbols: Default::default(),
+            s3_peer_reservations: Default::default(),
             human_book_revision: None,
             pool,
             allowlist,
@@ -2470,9 +2513,121 @@ impl<'a, 'c> Trader<'a, 'c> {
         Ok(total)
     }
 
-    /// Value Live S3 exposure from the same fresh book and ledger as the slot
-    /// check. The broker may have changed the stop since the actor last adopted it.
-    fn live_open_risk(&self, exposure: &LiveS3Exposure) -> Result<f64, String> {
+    /// A metals sibling may open after the actor's last full reconciliation.
+    /// Value the exact broker book and outstanding risk under the dispatch lock.
+    async fn dispatch_exposure(
+        &self,
+        symbol_id: i64,
+        live: bool,
+    ) -> Result<Option<S3Exposure>, String> {
+        let metals_peer = self.metals_peer_id(symbol_id);
+        if !live {
+            let Some(peer) = metals_peer else {
+                return Ok(None);
+            };
+            // A current empty book keeps the ordinary Demo path. If a sibling
+            // appears only in the writer's book, it has no matching risk proof.
+            if self.book_is_current() && !self.peer_is_occupied(peer, true) {
+                return Ok(None);
+            }
+        }
+        let exposure = crate::admission::s3_exposure(
+            self.pool,
+            self.session,
+            live.then_some(LIVE_MAX_S3_POSITIONS),
+        )
+        .await?;
+        if let Some(peer_id) = metals_peer.filter(|id| exposure.holds_symbol(*id)) {
+            if !exposure.orders.is_empty() {
+                // Price, slot count and durable risk must describe the same pending
+                // order that the independently captured writer book will authorize.
+                let [order] = exposure.orders.as_slice() else {
+                    return Err("unaccounted S3 pending orders prevent metals co-holding".into());
+                };
+                if exposure.other_unresolved
+                    || order.trade_data.symbol_id != peer_id
+                    || exposure
+                        .positions
+                        .iter()
+                        .any(|p| p.trade_data.symbol_id == peer_id)
+                    || crate::trading::accounted_pending_order(
+                        self.pool,
+                        self.account_id(),
+                        order,
+                        &exposure.unresolved,
+                    )
+                    .await?
+                        != Some(order.order_id)
+                {
+                    return Err(
+                        "pending sibling is absent from the accounted risk and slot proof".into(),
+                    );
+                }
+            }
+            for p in exposure
+                .positions
+                .iter()
+                .filter(|p| p.trade_data.symbol_id == peer_id)
+            {
+                if !self.own.get(&p.position_id).is_some_and(|known| {
+                    known.symbol_id == peer_id
+                        && Some(known.side) == Side::from_proto(p.trade_data.trade_side)
+                        && known.volume == p.trade_data.volume
+                        && known.entry == p.price
+                }) {
+                    return Err("paired S3 position awaits reconciled management authority".into());
+                }
+            }
+            // A local unconfirmed open must not disappear when moving from
+            // the actor's cached risk to the fresh broker/ledger valuation.
+            for pending in &self.pending {
+                let unresolved = exposure
+                    .unresolved
+                    .iter()
+                    .any(|u| u.entry_key == pending.entry_key);
+                let filled = exposure.positions.iter().any(|p| {
+                    self.own
+                        .get(&p.position_id)
+                        .and_then(|o| o.entry_key.as_ref())
+                        == Some(&pending.entry_key)
+                });
+                if !unresolved && !filled {
+                    return Err("S3 pending risk awaits broker/ledger reconciliation".into());
+                }
+            }
+        }
+        Ok(Some(exposure))
+    }
+
+    fn accounted_metals_book(
+        &self,
+        id: i64,
+        exposure: Option<&S3Exposure>,
+    ) -> Option<gate::S3BookProof> {
+        let book = exposure?;
+        self.holds_metals_peer(id, Some(book))
+            .then(|| gate::S3BookProof::new(&book.positions, &book.orders))
+    }
+
+    fn holds_metals_peer(&self, symbol_id: i64, exposure: Option<&S3Exposure>) -> bool {
+        self.metals_peer_id(symbol_id)
+            .zip(exposure)
+            .is_some_and(|(peer, book)| book.holds_symbol(peer))
+    }
+
+    fn dispatch_open_risk(&self, id: i64, exposure: Option<&S3Exposure>) -> Result<f64, String> {
+        match exposure {
+            Some(book)
+                if self.env == Environment::Live || self.holds_metals_peer(id, Some(book)) =>
+            {
+                self.broker_open_risk(book)
+            }
+            _ => self.open_risk(),
+        }
+    }
+
+    /// The broker may have changed the stop since the actor last adopted it.
+    fn broker_open_risk(&self, exposure: &S3Exposure) -> Result<f64, String> {
         self.require_open_risk_authority()?;
         let mut total = 0.0;
         for position in &exposure.positions {
@@ -3916,19 +4071,13 @@ impl<'a, 'c> Trader<'a, 'c> {
             self.skip(symbol_id, &name, reason, detail, now).await;
             return Ok(());
         }
-        let live_exposure = if r.live {
-            match crate::admission::live_s3_exposure(self.pool, self.session, LIVE_MAX_S3_POSITIONS)
-                .await
-            {
-                Ok(exposure) => Some(exposure),
-                Err(why) => {
-                    outcome.refuse(&why);
-                    self.skip(symbol_id, &name, &why, detail, now).await;
-                    return Ok(());
-                }
+        let exposure = match self.dispatch_exposure(symbol_id, r.live).await {
+            Ok(exposure) => exposure,
+            Err(why) => {
+                outcome.refuse(&why);
+                self.skip(symbol_id, &name, &why, detail, now).await;
+                return Ok(());
             }
-        } else {
-            None
         };
         let equity = match fresh_equity(self.session).await {
             Ok(x) => x,
@@ -3985,7 +4134,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             .await;
             return Ok(());
         }
-        let slots = live_exposure.as_ref().map_or(0, |exposure| exposure.slots);
+        let slots = exposure.as_ref().map_or(0, |book| book.slots);
         let sized = match size(&r, equity, rel, rate, &limits, slots) {
             Ok(x) => x,
             Err(why) => {
@@ -4004,12 +4153,10 @@ impl<'a, 'c> Trader<'a, 'c> {
             }
         };
         detail["order"] = json!(order);
-        let held = match &live_exposure {
-            Some(exposure) => self.live_open_risk(exposure),
-            None => self.open_risk(),
-        };
-        let budget = held
-            .and_then(|held| within_budget(held, sized.risk, equity, effective_open_risk_pct(&r)));
+        let held = self.dispatch_open_risk(symbol_id, exposure.as_ref());
+        let budget_pct =
+            entry_open_risk_pct(&r, self.holds_metals_peer(symbol_id, exposure.as_ref()));
+        let budget = held.and_then(|held| within_budget(held, sized.risk, equity, budget_pct));
         if let Err(why) = budget {
             outcome.refuse(&why);
             self.skip(symbol_id, &name, &why, detail, now).await;
@@ -4031,6 +4178,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                 admitted_entry: entry_price,
                 price_digits: limits.digits,
                 peer: peer_check,
+                accounted_book: self.accounted_metals_book(symbol_id, exposure.as_ref()),
                 proof: self
                     .writer_turn_proof(armed, bid, ask, now)
                     .ok_or_else(|| anyhow::anyhow!("missing confirmed pullback proof"))?,
@@ -5332,6 +5480,28 @@ mod tests {
         assert!(within_budget(200.0, 100.0, 10_000.0, 3.0).is_ok());
         let e = within_budget(250.0, 100.0, 10_000.0, 3.0).unwrap_err();
         assert!(e.contains("exceed its budget"), "{e}");
+    }
+
+    #[test]
+    fn metals_coholding_caps_account_risk_only_for_the_exception() {
+        for (live, configured, ordinary, coholding) in [
+            (true, 6.0, 6.0, 5.0),
+            (true, 3.0, 5.0, 5.0),
+            (false, 6.0, 6.0, 3.0),
+            (false, 2.0, 2.0, 2.0),
+        ] {
+            let rules = Rules {
+                live,
+                open_risk_pct: configured,
+                ..rules_demo()
+            };
+            assert_eq!(entry_open_risk_pct(&rules, false), ordinary);
+            let limit = entry_open_risk_pct(&rules, true);
+            assert_eq!(limit, coholding);
+            let available = 1000.0 * limit / 100.0 - 10.0;
+            assert!(within_budget(10.0, available, 1000.0, limit).is_ok());
+            assert!(within_budget(10.0, available + 0.01, 1000.0, limit).is_err());
+        }
     }
 
     #[test]

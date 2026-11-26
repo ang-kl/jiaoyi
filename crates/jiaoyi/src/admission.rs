@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jiaoyi_ctrader::messages::ProtoOaPosition;
+use jiaoyi_ctrader::messages::{ProtoOaOrder, ProtoOaPosition, ProtoOaReconcileRes};
 use jiaoyi_ctrader::trading::PROGRAM_LABELS;
 use jiaoyi_ctrader::AccountSession;
 use jiaoyi_store::sqlx::PgPool;
@@ -69,13 +69,25 @@ pub async fn live_minimum(pool: &PgPool, session: &AccountSession<'_>) -> Result
     Ok(())
 }
 
-/// The broker positions and durable reservations used for Live S3 admission.
+/// The broker positions and durable reservations used for S3 admission.
 #[derive(Debug)]
-pub struct LiveS3Exposure {
+pub struct S3Exposure {
     pub slots: usize,
     pub positions: Vec<ProtoOaPosition>,
+    pub orders: Vec<ProtoOaOrder>,
+    pub other_unresolved: bool,
     pub unresolved: Vec<ts::UnresolvedIntent>,
 }
+
+impl S3Exposure {
+    pub fn holds_symbol(&self, id: i64) -> bool {
+        self.positions.iter().any(|p| p.trade_data.symbol_id == id)
+            || self.orders.iter().any(|o| o.trade_data.symbol_id == id)
+            || self.unresolved.iter().any(|u| u.symbol_id == Some(id))
+    }
+}
+
+pub type LiveS3Exposure = S3Exposure;
 
 /// Read and check Live S3 exposure under the account's dispatch lock.
 pub async fn live_s3_exposure(
@@ -83,6 +95,15 @@ pub async fn live_s3_exposure(
     session: &AccountSession<'_>,
     max_s3_positions: usize,
 ) -> Result<LiveS3Exposure, String> {
+    s3_exposure(pool, session, Some(max_s3_positions)).await
+}
+
+/// Read the same account book for Demo metals risk without applying the Live slot cap.
+pub(crate) async fn s3_exposure(
+    pool: &PgPool,
+    session: &AccountSession<'_>,
+    live_slot_cap: Option<usize>,
+) -> Result<S3Exposure, String> {
     // Read reservations first so a fill between reads cannot disappear from
     // both the broker sample and the unresolved ledger sample.
     let unresolved = ts::open_intents_unresolved(pool, session.account().id())
@@ -92,15 +113,21 @@ pub async fn live_s3_exposure(
         .reconcile()
         .await
         .map_err(|e| format!("the open positions are unreadable ({e}): no entry"))?;
-    check_s3_concurrency(book.position, unresolved, max_s3_positions)
+    check_s3_concurrency(book, unresolved, live_slot_cap)
 }
 
 fn check_s3_concurrency(
-    mut positions: Vec<ProtoOaPosition>,
+    book: ProtoOaReconcileRes,
     mut unresolved: Vec<ts::UnresolvedIntent>,
-    max_s3_positions: usize,
-) -> Result<LiveS3Exposure, String> {
+    live_slot_cap: Option<usize>,
+) -> Result<S3Exposure, String> {
+    let orders = jiaoyi_ctrader::trading::pending_entry_orders(&book)
+        .filter(|o| o.trade_data.label.as_deref() == Some(crate::strategy3::LABEL))
+        .cloned()
+        .collect();
+    let mut positions = book.position;
     positions.retain(|p| p.trade_data.label.as_deref() == Some(crate::strategy3::LABEL));
+    let other_unresolved = unresolved.iter().any(|u| !u.entry_key.starts_with("s3:"));
     unresolved.retain(|u| u.entry_key.starts_with("s3:"));
     let open_positions: HashSet<_> = positions.iter().map(|p| p.position_id).collect();
     if open_positions.len() != positions.len() {
@@ -113,14 +140,16 @@ fn check_s3_concurrency(
         .filter(|u| u.position_id.is_none_or(|id| !open_positions.contains(&id)))
         .count();
     let active_s3 = open_positions.len() + unresolved_opens;
-    if active_s3 >= max_s3_positions {
+    if let Some(max_s3_positions) = live_slot_cap.filter(|cap| active_s3 >= *cap) {
         return Err(format!(
             "live: at most {max_s3_positions} Strategy 3 minimum trades at a time, and {active_s3} Strategy 3 position(s)/unresolved open(s) are active on the account"
         ));
     }
-    Ok(LiveS3Exposure {
+    Ok(S3Exposure {
         slots: active_s3,
         positions,
+        orders,
+        other_unresolved,
         unresolved,
     })
 }
@@ -159,7 +188,14 @@ mod tests {
         let mut unresolved = vec![intent("s1:pending", None)];
         let max = crate::strategy3::LIVE_MAX_S3_POSITIONS;
         let check = |positions: &[_], unresolved: &[_]| {
-            check_s3_concurrency(positions.to_vec(), unresolved.to_vec(), max)
+            check_s3_concurrency(
+                ProtoOaReconcileRes {
+                    position: positions.to_vec(),
+                    ..Default::default()
+                },
+                unresolved.to_vec(),
+                Some(max),
+            )
         };
         let exposure = check(&positions, &unresolved).unwrap();
         assert_eq!(exposure.slots, 0);

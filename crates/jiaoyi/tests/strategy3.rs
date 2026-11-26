@@ -6448,3 +6448,8 @@ async fn cold_usd_gold_stop_risk_needs_no_gold_quote_and_keeps_three_percent_cap
         }
     );
 }
+
+#[path = "strategy3/metals_coholding.rs"]
+mod metals_coholding;
+#[path = "strategy3/metals_coholding_guards.rs"]
+mod metals_coholding_guards;

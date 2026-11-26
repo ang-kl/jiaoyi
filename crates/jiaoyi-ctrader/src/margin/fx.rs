@@ -254,6 +254,9 @@ pub struct CachedGuard {
     pub base_loss_reserve: f64,
     pub floor_pct: f64,
     pub warning_pct: f64,
+    /// Present only when an S3 entry relies on the metals co-holding exception.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) metals_coholding_floor_pct: Option<f64>,
     pub foreign_exposures: Vec<FxExposure>,
     /// Only existing open positions may use this reserve. Pending/new exposure stays live.
     pub existing_book_exposures: Vec<FxExposure>,
@@ -372,7 +375,7 @@ pub fn validate_cached_fx<'a>(
             ));
         }
     }
-    super::evaluate(
+    let (projected, stressed) = super::evaluate(
         proof.equity,
         proof.projected_margin,
         proof.base_loss_reserve
@@ -387,7 +390,11 @@ pub fn validate_cached_fx<'a>(
             )?,
         proof.floor_pct,
         proof.warning_pct,
-    )
+    )?;
+    if let Some(floor) = proof.metals_coholding_floor_pct {
+        super::check_metals_coholding_levels(projected, stressed, floor)?;
+    }
+    Ok((projected, stressed))
 }
 
 #[cfg(test)]
@@ -442,6 +449,72 @@ mod tests {
         }
     }
     #[test]
+    fn metals_coholding_enforces_the_floor_on_initial_and_repriced_margin() {
+        let now = Utc::now();
+        let proof = CachedGuard {
+            account_id: 7,
+            equity: 520.0,
+            projected_margin: 200.0,
+            base_loss_reserve: 10.0,
+            floor_pct: 200.0,
+            warning_pct: 150.0,
+            metals_coholding_floor_pct: None,
+            candidate_exposure: FxExposure {
+                quote_asset: 1,
+                deposit_asset: 1,
+                chain: vec![],
+                gross_deposit: 0.0,
+                stop_cash_quote: -10.0,
+            },
+            candidate_max_risk: Some(10.0),
+            existing_book_exposures: vec![],
+            closed_book_quotes: vec![],
+            conversion_calendars: vec![],
+            foreign_exposures: vec![FxExposure {
+                quote_asset: 2,
+                deposit_asset: 1,
+                chain: conversion_path(&[symbol(2, 1, 2)], 2, 1).unwrap(),
+                gross_deposit: 0.0,
+                stop_cash_quote: -1500.0,
+            }],
+        };
+        let initial = quote(150.0, 151.0, now);
+        let (projected, stressed) = validate_cached_fx(&proof, now, |_| Some(&initial)).unwrap();
+        assert_eq!((projected, stressed), (260.0, 250.0));
+        let mut receipt = super::super::Receipt {
+            schema_version: 1,
+            state: "passed",
+            floor_pct: Some(proof.floor_pct),
+            projected_level_pct: Some(projected),
+            stressed_level_pct: Some(stressed),
+            warning_pct: Some(proof.warning_pct),
+            positions: 1,
+            pending_entries: 0,
+            reason: None,
+            fx_guard: Some(proof.clone()),
+        };
+        let coholding = receipt.metals_coholding_guard().unwrap();
+        assert!(validate_cached_fx(&coholding, now, |_| Some(&initial)).is_ok());
+        let adverse = quote(75.0, 76.0, now);
+        assert_eq!(
+            validate_cached_fx(&proof, now, |_| Some(&adverse)).unwrap(),
+            (260.0, 245.0)
+        );
+        assert!(validate_cached_fx(&coholding, now, |_| Some(&adverse))
+            .unwrap_err()
+            .contains("stressed 245.00%"));
+        receipt.stressed_level_pct = Some(249.99);
+        assert!(receipt.metals_coholding_guard().is_err());
+        receipt.stressed_level_pct = Some(250.0);
+        receipt.fx_guard.as_mut().unwrap().floor_pct = 255.0;
+        receipt.floor_pct = Some(255.0);
+        assert!(receipt
+            .metals_coholding_guard()
+            .unwrap_err()
+            .contains("255.00%"));
+    }
+
+    #[test]
     fn live_jpy_exposure_is_valued_with_usd_candidate_and_rechecked_at_writer() {
         let now = Utc::now();
         let chain = conversion_path(&[symbol(2, 1, 2)], 2, 1).unwrap();
@@ -452,6 +525,7 @@ mod tests {
             base_loss_reserve: 10.0,
             floor_pct: 250.0,
             warning_pct: 150.0,
+            metals_coholding_floor_pct: None,
             candidate_exposure: FxExposure {
                 quote_asset: 1,
                 deposit_asset: 1,
@@ -567,6 +641,7 @@ mod closed_book_tests {
             base_loss_reserve: 155.0 + 6.0,
             floor_pct: 250.0,
             warning_pct: 250.0,
+            metals_coholding_floor_pct: None,
             foreign_exposures: vec![],
             existing_book_exposures: vec![exposure.clone()],
             closed_book_quotes: vec![evidence.clone()],

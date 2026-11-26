@@ -45,6 +45,27 @@ pub struct Receipt {
     pub fx_guard: Option<CachedGuard>,
 }
 impl Receipt {
+    /// Bind the stricter metals co-holding floor to the same margin evidence
+    /// that admitted the order, including the FX check in the socket writer.
+    pub(crate) fn metals_coholding_guard(&self) -> Result<CachedGuard, String> {
+        let proof = self
+            .fx_guard
+            .as_ref()
+            .ok_or("missing metals margin proof")?;
+        let (projected, stressed) = self
+            .projected_level_pct
+            .zip(self.stressed_level_pct)
+            .ok_or("missing metals margin levels")?;
+        if self.state != "passed" || !proof.floor_pct.is_finite() || proof.floor_pct <= 0.0 {
+            return Err("invalid metals margin admission".into());
+        }
+        let floor = proof.floor_pct.max(250.0);
+        check_metals_coholding_levels(projected, stressed, floor)?;
+        let mut proof = proof.clone();
+        proof.metals_coholding_floor_pct = Some(floor);
+        Ok(proof)
+    }
+
     pub fn unavailable(reason: String) -> Self {
         Self {
             schema_version: 1,
@@ -58,6 +79,16 @@ impl Receipt {
             reason: Some(reason),
             fx_guard: None,
         }
+    }
+}
+
+fn check_metals_coholding_levels(projected: f64, stressed: f64, floor: f64) -> Result<(), String> {
+    // Margin admission uses projected_margin >= the broker's current used
+    // margin and nonnegative stop losses. Passing also covers current margin.
+    if projected.is_finite() && stressed.is_finite() && projected >= floor && stressed >= floor {
+        Ok(())
+    } else {
+        Err(format!("metals co-holding requires projected and stressed margin >= {floor:.2}% (projected {projected:.2}%, stressed {stressed:.2}%)"))
     }
 }
 fn money(value: i64, digits: Option<u32>) -> Result<f64, String> {
@@ -121,6 +152,24 @@ fn pending_stop(order: &pb::ProtoOaOrder, entry: f64, direction: f64) -> Result<
         return Err("pending stop is not on loss side");
     }
     Ok(stop)
+}
+
+/// Risk still reserved on a pending S3 opening, in its quote currency. A
+/// market order has no trigger price. A broker-confirmed relative stop still
+/// fixes its loss distance from the eventual fill, in 1/100000 price units.
+pub fn pending_entry_quote_risk(order: &pb::ProtoOaOrder) -> Option<f64> {
+    let (_, direction) = margin_side(order.trade_data.trade_side).ok()?;
+    let distance = if order.order_type == pb::ProtoOaOrderType::Market as i32 {
+        if order.stop_loss.is_some() || order.limit_price.is_some() || order.stop_price.is_some() {
+            return None;
+        }
+        order.relative_stop_loss.filter(|d| *d > 0)? as f64 / 100_000.0
+    } else {
+        let entry = pending_entry_price(order)?;
+        (entry - pending_stop(order, entry, direction).ok()?).abs()
+    };
+    let risk = distance * (pending_volume(order).ok()? as f64 / 100.0);
+    (risk.is_finite() && risk > 0.0).then_some(risk)
 }
 
 fn margin_side(side: i32) -> Result<(usize, f64), &'static str> {
@@ -295,6 +344,20 @@ pub async fn check(
     command: &Command,
     floor: f64,
 ) -> Result<Receipt, String> {
+    check_with_symbols(session, trader, book, command, floor, None)
+        .await
+        .map(|(receipt, _)| receipt)
+}
+
+/// Keep the identities read for margin admission with the same broker snapshot.
+pub(crate) async fn check_with_symbols(
+    session: &AccountSession<'_>,
+    trader: &pb::ProtoOaTrader,
+    book: &pb::ProtoOaReconcileRes,
+    command: &Command,
+    floor: f64,
+    accounted_order_id: Option<i64>,
+) -> Result<(Receipt, pb::ProtoOaSymbolsListRes), String> {
     let Command::Open {
         symbol_id,
         side,
@@ -496,22 +559,28 @@ pub async fn check(
             continue;
         }
         let (index, sgn) = margin_side(o.trade_data.trade_side)?;
-        let entry = pending_entry_price(o).ok_or("pending trigger price unknown")?;
-        let stop = pending_stop(o, entry, sgn).map_err(|reason| {
-            stop_refusal(
-                o.order_status == pb::ProtoOaOrderStatus::OrderStatusAccepted as i32
-                    && is_external_entry_label(o.trade_data.label.as_deref()),
-                "pending entry order",
-                o.order_id,
-                o.trade_data.symbol_id,
-                reason,
-            )
-        })?;
+        let stop_pnl = if accounted_order_id == Some(o.order_id) {
+            -pending_entry_quote_risk(o)
+                .ok_or("accounted peer no longer has a provable stop risk")?
+        } else {
+            let entry = pending_entry_price(o).ok_or("pending trigger price unknown")?;
+            let stop = pending_stop(o, entry, sgn).map_err(|reason| {
+                stop_refusal(
+                    o.order_status == pb::ProtoOaOrderStatus::OrderStatusAccepted as i32
+                        && is_external_entry_label(o.trade_data.label.as_deref()),
+                    "pending entry order",
+                    o.order_id,
+                    o.trade_data.symbol_id,
+                    reason,
+                )
+            })?;
+            sgn * (stop - entry) * remaining as f64 / 100.0
+        };
         add_exposure_reserve(
             quote(o.trade_data.symbol_id)?,
             trader.deposit_asset_id,
             0.0,
-            sgn * (stop - entry) * remaining as f64 / 100.0,
+            stop_pnl,
             &paths,
             &mut reserve,
             &mut foreign_exposures,
@@ -625,6 +694,7 @@ pub async fn check(
         base_loss_reserve: reserve,
         floor_pct: floor,
         warning_pct: warning,
+        metals_coholding_floor_pct: None,
         foreign_exposures,
         existing_book_exposures,
         closed_book_quotes: closed_book_quotes(session),
@@ -652,16 +722,19 @@ pub async fn check(
         })
         .collect();
     let (level, stress) = validate_cached_fx(&guard, chrono::Utc::now(), |id| quotes.get(&id))?;
-    Ok(Receipt {
-        schema_version: 1,
-        state: "passed",
-        floor_pct: Some(floor),
-        projected_level_pct: Some(level),
-        stressed_level_pct: Some(stress),
-        warning_pct: Some(warning),
-        positions: book.position.len(),
-        pending_entries: pending,
-        reason: None,
-        fx_guard: Some(guard),
-    })
+    Ok((
+        Receipt {
+            schema_version: 1,
+            state: "passed",
+            floor_pct: Some(floor),
+            projected_level_pct: Some(level),
+            stressed_level_pct: Some(stress),
+            warning_pct: Some(warning),
+            positions: book.position.len(),
+            pending_entries: pending,
+            reason: None,
+            fx_guard: Some(guard),
+        },
+        symbols,
+    ))
 }

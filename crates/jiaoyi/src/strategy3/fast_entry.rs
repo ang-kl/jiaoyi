@@ -19,6 +19,7 @@ pub(super) struct Request {
     source_at: tokio::time::Instant,
     held_risk: f64,
     s3_positions_open: usize,
+    metals_coholding: bool,
 }
 #[derive(Clone)]
 pub(super) struct Prepared {
@@ -211,10 +212,14 @@ impl Trader<'_, '_> {
                 commission_rt: 2.0 * per_unit / rate,
                 rate,
                 opening_quote: day.opening_quote.clone(),
-                quote_at,
+                // The background worker measures age on the receipt clock.
+                quote_at: quote_at - self.event_offset,
                 source_at,
                 held_risk,
                 s3_positions_open,
+                metals_coholding: self
+                    .metals_peer_id(sym.id)
+                    .is_some_and(|peer| self.peer_is_occupied(peer, self.book_is_current())),
             });
         }
         requests.sort_by_key(|r| r.id);
@@ -296,34 +301,30 @@ impl Trader<'_, '_> {
             return Ok(());
         }
         let expires = deadline.min(plan.admission.expires());
-        let held = if plan.rules.live {
-            let exposure = tokio::time::timeout_at(
-                expires,
-                crate::admission::live_s3_exposure(self.pool, self.session, LIVE_MAX_S3_POSITIONS),
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Err("live: Strategy 3 exposure check exceeded dispatch expiry".into())
-            });
-            match exposure.and_then(|book| self.live_open_risk(&book)) {
-                Ok(held) => held,
-                Err(reason) => {
-                    outcome.refuse(&reason);
-                    self.skip(id, &name, &reason, json!({"armed":arm}), now)
-                        .await;
-                    return Ok(());
-                }
+        let exposure =
+            tokio::time::timeout_at(expires, self.dispatch_exposure(id, plan.rules.live))
+                .await
+                .unwrap_or_else(|_| {
+                    Err("Strategy 3 exposure check exceeded dispatch expiry".into())
+                });
+        let (exposure, held) = match exposure.and_then(|book| {
+            let held = self.dispatch_open_risk(id, book.as_ref())?;
+            Ok((book, held))
+        }) {
+            Ok(result) => result,
+            Err(reason) => {
+                outcome.refuse(&reason);
+                self.skip(id, &name, &reason, json!({"armed":arm}), now)
+                    .await;
+                return Ok(());
             }
-        } else {
-            self.open_risk().map_err(anyhow::Error::msg)?
         };
-        // The equity was read for this receipt and has the same five-second
-        // expiry. The Live held risk was re-read under the dispatch lock.
+        // Equity and the prepared admission share the original five-second expiry.
         let budget = within_budget(
             held,
             plan.sized.risk,
             plan.equity,
-            effective_open_risk_pct(&plan.rules),
+            entry_open_risk_pct(&plan.rules, self.holds_metals_peer(id, exposure.as_ref())),
         );
         if let Err(reason) = budget {
             outcome.refuse(&reason);
@@ -349,6 +350,7 @@ impl Trader<'_, '_> {
                 admitted_entry: plan.entry.entry_price,
                 price_digits: plan.request.limits.digits,
                 peer,
+                accounted_book: self.accounted_metals_book(id, exposure.as_ref()),
                 proof,
                 margin: plan.admission.receipt.fx_guard.clone(),
                 calendar: Some(plan.admission.calendar.clone()),
@@ -520,7 +522,12 @@ async fn prepare(
         return Err("Kelly fraction not positive".into());
     }
     let sized = size(&r, equity, rel, q.rate, &q.limits, q.s3_positions_open)?;
-    within_budget(q.held_risk, sized.risk, equity, effective_open_risk_pct(&r))?;
+    within_budget(
+        q.held_risk,
+        sized.risk,
+        equity,
+        entry_open_risk_pct(&r, q.metals_coholding),
+    )?;
     let entry = Entry {
         side: if q.arm.long { Dir::Buy } else { Dir::Sell },
         band: q.band,
@@ -742,6 +749,198 @@ mod tests {
         (arm, day)
     }
 
+    fn armed_symbol(id: i64, name: &str, class: AssetClass, arm: ArmedPullback, day: Day) -> Sym {
+        let now = arm.armed_at;
+        Sym {
+            id,
+            name: name.into(),
+            class,
+            rule: prod::rule_for(name, class),
+            limits: Some(VolumeLimits {
+                min: 1_000,
+                step: 1_000,
+                max: None,
+                digits: 2,
+            }),
+            quote: Some("USD".into()),
+            bid: Some(100.49),
+            ask: Some(100.51),
+            bid_at: Some(now),
+            ask_at: Some(now),
+            day: Some(Ok(day)),
+            preopen: None,
+            last_try: None,
+            last_decision_mark: None,
+            entered_session: None,
+            cost_skip_session: None,
+            pullback: Some(arm),
+            pullback_source_day: None,
+            pullback_loaded_session: None,
+            last_assessment: None,
+            admission_restored_window: None,
+            last_impulse_check: None,
+        }
+    }
+
+    #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
+    async fn metals_fast_warm_keeps_owned_pending_risk_and_excludes_mixed_sibling_book(
+        pool: PgPool,
+    ) {
+        const ACCOUNT: i64 = 7;
+        const GOLD: i64 = 1;
+        const SILVER: i64 = 2;
+        let allowlist = Allowlist::parse(Some("7")).unwrap();
+        jiaoyi_store::upsert_account(&pool, ACCOUNT, Environment::Demo)
+            .await
+            .unwrap();
+        let fake = FakeBroker {
+            account_id: ACCOUNT,
+            ..Default::default()
+        };
+        let books = fake.scripted_books.clone();
+        let positions = fake.positions.clone();
+        let (conn, _) = fake.spawn();
+        let session = conn
+            .account_auth(&allowlist.permit(ACCOUNT).unwrap(), &Secret::new("token"))
+            .await
+            .unwrap();
+        let mut trader = Trader::with_entry_policy(
+            &pool,
+            &allowlist,
+            Environment::Demo,
+            &session,
+            crate::config::EntryPolicy::default(),
+        )
+        .await
+        .unwrap();
+        let window = prod::windows_on(prod::Market::Metal, "2026-11-09".parse().unwrap())[1];
+        let (arm, day) = armed_source(window);
+        let now = arm.armed_at;
+        trader.deposit = Some("USD".into());
+        trader.commission = Ok(costs::CommissionBook {
+            per_class: Default::default(),
+            overall_median: 0.0,
+            deals: 1,
+        });
+        trader.commission_read = Some(std::time::Instant::now());
+        trader.syms.insert(
+            GOLD,
+            armed_symbol(GOLD, "XAUUSD", AssetClass::Metal, arm, day.clone()),
+        );
+        let mut silver = armed_symbol(SILVER, "XAGUSD", AssetClass::Metal, arm, day);
+        silver.pullback = None;
+        trader.syms.insert(SILVER, silver);
+        trader.pending.push(Pending {
+            entry_key: "s3:pending-silver".into(),
+            symbol_id: SILVER,
+            risk: 15.0,
+            at: now,
+        });
+        trader.refresh_human_book(now).await.unwrap();
+        let warm = trader.warm_requests(now);
+        assert_eq!(warm.len(), 1);
+        assert_eq!(warm[0].id, GOLD);
+        assert!(warm[0].metals_coholding);
+        assert_eq!(warm[0].held_risk, 15.0);
+        assert_eq!(warm[0].s3_positions_open, 1);
+        use jiaoyi_ctrader::messages::{ProtoOaOrder, ProtoOaReconcileRes};
+        let key = &trader.pending[0].entry_key;
+        let book = ProtoOaReconcileRes {
+            ctid_trader_account_id: ACCOUNT,
+            order: vec![ProtoOaOrder {
+                order_id: 33,
+                order_type: 2,
+                order_status: 1,
+                executed_volume: Some(0),
+                limit_price: Some(50.0),
+                stop_loss: Some(51.0),
+                client_order_id: Some(key.clone()),
+                trade_data: ProtoOaTradeData {
+                    symbol_id: SILVER,
+                    trade_side: 2,
+                    volume: 100,
+                    label: Some(LABEL.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let intent_sql = "INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,symbol_id,side,volume,risk,max_risk)
+            VALUES($1,$2,$3,'open',$4,'sell',100,15,15)";
+        let event_sql = "INSERT INTO trading_events(account_id,entry_key,client_msg_id,payload_type,kind,order_id,label,raw,received_at)
+            VALUES($1,$2,'original',2126,$3,33,'jiaoyi-s3',''::bytea,now())";
+        sqlx::query(intent_sql)
+            .bind(ACCOUNT)
+            .bind(key)
+            .bind("original")
+            .bind(SILVER)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(event_sql)
+            .bind(ACCOUNT)
+            .bind(key)
+            .bind("ORDER_ACCEPTED")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // The broker returns exactly the same order on each dispatch attempt.
+        books
+            .lock()
+            .unwrap()
+            .extend([book.clone(), book.clone(), book]);
+        let exposure = trader
+            .dispatch_exposure(GOLD, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exposure.slots, 1);
+        assert_eq!(
+            trader.dispatch_open_risk(GOLD, Some(&exposure)).unwrap(),
+            15.0
+        );
+        // A prior match cannot release the order after its durable intent ended.
+        sqlx::query(event_sql)
+            .bind(ACCOUNT)
+            .bind(key)
+            .bind("ORDER_CANCELLED")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for replacement in [None, Some("s3:different-order")] {
+            if let Some(other) = replacement {
+                sqlx::query(intent_sql)
+                    .bind(ACCOUNT)
+                    .bind(other)
+                    .bind("other")
+                    .bind(SILVER)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            let reason = trader.dispatch_exposure(GOLD, false).await.unwrap_err();
+            assert!(
+                reason.contains("absent from the accounted risk"),
+                "{reason}"
+            );
+        }
+        // A broker-discovered manual position overrides the known S3 intent.
+        positions.lock().unwrap().push(ProtoOaPosition {
+            position_id: 72,
+            position_status: 1,
+            trade_data: ProtoOaTradeData {
+                symbol_id: SILVER,
+                volume: 100,
+                trade_side: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        trader.refresh_human_book(now).await.unwrap();
+        assert!(trader.warm_requests(now).is_empty());
+    }
+
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
     async fn live_preparation_uses_s3_slots_and_dispatch_checks_the_fresh_book(pool: PgPool) {
         let account = 7;
@@ -834,35 +1033,7 @@ mod tests {
         trader.commission_read = Some(std::time::Instant::now());
         trader.syms.insert(
             id,
-            Sym {
-                id,
-                name: "US500".into(),
-                class: AssetClass::EquityIndex,
-                rule: prod::rule_for("US500", AssetClass::EquityIndex),
-                limits: Some(VolumeLimits {
-                    min: 1_000,
-                    step: 1_000,
-                    max: None,
-                    digits: 2,
-                }),
-                quote: Some("USD".into()),
-                bid: Some(100.49),
-                ask: Some(100.51),
-                bid_at: Some(now),
-                ask_at: Some(now),
-                day: Some(Ok(day)),
-                preopen: None,
-                last_try: None,
-                last_decision_mark: None,
-                entered_session: None,
-                cost_skip_session: None,
-                pullback: Some(arm),
-                pullback_source_day: None,
-                pullback_loaded_session: None,
-                last_assessment: None,
-                admission_restored_window: None,
-                last_impulse_check: None,
-            },
+            armed_symbol(id, "US500", AssetClass::EquityIndex, arm, day),
         );
         let request = |trader: &Trader<'_, '_>| {
             let mut request = trader.warm_requests(now).pop().expect("armed US500");
@@ -886,9 +1057,11 @@ mod tests {
             },
         );
         let held = position(4, LABEL, 5_000);
-        let partial = LiveS3Exposure {
+        let partial = S3Exposure {
             slots: 1,
             positions: vec![held.clone()],
+            orders: Vec::new(),
+            other_unresolved: false,
             unresolved: vec![ts::UnresolvedIntent {
                 entry_key: "s3:7:4:1".into(),
                 client_msg_id: "partial".into(),
@@ -900,7 +1073,7 @@ mod tests {
                 created_at: now,
             }],
         };
-        assert_eq!(trader.live_open_risk(&partial).unwrap(), 37.50 + 20.0);
+        assert_eq!(trader.broker_open_risk(&partial).unwrap(), 37.50 + 20.0);
         positions.lock().unwrap().push(held.clone());
         // Hold the reservation while the cached intent awaits reconciliation
         // with its now-visible broker fill.

@@ -33,6 +33,9 @@
 //!
 //! Every order goes through `jiaoyi_ctrader::trading::send`, the one gate.
 
+mod pending_metal;
+pub(crate) use pending_metal::accounted_pending_order;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -515,6 +518,15 @@ impl Ledger for PgLedger<'_> {
             .map(|v| !v.is_empty())
             .map_err(|e| e.to_string())
     }
+    async fn accounted_s3_peer_order(
+        &self,
+        account_id: i64,
+        peer_id: i64,
+        book: &jiaoyi_ctrader::messages::ProtoOaReconcileRes,
+        quote_to_deposit: f64,
+    ) -> Result<Option<i64>, String> {
+        pending_metal::accounted_order(self.pool, account_id, peer_id, book, quote_to_deposit).await
+    }
     async fn record_margin(
         &self,
         account_id: i64,
@@ -635,6 +647,17 @@ impl Ledger for TimedLedger<'_> {
     }
     async fn margin_has_unresolved_open(&self, account_id: i64) -> Result<bool, String> {
         self.inner.margin_has_unresolved_open(account_id).await
+    }
+    async fn accounted_s3_peer_order(
+        &self,
+        account_id: i64,
+        peer_id: i64,
+        book: &jiaoyi_ctrader::messages::ProtoOaReconcileRes,
+        quote_to_deposit: f64,
+    ) -> Result<Option<i64>, String> {
+        self.inner
+            .accounted_s3_peer_order(account_id, peer_id, book, quote_to_deposit)
+            .await
     }
     async fn record_margin(
         &self,
