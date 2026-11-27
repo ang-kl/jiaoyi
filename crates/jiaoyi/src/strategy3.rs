@@ -1368,6 +1368,7 @@ pub struct Trader<'a, 'c> {
     fast_cache: fast_entry::Cache,
     fast_observations: Option<fast_observations::Worker>,
     breakout_entry_bps: std::collections::BTreeMap<(String, &'static str), f64>,
+    breakout_activity: opening_range::Activity,
     rolling_breakouts: HashMap<i64, fast_observations::Rolling>,
     opening_ranges: HashMap<i64, jiaoyi_core::opening_range::OpeningRange>,
     breakout_shadow: Option<crate::breakout_shadow::Observer>,
@@ -1745,6 +1746,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             fast_observations: None,
             opening_ranges: HashMap::new(),
             rolling_breakouts: HashMap::new(),
+            breakout_activity: Default::default(),
             breakout_entry_bps: Default::default(),
             breakout_shadow: None,
             human_locks: Default::default(),
@@ -4921,20 +4923,7 @@ pub async fn run_session_with_policy(
     let mut fast_symbols: Vec<_> = t
         .syms
         .values()
-        .filter(|s| {
-            s.limits.is_some()
-                && matches!(
-                    s.name.as_str(),
-                    "XAUUSD"
-                        | "XAGUSD"
-                        | "NAS100"
-                        | "AUS200"
-                        | "JPN225"
-                        | "USDJPY"
-                        | "BTCUSD"
-                        | "ETHUSD"
-                )
-        })
+        .filter(|s| s.limits.is_some() && opening_range::SYMBOLS.contains(&s.name.as_str()))
         .map(|s| &s.name)
         .collect();
     fast_symbols.sort();
@@ -4947,6 +4936,13 @@ pub async fn run_session_with_policy(
         fast_observation_policy = "asia_cash_and_rolling_crypto_18621",
         "opening range session policy"
     );
+    let since = Utc::now();
+    let period = Duration::from_secs(300);
+    let mut breakout_report = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(15),
+        period,
+    );
+    breakout_report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(r0.reconcile_secs));
     reconcile_tick.tick().await;
     let mut clock = tokio::time::interval(Duration::from_secs(1));
@@ -5002,6 +4998,7 @@ pub async fn run_session_with_policy(
                         }
                     }
                 }
+                _ = breakout_report.tick(), if entry_policy.fast_breakouts(env,account_id) => t.report_breakout_activity(since),
                 _ = reconcile_tick.tick() => {
                     crate::fast_monitor::observe(live, account_id, "reconcile", t.reconcile(Utc::now())).await?;
                     specs_tx.send_replace(preopen::specs(pool, account_id, &t.syms, t.deposit.is_some()).await?);

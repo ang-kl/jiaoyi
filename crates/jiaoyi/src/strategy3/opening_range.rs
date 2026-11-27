@@ -3,6 +3,20 @@
 use super::*;
 use jiaoyi_core::opening_range::{self as orb, OpeningRange, Quote, RangeLength, Setup};
 
+pub(super) const SYMBOLS: [&str; 8] = [
+    "AUS200", "BTCUSD", "ETHUSD", "JPN225", "NAS100", "USDJPY", "XAGUSD", "XAUUSD",
+];
+
+#[derive(Default, Debug)]
+pub(super) struct Activity {
+    setups: u64,
+    admission_refusals: u64,
+    submissions: u64,
+    broker_responses: u64,
+    filled_or_partly_filled: u64,
+    rejected: u64,
+}
+
 pub(super) fn is_breakout(open_key: Option<&str>) -> bool {
     open_key.is_some_and(|k| k.starts_with("s3:orb1:"))
 }
@@ -16,6 +30,26 @@ pub(super) fn profile_hash(open_key: Option<&str>, fallback: &str) -> String {
 }
 
 impl Trader<'_, '_> {
+    /// Cheap connection-local evidence. The durable ledger remains authoritative
+    /// for acknowledgements that arrive after the normal order-wait period.
+    pub(super) fn report_breakout_activity(&self, since: DateTime<Utc>) {
+        let now = Utc::now();
+        let mut side_age_ms = std::collections::BTreeMap::new();
+        for sym in self
+            .syms
+            .values()
+            .filter(|s| SYMBOLS.contains(&s.name.as_str()))
+        {
+            let time = self
+                .session
+                .connection()
+                .quote_snapshot(self.account_id(), sym.id)
+                .and_then(|q| Some(q.bid?.1.min(q.ask?.1)));
+            side_age_ms.insert(&sym.name, time.map(|at| (now - at).num_milliseconds()));
+        }
+        tracing::info!(account=self.account_id(),%since, ?side_age_ms, counters=?self.breakout_activity,"fast breakout activity");
+    }
+
     async fn orb_note(&self, name: &str, reason: &str, detail: Value) -> anyhow::Result<()> {
         tracing::info!(
             account = self.account_id(),
@@ -159,6 +193,7 @@ impl Trader<'_, '_> {
                     .await
             }
             Ok(setup) => {
+                self.breakout_activity.setups += 1;
                 let remaining_ms = (orb::MAX_AGE_MS
                     - (checked.timestamp_millis() - quote.ask_ms.min(quote.bid_ms)))
                 .min(expires - checked.timestamp_millis())
@@ -174,7 +209,10 @@ impl Trader<'_, '_> {
                         self.orb_note(&name, "sent", json!({"setup":setup,"outcome":outcome}))
                             .await
                     }
-                    Err(why) => self.orb_note(&name, &why, json!({"setup":setup})).await,
+                    Err(why) => {
+                        self.breakout_activity.admission_refusals += 1;
+                        self.orb_note(&name, &why, json!({"setup":setup})).await
+                    }
                 }
             }
         }
@@ -356,6 +394,14 @@ impl Trader<'_, '_> {
             }
             Err(e) => return Err(e.into()),
         };
+        self.breakout_activity.submissions += 1;
+        let received = sent.events.iter().any(|e| e.payload_type != 0);
+        let filled = matches!(&sent.outcome, Outcome::Filled { .. }) || partly_filled(&sent);
+        self.breakout_activity.broker_responses += u64::from(received);
+        self.breakout_activity.filled_or_partly_filled += u64::from(filled);
+        self.breakout_activity.rejected +=
+            u64::from(matches!(&sent.outcome, Outcome::Rejected { .. }));
+        tracing::info!(account,symbol=%sym.name,broker_response=received,filled,side=?side,"fast breakout submission");
         self.record_fill(
             &ledger,
             &key,
