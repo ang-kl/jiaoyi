@@ -645,6 +645,7 @@ impl WireTrader<'_, '_> {
 const ALL_ENTRIES: EntryPolicy = EntryPolicy {
     crypto_4h: true,
     live_execution: true,
+    opening_range_account: None,
 };
 
 async fn entry_enabled_trader<'a, 'c>(
@@ -6453,3 +6454,5 @@ async fn cold_usd_gold_stop_risk_needs_no_gold_quote_and_keeps_three_percent_cap
 mod metals_coholding;
 #[path = "strategy3/metals_coholding_guards.rs"]
 mod metals_coholding_guards;
+#[path = "strategy3/opening_range.rs"]
+mod opening_range;

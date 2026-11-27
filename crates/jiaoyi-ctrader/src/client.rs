@@ -180,7 +180,11 @@ impl EntryState {
             let peer_quote = peer.and_then(|(id, _)| self.quotes.get(&(guard.account_id, id)));
             receipt["peer"] = guard.validate_peer(peer_quote, now)?;
         }
-        if let crate::entry_guard::Signal::PullbackBounded {
+        if let crate::entry_guard::Signal::OpeningRange {
+            margin: Some(proof),
+            ..
+        }
+        | crate::entry_guard::Signal::PullbackBounded {
             margin: Some(proof),
             ..
         }

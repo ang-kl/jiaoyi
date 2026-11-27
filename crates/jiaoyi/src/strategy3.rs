@@ -8,6 +8,7 @@
 
 mod exposure_fx;
 mod fast_entry;
+mod opening_range;
 pub mod preopen;
 mod session_end;
 #[cfg(test)]
@@ -711,6 +712,9 @@ fn recorded_session_close(
     symbol: &str,
     class: AssetClass,
 ) -> Option<DateTime<Utc>> {
+    if detail["production_policy"].as_str() == Some(jiaoyi_core::opening_range::POLICY) {
+        return detail["exit_deadline"].as_str()?.parse().ok();
+    }
     if matches!(
         detail["production_policy"].as_str(),
         Some("s3_macro_pullback_owner_18392_v1" | "s3_macro_pullback_owner_18407_v1")
@@ -928,7 +932,10 @@ impl Ledger for S3Ledger<'_> {
     }
 
     async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
-        if self.order.detail["prepared_admission"].is_object() {
+        if self.order.detail["prepared_admission"].is_object()
+            || self.order.detail["production_policy"].as_str()
+                == Some(jiaoyi_core::opening_range::POLICY)
+        {
             let row = ts::IntentRow {
                 account_id: i.account_id,
                 entry_key: i.entry_key.clone(),
@@ -967,7 +974,11 @@ impl Ledger for S3Ledger<'_> {
         Ok(w)
     }
     async fn record_event(&self, e: &EventRecord) -> Result<(), String> {
-        if e.kind == "REFUSED_BEFORE_SEND" && e.error_code.as_deref() == Some("ENTRY_COST_GE_R") {
+        if e.kind == "REFUSED_BEFORE_SEND"
+            && e.error_code.as_deref() == Some("ENTRY_COST_GE_R")
+            && self.order.detail["production_policy"].as_str()
+                != Some(jiaoyi_core::opening_range::POLICY)
+        {
             let detail = json!({"strategy": STRATEGY, "label": LABEL,
                 "prereg_hash": self.order.prereg_hash, "session_date": self.order.session_date,
                 "session":self.order.detail["session"],
@@ -1308,15 +1319,21 @@ impl<'a> Decisions<'a> {
             return;
         }
         self.last.insert(k, reason.to_string());
-        detail["strategy"] = json!(STRATEGY);
+        let anchor = detail["open_entry_key"].as_str();
+        let hash = opening_range::profile_hash(anchor, &self.hash);
+        detail["strategy"] = json!(if opening_range::is_breakout(anchor) {
+            jiaoyi_core::opening_range::POLICY
+        } else {
+            STRATEGY
+        });
         detail["label"] = json!(LABEL);
-        detail["prereg_hash"] = json!(self.hash);
+        detail["prereg_hash"] = json!(hash);
         tracing::info!(
             account = self.account_id,
             symbol = ?symbol,
             kind,
             reason,
-            prereg_hash = %self.hash,
+            prereg_hash = %hash,
             "strategy 3 decision"
         );
         if let Err(e) = ts::record_decision(
@@ -1340,6 +1357,7 @@ impl<'a> Decisions<'a> {
 pub struct Trader<'a, 'c> {
     entry_policy: crate::config::EntryPolicy,
     fast_cache: fast_entry::Cache,
+    opening_ranges: HashMap<i64, jiaoyi_core::opening_range::OpeningRange>,
     breakout_shadow: Option<crate::breakout_shadow::Observer>,
     human_locks: std::collections::HashSet<i64>,
     other_program_symbols: std::collections::HashSet<i64>,
@@ -1712,6 +1730,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         let mut t = Trader {
             entry_policy,
             fast_cache: Default::default(),
+            opening_ranges: HashMap::new(),
             breakout_shadow: None,
             human_locks: Default::default(),
             other_program_symbols: Default::default(),
@@ -2315,7 +2334,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                 account_id,
                 entry_key: key.to_string(),
                 label: LABEL.into(),
-                prereg_hash: self.hash.clone(),
+                prereg_hash: opening_range::profile_hash(Some(key), &self.hash),
                 kind: "open".into(),
                 symbol,
                 position_id: Some(p.position_id),
@@ -2731,6 +2750,15 @@ impl<'a, 'c> Trader<'a, 'c> {
         if self.pending.iter().any(|p| p.symbol_id == symbol_id) {
             return Ok(());
         }
+        if self.entry_policy.opening_range(self.env, self.account_id()) {
+            self.observe_opening_range(symbol_id, now).await?;
+            // The additional model may have just acquired or reserved this symbol.
+            if self.own.values().any(|p| p.symbol_id == symbol_id)
+                || self.pending.iter().any(|p| p.symbol_id == symbol_id)
+            {
+                return Ok(());
+            }
+        }
         self.entry(symbol_id, now).await
     }
 
@@ -3136,7 +3164,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             account_id,
             entry_key: key.clone(),
             label: LABEL.into(),
-            prereg_hash: self.hash.clone(),
+            prereg_hash: opening_range::profile_hash(o.entry_key.as_deref(), &self.hash),
             kind: kind.into(),
             symbol: name.clone(),
             symbol_id: o.symbol_id,
@@ -3147,7 +3175,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             bid,
             ask,
             volume: Some(volume),
-            detail: json!({"strategy": STRATEGY, "position_volume": o.volume,
+            detail: json!({"strategy": if opening_range::is_breakout(o.entry_key.as_deref()) { jiaoyi_core::opening_range::POLICY } else { STRATEGY }, "position_volume": o.volume,
                 "tp1_distance": o.tp1_distance, "entry": o.entry, "open_entry_key": o.entry_key}),
         };
         let ledger = S3Ledger {
@@ -3200,7 +3228,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                             "close {volume} of position {}: {:?}",
                             o.position_id, sent.outcome
                         ),
-                        json!({"entry_key": key}),
+                        json!({"entry_key": key, "open_entry_key":o.entry_key}),
                     )
                     .await;
                 Ok(Some(sent))
@@ -3211,7 +3239,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                         Some(&name),
                         &format!("{kind}_refused"),
                         &x.reason,
-                        json!({"entry_key": key}),
+                        json!({"entry_key": key, "open_entry_key":o.entry_key}),
                     )
                     .await;
                 // No frame was sent. Refresh a stale owned quantity/anchor
@@ -3261,7 +3289,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                 account_id: self.account_id(),
                 entry_key: key.to_string(),
                 label: LABEL.into(),
-                prereg_hash: self.hash.clone(),
+                prereg_hash: ledger.order.prereg_hash.clone(),
                 kind: kind.into(),
                 symbol: symbol.into(),
                 position_id: pid,
@@ -3535,7 +3563,6 @@ impl<'a, 'c> Trader<'a, 'c> {
     async fn entry_cost(
         &mut self,
         sym: &Sym,
-        _day: &Day,
         price: f64,
     ) -> Result<(CostReserve, f64, f64, f64), String> {
         let spread = match (sym.bid, sym.ask) {
@@ -3878,7 +3905,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             return Ok(());
         };
         let price = if side == Dir::Buy { ask } else { bid };
-        let cost = match self.entry_cost(&sym, day, price).await {
+        let cost = match self.entry_cost(&sym, price).await {
             Ok(v) => v.0,
             Err(e) => {
                 self.save_pullback(
@@ -4008,18 +4035,16 @@ impl<'a, 'c> Trader<'a, 'c> {
         };
         let entry_price = mp::dispatch_entry_bound(&armed, ask - bid, limits.digits)
             .map_err(anyhow::Error::msg)?;
-        let (cost, spread, commission_rt, rate) = match self
-            .entry_cost(&sym, day, entry_price.max(armed.origin))
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => {
-                outcome.refuse(&e);
-                self.skip(symbol_id, &name, &e, json!({"armed":armed}), now)
-                    .await;
-                return Ok(());
-            }
-        };
+        let (cost, spread, commission_rt, rate) =
+            match self.entry_cost(&sym, entry_price.max(armed.origin)).await {
+                Ok(v) => v,
+                Err(e) => {
+                    outcome.refuse(&e);
+                    self.skip(symbol_id, &name, &e, json!({"armed":armed}), now)
+                        .await;
+                    return Ok(());
+                }
+            };
         let geometry = mp::dispatch_geometry(&armed, spread, cost.total, limits.digits)
             .map_err(anyhow::Error::msg)?
             .geometry;
@@ -4423,7 +4448,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                 }
             };
             let key = format!("s3-broker:{account}:{}:{}", exit.position_id, exit.deal_id);
-            let detail = json!({"strategy": STRATEGY, "reason": "history_reconciled",
+            let detail = json!({"strategy": if opening_range::is_breakout(Some(&exit.entry_key)) { jiaoyi_core::opening_range::POLICY } else { STRATEGY }, "reason": "history_reconciled",
                 "evidence_source": "broker_history", "deal_id": exit.deal_id,
                 "order_id": exit.order_id, "open_entry_key": exit.entry_key});
             let inserted = s3s::record_broker_exit(
@@ -4575,13 +4600,23 @@ impl<'a, 'c> Trader<'a, 'c> {
             detail["result_r"] = json!(s.result_r);
             detail["banks_a_win"] = json!(s.banks_a_win);
         }
+        let open_key: Option<String> = match own.and_then(|o| o.entry_key.clone()) {
+            Some(key) => Some(key),
+            None => sqlx::query_scalar("SELECT entry_key FROM strategy3_fills WHERE account_id=$1 AND position_id=$2 AND kind='open' ORDER BY id DESC LIMIT 1")
+                .bind(account_id).bind(deal.position_id).fetch_optional(self.pool).await?,
+        };
+        if opening_range::is_breakout(open_key.as_deref()) {
+            detail["strategy"] = json!(jiaoyi_core::opening_range::POLICY);
+        }
+        detail["open_entry_key"] = json!(open_key);
+        let exit_hash = opening_range::profile_hash(open_key.as_deref(), &self.hash);
         let new = s3s::record_broker_exit(
             self.pool,
             &s3s::OrderRow {
                 account_id,
                 entry_key: key.clone(),
                 label: LABEL.into(),
-                prereg_hash: self.hash.clone(),
+                prereg_hash: exit_hash.clone(),
                 kind: "broker_exit".into(),
                 symbol: name.clone(),
                 symbol_id: deal.symbol_id,
@@ -4598,7 +4633,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                 account_id,
                 entry_key: key.clone(),
                 label: LABEL.into(),
-                prereg_hash: self.hash.clone(),
+                prereg_hash: exit_hash.clone(),
                 kind: "broker_exit".into(),
                 symbol: name.clone(),
                 position_id: Some(deal.position_id),
@@ -4884,6 +4919,7 @@ pub async fn run_session_with_policy(
                     specs_tx.send_replace(preopen::specs(pool, account_id, &t.syms, t.deposit.is_some()).await?);
                 },
                 _ = clock.tick() => {
+                    t.expire_opening_ranges(Utc::now()+offset).await?;
                     let book_current = t.book_is_current();
                     t.sample_shadow_reservations(book_current);
                     if !book_current {
@@ -4928,7 +4964,10 @@ pub async fn run_session_with_policy(
                         crate::trading::beat(live, account_id, |l| l.last_quote_at = Some(Utc::now()));
                         warm_tx.send_replace(t.warm_requests(Utc::now()+offset));
                     }
-                    Err(RecvError::Lagged(n)) => crate::fast_monitor::actor_quote_lagged(live, account_id, n),
+                    Err(RecvError::Lagged(n)) => {
+                        t.opening_range_feed_gap().await?;
+                        crate::fast_monitor::actor_quote_lagged(live, account_id, n);
+                    },
                     Err(RecvError::Closed) => anyhow::bail!("the connection closed"),
                 },
             }
