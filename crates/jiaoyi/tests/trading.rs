@@ -272,21 +272,31 @@ async fn decisions(pool: &PgPool) -> Vec<(String, String)> {
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
-async fn live_execution_pause_holds_new_signal_and_trails_owned_position(pool: PgPool) {
-    verify_manage_only(pool, Default::default(), jiaoyi::config::LIVE_PAUSED).await;
-}
-
-#[sqlx::test(migrator = "store::MIGRATOR")]
-async fn opening_range_mode_holds_new_s1_entries_and_trails_existing_positions(pool: PgPool) {
+async fn live_s1_sends_a_qualifying_fx_entry_with_opening_range_enabled(pool: PgPool) {
+    const EURUSD: i64 = 32;
+    loaded_with(&pool, &[(EURUSD, "EURUSD", AssetClass::Fx, 1)]).await;
+    trading::apply_seed(&pool, trading::SEED_FILE)
+        .await
+        .unwrap();
     let policy = jiaoyi::config::EntryPolicy {
         live_execution: true,
         opening_range_account: Some(DEMO),
         ..Default::default()
     };
-    verify_manage_only(pool, policy, jiaoyi::config::LIVE_INTRADAY_ONLY).await;
+    let mut f = fake_on(&[EURUSD], 2_000);
+    f.fill_quotes.insert(EURUSD, (3608.0, 3611.0));
+    f.quote_sequence = vec![(0, EURUSD, q(3608.0, 3611.0))];
+    let log = trade_with_policy(&pool, &f, 2, Environment::Live, &Default::default(), policy).await;
+    let records = decisions(&pool).await;
+    let orders = log.lock().unwrap().orders.clone();
+    assert_eq!(orders.len(), 1, "{records:?}");
+    assert_eq!(orders[0].symbol_id, EURUSD);
+    assert_eq!(orders[0].label.as_deref(), Some(trading::LABEL));
+    assert!(orders[0].relative_stop_loss.is_some());
 }
 
-async fn verify_manage_only(pool: PgPool, policy: jiaoyi::config::EntryPolicy, expected: &str) {
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn live_execution_pause_holds_new_signal_and_trails_owned_position(pool: PgPool) {
     loaded_with(
         &pool,
         &[
@@ -305,6 +315,10 @@ async fn verify_manage_only(pool: PgPool, policy: jiaoyi::config::EntryPolicy, e
     let opened = trade(&pool, &f, 2, Environment::Demo).await;
     assert_eq!(opened.lock().unwrap().orders.len(), 1);
     f.quote_sequence = vec![(0, ETH, q(3700.0, 3701.0)), (500, BTC, q(3608.0, 3611.0))];
+    let policy = jiaoyi::config::EntryPolicy {
+        opening_range_account: Some(DEMO),
+        ..Default::default()
+    };
     let restarted =
         trade_with_policy(&pool, &f, 3, Environment::Live, &Default::default(), policy).await;
     let observed = restarted.lock().unwrap().clone();
@@ -313,7 +327,9 @@ async fn verify_manage_only(pool: PgPool, policy: jiaoyi::config::EntryPolicy, e
     assert_eq!(observed.amends[0].stop_loss, Some(3580.0));
     let records = decisions(&pool).await;
     assert!(
-        records.iter().any(|(k, r)| k == "skip" && r == expected),
+        records
+            .iter()
+            .any(|(k, r)| k == "skip" && r == jiaoyi::config::LIVE_PAUSED),
         "{records:?}"
     );
     let opens: i64 = sqlx::query_scalar("SELECT count(*) FROM trading_intents WHERE kind='open'")
