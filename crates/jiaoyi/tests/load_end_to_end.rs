@@ -216,9 +216,9 @@ async fn a_full_load_stores_closed_bars_costs_resolutions_and_a_report(pool: PgP
     // Claude · № 17,116 25-Oct (ordered: owner "continue"; C3 per №17,115)
     // Grok 4.7 · № 17,596 28-10: universe drop is one more version.
     assert_eq!(s.settings_version, Some(47));
-    // Read-only core discovery adds seven missing names; XAUUSD was already
-    // configured and remains ambiguous. None is silently aliased.
-    assert_eq!((s.symbols_resolved, s.symbols_unresolved), (1, 9));
+    // The loader also requests seven core and three Asian observation symbols.
+    // The simulated broker cannot resolve these names.
+    assert_eq!((s.symbols_resolved, s.symbols_unresolved), (1, 12));
     assert_eq!(s.bars_inserted, 4018, "every closed bar");
     assert_eq!(s.forming_bars_dropped, 1, "today's bar is not stored");
     assert_eq!(s.spreads_measured, 1);
@@ -246,6 +246,10 @@ async fn a_full_load_stores_closed_bars_costs_resolutions_and_a_report(pool: PgP
     assert_eq!(by["EURUSD"].broker_symbol_id, Some(1));
     for core in jiaoyi_core::strategy3::macro_pullback::CORE {
         assert!(by.contains_key(core));
+    }
+    for observation in ["AUS200", "JPN225", "USDJPY"] {
+        assert_eq!(by[observation].status, "missing");
+        assert!(by[observation].broker_symbol_id.is_none());
     }
     assert_eq!(by["XAUUSD"].status, "ambiguous");
     assert_eq!(by["XAUUSD"].candidate_ids, vec![7, 8]);
