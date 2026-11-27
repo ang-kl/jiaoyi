@@ -1634,7 +1634,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             allowlist,
             env,
             session,
-            crate::config::EntryPolicy::from_env(),
+            crate::config::EntryPolicy::from_env(allowlist),
         )
         .await
     }
@@ -4802,7 +4802,7 @@ pub async fn run_session_with_event_offset(
         ends,
         shutdown,
         offset,
-        crate::config::EntryPolicy::from_env(),
+        crate::config::EntryPolicy::from_env(allowlist),
     )
     .await
 }
@@ -4859,6 +4859,11 @@ pub async fn run_session_with_policy(
         ));
     }
     session.subscribe_spots(&ids).await?;
+    tracing::info!(
+        account = account_id,
+        opening_range_enabled = entry_policy.opening_range(env, account_id),
+        "opening range session policy"
+    );
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(r0.reconcile_secs));
     reconcile_tick.tick().await;
     let mut clock = tokio::time::interval(Duration::from_secs(1));

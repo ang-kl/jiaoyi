@@ -1817,7 +1817,7 @@ pub async fn run_session_with_levels_refresh(
         ends,
         shutdown,
         levels_refresh,
-        crate::config::EntryPolicy::from_env(),
+        crate::config::EntryPolicy::from_env(allowlist),
     )
     .await
 }
