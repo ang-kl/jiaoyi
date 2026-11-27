@@ -172,7 +172,7 @@ async fn opening_range_ignores_demo(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
-async fn opening_range_is_default_off_on_live(pool: PgPool) {
+async fn opening_range_explicitly_disabled_on_live(pool: PgPool) {
     verify_opening_range_disabled(pool, Environment::Live, ALL_ENTRIES).await;
 }
 

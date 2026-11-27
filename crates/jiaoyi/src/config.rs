@@ -47,15 +47,34 @@ pub struct EntryPolicy {
 }
 
 impl EntryPolicy {
-    pub(crate) fn from_env() -> Self {
+    pub(crate) fn from_env(allowlist: &Allowlist) -> Self {
         let mut policy = Self::from_values(
             var("JIAOYI_S3_ENABLE_CRYPTO_4H").as_deref(),
             var("JIAOYI_ENABLE_LIVE_EXECUTION").as_deref(),
         );
-        policy.opening_range_account = var("JIAOYI_LIVE_OPENING_RANGE_ACCOUNT_ID")
-            .and_then(|value| value.trim().parse::<i64>().ok())
-            .filter(|id| *id > 0);
+        let plan = plan_accounts(allowlist, var(ENVIRONMENTS_VAR).as_deref());
+        let selector = std::env::var_os("JIAOYI_LIVE_OPENING_RANGE_ACCOUNT_ID");
+        policy.opening_range_account =
+            Self::select_opening_range_account(&plan, selector.as_deref());
         policy
+    }
+
+    /// Default to the sole permitted Live worker. A supplied selector, including
+    /// "off" or a malformed value, always takes precedence over this default.
+    fn select_opening_range_account(
+        plan: &AccountPlan,
+        selector: Option<&std::ffi::OsStr>,
+    ) -> Option<i64> {
+        let mut live = plan
+            .permitted
+            .iter()
+            .filter_map(|(account, env)| (*env == Environment::Live).then_some(account.id()));
+        if let Some(value) = selector {
+            let requested = value.to_str()?.trim().parse::<i64>().ok()?;
+            return live.find(|&id| id == requested);
+        }
+        let first = live.next()?;
+        live.next().is_none().then_some(first)
     }
 
     fn from_values(crypto: Option<&str>, live: Option<&str>) -> Self {
@@ -216,6 +235,50 @@ impl Config {
 #[cfg(test)]
 mod entry_policy_tests {
     use super::*;
+
+    #[test]
+    fn opening_range_defaults_to_one_permitted_live_worker_and_respects_the_global_pause() {
+        let allowlist = Allowlist::parse(Some("101,102")).unwrap();
+        let plan = plan_accounts(&allowlist, Some("101:live,102:demo,999:live"));
+        let account = EntryPolicy::select_opening_range_account(&plan, None);
+        assert_eq!(account, Some(101));
+        let enabled = EntryPolicy {
+            opening_range_account: account,
+            ..EntryPolicy::from_values(None, Some("true"))
+        };
+        assert!(enabled.opening_range(Environment::Live, 101));
+        assert!(!enabled.opening_range(Environment::Demo, 102));
+        assert!(!enabled.opening_range(Environment::Live, 999));
+        assert_eq!(
+            enabled.s1_refusal(Environment::Live, 101),
+            Some(LIVE_INTRADAY_ONLY)
+        );
+        assert!(!EntryPolicy {
+            live_execution: false,
+            ..enabled
+        }
+        .opening_range(Environment::Live, 101));
+        for selector in ["off", "0", "", "bad", "102", "999"] {
+            assert_eq!(
+                EntryPolicy::select_opening_range_account(&plan, Some(selector.as_ref())),
+                None,
+                "{selector}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_live_workers_require_a_matching_selector() {
+        let allowlist = Allowlist::parse(Some("101,102")).unwrap();
+        let plan = plan_accounts(&allowlist, Some("101:live,102:live"));
+        assert_eq!(EntryPolicy::select_opening_range_account(&plan, None), None);
+        assert_eq!(
+            EntryPolicy::select_opening_range_account(&plan, Some(" 102 ".as_ref())),
+            Some(102)
+        );
+        let demo = plan_accounts(&allowlist, Some("101:demo,102:demo"));
+        assert_eq!(EntryPolicy::select_opening_range_account(&demo, None), None);
+    }
 
     #[test]
     fn retired_ids_never_enter_the_allowlist_worker_plan_or_refusal_ledger() {
