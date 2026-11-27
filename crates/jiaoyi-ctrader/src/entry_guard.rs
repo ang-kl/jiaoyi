@@ -23,7 +23,7 @@ pub struct Quote {
 pub enum Signal {
     OpeningRange {
         setup: jiaoyi_core::opening_range::Setup,
-        peer_id: i64,
+        peer_id: Option<i64>,
         book: crate::trading::S3BookProof,
         margin: Option<crate::margin::CachedGuard>,
         calendar: Option<crate::market_hours::ContractCalendar>,

@@ -1,5 +1,5 @@
-//! Descriptive samples beside the operational fallback. Never an entry/exit gate.
-use chrono::{DateTime, NaiveDate, Timelike, Utc};
+//! Breakout cost reporting and broker-deal-based entry reserves.
+use chrono::{DateTime, NaiveDate, Utc};
 use jiaoyi_core::strategy3::macro_pullback::LIVE_SLIPPAGE_BPS_PER_SIDE;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,19 +17,13 @@ pub(super) struct Groups(BTreeMap<(&'static str, String), Sample>);
 impl Groups {
     pub(super) fn record(
         &mut self,
-        open: DateTime<Utc>,
+        session: &'static str,
         at: DateTime<Utc>,
         kind: &str,
         reason: Option<&str>,
         outcome: &str,
         bps: Option<f64>,
     ) {
-        // Historical v1 London/New York clocks in UTC, including both DST offsets.
-        let session = match (open.hour(), open.minute()) {
-            (7 | 8, 0) => "london",
-            (13 | 14, 30) => "new_york",
-            _ => "unclassified",
-        };
         let class = match kind {
             "open" => "market_entry",
             "broker_exit" => match reason {
@@ -64,6 +58,72 @@ impl Groups {
     }
 }
 
+/// Only fully priced, terminal orders contribute. Decision-to-fill includes
+/// the movement during admission. Raw protective-exit estimates are proxies
+/// and are kept out of this entry-side reserve.
+pub async fn breakout_entry_reserves(
+    pool: &sqlx::PgPool,
+    account: i64,
+) -> Result<BTreeMap<(String, &'static str), f64>, sqlx::Error> {
+    use sqlx::Row;
+    let rows = sqlx::query("SELECT o.symbol, o.detail #>> '{setup,session,open}' AS opened,
+               o.side, f.decision_price, fills.vwap, f.sent_at
+        FROM strategy3_orders o
+        JOIN LATERAL (SELECT decision_price, sent_at FROM strategy3_fills
+            WHERE account_id=o.account_id AND entry_key=o.entry_key AND kind='open' AND outcome='filled'
+            AND decision_price>0 ORDER BY id LIMIT 1) f ON true
+        JOIN LATERAL (
+            SELECT SUM(e.volume * e.price) / NULLIF(SUM(e.volume),0) AS vwap
+            FROM (SELECT DISTINCT ON (deal_id) volume, price FROM trading_events
+                  WHERE account_id=o.account_id AND entry_key=o.entry_key AND symbol_id=o.symbol_id
+                    AND kind IN ('ORDER_FILLED','ORDER_PARTIAL_FILL') AND deal_id IS NOT NULL
+                  ORDER BY deal_id, id) e
+            HAVING bool_and(e.volume IS NOT NULL AND e.volume > 0 AND e.price IS NOT NULL AND e.price > 0)
+               AND SUM(e.volume)=o.volume
+        ) fills ON true
+        WHERE o.account_id=$1 AND o.kind='open' AND o.entry_key LIKE 's3:orb1:%'
+          AND o.decided_at BETWEEN now()-interval '90 days' AND now()
+")
+        .bind(account).fetch_all(pool).await?;
+    let mut samples = BTreeMap::<_, Sample>::new();
+    for row in rows {
+        let symbol: String = row.get("symbol");
+        let Some(open) = row
+            .get::<Option<String>, _>("opened")
+            .and_then(|x| x.parse().ok())
+        else {
+            continue;
+        };
+        let session = jiaoyi_core::opening_range::execution_session(&symbol, open);
+        let sign = match row.get::<Option<&str>, _>("side") {
+            Some("buy") => 1.,
+            Some("sell") => -1.,
+            _ => continue,
+        };
+        let price: f64 = row.get("decision_price");
+        let fill: f64 = row.get("vwap");
+        let adverse = 10_000. * sign * (fill - price) / price;
+        if session != "unclassified" && adverse.is_finite() {
+            let sample = samples.entry((symbol, session)).or_default();
+            sample
+                .days
+                .insert(row.get::<DateTime<Utc>, _>("sent_at").date_naive());
+            sample.values.push(adverse);
+        }
+    }
+    Ok(samples
+        .into_iter()
+        .filter_map(|(key, mut s)| {
+            if s.days.len() < 30 {
+                return None;
+            }
+            s.values.sort_by(f64::total_cmp);
+            let p95 = s.values[(s.values.len() * 95).div_ceil(100) - 1];
+            Some((key, p95.max(0.)))
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,10 +132,17 @@ mod tests {
         let at = "2026-11-24T14:30:00Z".parse().unwrap();
         let mut g = Groups::default();
         for v in [-1., 0., 1., 4.] {
-            g.record(at, at, "open", None, "filled", Some(v));
+            g.record("london", at, "open", None, "filled", Some(v));
         }
-        g.record(at, at, "open", None, "rejected", None);
-        g.record(at, at, "broker_exit", Some("stop_loss"), "filled", None);
+        g.record("london", at, "open", None, "rejected", None);
+        g.record(
+            "london",
+            at,
+            "broker_exit",
+            Some("stop_loss"),
+            "filled",
+            None,
+        );
         let a = g.rows();
         assert_eq!(a[1]["mean_signed_slippage_bps"], 1.);
         assert_eq!(a[1]["p95_signed_slippage_bps"], 4.);

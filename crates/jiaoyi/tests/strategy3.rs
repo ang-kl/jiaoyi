@@ -646,6 +646,8 @@ const ALL_ENTRIES: EntryPolicy = EntryPolicy {
     crypto_4h: true,
     live_execution: true,
     opening_range_account: None,
+    demo_opening_range_account: None,
+    rolling_crypto_breakouts: true,
 };
 
 async fn entry_enabled_trader<'a, 'c>(

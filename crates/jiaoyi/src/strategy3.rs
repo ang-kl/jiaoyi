@@ -32,7 +32,10 @@ pub fn data_universe(mut names: Vec<(String, AssetClass)>) -> Vec<(String, Asset
             names.push((name.to_owned(), class));
         }
     }
-    for (name, class) in fast_observations::CASH_SYMBOLS {
+    for (name, class) in fast_observations::CASH_SYMBOLS
+        .into_iter()
+        .chain([("AUDUSD", AssetClass::Fx)])
+    {
         if !names.iter().any(|(n, _)| n == name) {
             names.push((name.to_owned(), class));
         }
@@ -1364,6 +1367,8 @@ pub struct Trader<'a, 'c> {
     entry_policy: crate::config::EntryPolicy,
     fast_cache: fast_entry::Cache,
     fast_observations: Option<fast_observations::Worker>,
+    breakout_entry_bps: std::collections::BTreeMap<(String, &'static str), f64>,
+    rolling_breakouts: HashMap<i64, fast_observations::Rolling>,
     opening_ranges: HashMap<i64, jiaoyi_core::opening_range::OpeningRange>,
     breakout_shadow: Option<crate::breakout_shadow::Observer>,
     human_locks: std::collections::HashSet<i64>,
@@ -1739,6 +1744,8 @@ impl<'a, 'c> Trader<'a, 'c> {
             fast_cache: Default::default(),
             fast_observations: None,
             opening_ranges: HashMap::new(),
+            rolling_breakouts: HashMap::new(),
+            breakout_entry_bps: Default::default(),
             breakout_shadow: None,
             human_locks: Default::default(),
             other_program_symbols: Default::default(),
@@ -1923,6 +1930,26 @@ impl<'a, 'c> Trader<'a, 'c> {
                 Ok(samples) => costs::commission_book(&samples),
                 Err(e) => Err(format!("deals unreadable: {e}")),
             };
+        if self
+            .entry_policy
+            .fast_breakouts(self.env, self.account_id())
+        {
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                ts::breakout_entry_reserves(self.pool, self.account_id()),
+            )
+            .await
+            {
+                Ok(Ok(profiles)) => self.breakout_entry_bps = profiles,
+                _ => {
+                    self.breakout_entry_bps.clear();
+                    tracing::warn!(
+                        account = self.account_id(),
+                        "breakout cost samples unavailable; using fallback"
+                    );
+                }
+            }
+        }
         self.commission_read = Some(std::time::Instant::now());
     }
 
@@ -1946,6 +1973,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         let missing: Vec<&str> = mp::CORE
             .into_iter()
             .chain(fast_observations::CASH_SYMBOLS.map(|(name, _)| name))
+            .chain(["AUDUSD"])
             .filter(|name| {
                 !self
                     .syms
@@ -2057,7 +2085,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                 || self
                     .syms
                     .get(&p.trade_data.symbol_id)
-                    .is_some_and(|s| human_reserved(&s.name))
+                    .is_some_and(|s| human_reserved(&s.name) && s.name != "JPN225")
             {
                 if previous.contains(&p.position_id) {
                     authority_pending.push(json!({"position_id":p.position_id,
@@ -2097,6 +2125,14 @@ impl<'a, 'c> Trader<'a, 'c> {
                     continue;
                 }
             };
+            if self
+                .syms
+                .get(&p.trade_data.symbol_id)
+                .is_some_and(|s| human_reserved(&s.name))
+                && !opening_range::is_breakout(Some(&authority.entry_key))
+            {
+                continue;
+            }
             if !plans
                 .iter()
                 .any(|x| x.position_id == p.position_id && x.entry_key == authority.entry_key)
@@ -2762,7 +2798,10 @@ impl<'a, 'c> Trader<'a, 'c> {
         if self.pending.iter().any(|p| p.symbol_id == symbol_id) {
             return Ok(());
         }
-        if self.entry_policy.opening_range(self.env, self.account_id()) {
+        if self
+            .entry_policy
+            .fast_breakouts(self.env, self.account_id())
+        {
             self.observe_opening_range(symbol_id, now).await?;
             // The additional model may have just acquired or reserved this symbol.
             if self.own.values().any(|p| p.symbol_id == symbol_id)
@@ -2784,7 +2823,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         if self
             .syms
             .get(&symbol_id)
-            .is_some_and(|s| human_reserved(&s.name))
+            .is_some_and(|s| human_reserved(&s.name) && s.name != "JPN225")
         {
             return Ok(false);
         }
@@ -3161,7 +3200,9 @@ impl<'a, 'c> Trader<'a, 'c> {
             .get(&o.symbol_id)
             .map(|s| s.name.clone())
             .unwrap_or_default();
-        if human_reserved(&name) {
+        if human_reserved(&name)
+            && !(name == "JPN225" && opening_range::is_breakout(o.entry_key.as_deref()))
+        {
             return Ok(None);
         }
         let key = match kind {
@@ -4877,9 +4918,32 @@ pub async fn run_session_with_policy(
         ));
     }
     session.subscribe_spots(&ids).await?;
+    let mut fast_symbols: Vec<_> = t
+        .syms
+        .values()
+        .filter(|s| {
+            s.limits.is_some()
+                && matches!(
+                    s.name.as_str(),
+                    "XAUUSD"
+                        | "XAGUSD"
+                        | "NAS100"
+                        | "AUS200"
+                        | "JPN225"
+                        | "USDJPY"
+                        | "BTCUSD"
+                        | "ETHUSD"
+                )
+        })
+        .map(|s| &s.name)
+        .collect();
+    fast_symbols.sort();
     tracing::info!(
         account = account_id,
-        opening_range_enabled = entry_policy.opening_range(env, account_id),
+        opening_range_enabled = entry_policy.fast_breakouts(env, account_id),
+        fast_symbols_with_broker_limits = ?fast_symbols,
+        rolling_crypto_enabled = entry_policy.rolling_crypto_breakouts && entry_policy.fast_breakouts(env, account_id),
+        fast_execution_revision = 18622,
         fast_observation_policy = "asia_cash_and_rolling_crypto_18621",
         "opening range session policy"
     );

@@ -38,6 +38,7 @@ impl Trader<'_, '_> {
     }
 
     pub(super) async fn opening_range_feed_gap(&mut self) -> anyhow::Result<()> {
+        self.rolling_breakouts.clear();
         for (id, range) in &mut self.opening_ranges {
             if !range.finished {
                 range.finished = true;
@@ -84,9 +85,7 @@ impl Trader<'_, '_> {
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let sym = &self.syms[&id];
-        let Some(session) = orb::window(&sym.name, now, RangeLength::Five) else {
-            return Ok(());
-        };
+
         let (Some(bid), Some(ask), Some(bid_at), Some(ask_at), Some(limits)) =
             (sym.bid, sym.ask, sym.bid_at, sym.ask_at, sym.limits)
         else {
@@ -94,16 +93,6 @@ impl Trader<'_, '_> {
         };
         if !bid.is_finite() || !ask.is_finite() {
             return Ok(());
-        }
-        let range = self
-            .opening_ranges
-            .entry(id)
-            .or_insert_with(|| OpeningRange::new(session, RangeLength::Five));
-        if session.open < range.session.open {
-            return Ok(());
-        }
-        if session.open > range.session.open {
-            *range = OpeningRange::new(session, RangeLength::Five);
         }
         let quote = Quote {
             bid: (bid * 100_000.).round() as i64,
@@ -116,8 +105,52 @@ impl Trader<'_, '_> {
         } else {
             now
         };
-        let Some(result) = range.observe(checked.timestamp_millis(), quote, limits.digits) else {
-            return Ok(());
+        let (session, expires, result) = if matches!(sym.name.as_str(), "BTCUSD" | "ETHUSD") {
+            if !self.entry_policy.rolling_crypto_breakouts
+                || !quote.valid(checked.timestamp_millis())
+            {
+                return Ok(());
+            }
+            let Some((side, low, high)) =
+                self.rolling_breakouts.entry(id).or_default().observe(quote)
+            else {
+                return Ok(());
+            };
+            let open = DateTime::from_timestamp(quote.at().div_euclid(60_000) * 60, 0)
+                .expect("valid quote timestamp");
+            let session = sessions::Session {
+                date: open.date_naive(),
+                open,
+                close: open + chrono::Duration::hours(1),
+                lunch: None,
+            };
+            (
+                session,
+                quote.at() + orb::MAX_AGE_MS,
+                orb::breakout_setup(side, low, high, quote, limits.digits, session),
+            )
+        } else {
+            let Some(session) = fast_observations::cash_window(&sym.name, now)
+                .map(|(_, s)| s)
+                .or_else(|| orb::window(&sym.name, now, RangeLength::Five))
+            else {
+                return Ok(());
+            };
+            let range = self
+                .opening_ranges
+                .entry(id)
+                .or_insert_with(|| OpeningRange::new(session, RangeLength::Five));
+            if session.open < range.session.open {
+                return Ok(());
+            }
+            if session.open > range.session.open {
+                *range = OpeningRange::new(session, RangeLength::Five);
+            }
+            let Some(result) = range.observe(checked.timestamp_millis(), quote, limits.digits)
+            else {
+                return Ok(());
+            };
+            (session, range.expires_ms(), result)
         };
         let name = sym.name.clone();
         match result {
@@ -128,7 +161,7 @@ impl Trader<'_, '_> {
             Ok(setup) => {
                 let remaining_ms = (orb::MAX_AGE_MS
                     - (checked.timestamp_millis() - quote.ask_ms.min(quote.bid_ms)))
-                .min(range.expires_ms() - checked.timestamp_millis())
+                .min(expires - checked.timestamp_millis())
                 .max(0);
                 let deadline =
                     tokio::time::Instant::now() + Duration::from_millis(remaining_ms as u64);
@@ -157,22 +190,34 @@ impl Trader<'_, '_> {
     ) -> anyhow::Result<Result<Outcome, String>> {
         let account = self.account_id();
         let sym = self.syms[&id].clone();
-        if let Some(reason) = self.symbol_entry_refusal(id) {
-            if reason == HUMAN_OCCUPANCY {
-                crate::human_alerts::blocked(self.env, account, "Opening range", &sym.name, reason);
-            }
-            return Ok(Err(reason.into()));
+        // The writer reads the account type and full broker book again. Only a
+        // verified hedging account can separate manual and automated positions.
+        if self.other_program_symbols.contains(&id) && self.book_is_current() {
+            return Ok(Err(OTHER_OCCUPANCY.into()));
         }
-        let Some(peer_id) = self.peer_id(id) else {
+        let peer_id = self.peer_id(id);
+        if mp::peer(&sym.name).is_some() && peer_id.is_none() {
             return Ok(Err("peer_symbol_unresolved".into()));
-        };
+        }
         if self.funding_retry_at.is_some_and(|t| now < t) {
             return Ok(Err("funding_retry_cooldown".into()));
         }
         let entry = setup.entry as f64 / 100_000.;
         let risk_distance = setup.stop_distance as f64 / 100_000.;
-        let (cost, spread, commission, rate) = match self.entry_cost(&sym, entry).await {
+        let (_, spread, commission, rate) = match self.entry_cost(&sym, entry).await {
             Ok(c) => c,
+            Err(why) => return Ok(Err(why)),
+        };
+        let cost_session = orb::execution_session(&sym.name, setup.session.open);
+        let measured = self
+            .breakout_entry_bps
+            .get(&(sym.name.clone(), cost_session))
+            .copied();
+        let exit_bps = mp::LIVE_SLIPPAGE_BPS_PER_SIDE;
+        let entry_bps = measured.unwrap_or(mp::LIVE_SLIPPAGE_BPS_PER_SIDE);
+        let per_side = (entry_bps + exit_bps) / 2.;
+        let cost = match cost_reserve(spread, commission, per_side, entry) {
+            Ok(cost) => cost,
             Err(why) => return Ok(Err(why)),
         };
         if cost.total >= risk_distance {
@@ -220,7 +265,8 @@ impl Trader<'_, '_> {
             Ok(sized) => sized,
             Err(why) => return Ok(Err(why)),
         };
-        if let Err(why) = within_budget(held, sized.risk, equity, rules.open_risk_pct.min(5.0)) {
+        let risk_pct = rules.open_risk_pct.min(if rules.live { 5.0 } else { 3.0 });
+        if let Err(why) = within_budget(held, sized.risk, equity, risk_pct) {
             return Ok(Err(why));
         }
         if tokio::time::Instant::now() >= deadline {
@@ -248,11 +294,11 @@ impl Trader<'_, '_> {
                 bid: sym.bid,
                 ask: sym.ask,
                 volume: Some(sized.volume),
-                detail: json!({"production_policy":orb::POLICY,"setup":setup,"decided_at":now,
+                detail: json!({"production_policy":orb::POLICY,"execution_revision":18622,"setup":setup,"decided_at":now,
                     "exit_deadline":setup.exit_at,"session_date":setup.session.date,"sizing":sized,
                     "cost":cost,"quote_to_deposit":rate,
                     "trigger_bid_received_at":sym.bid_at,"trigger_ask_received_at":sym.ask_at,
-                    "slippage_fallback_bps_per_side":mp::LIVE_SLIPPAGE_BPS_PER_SIDE}),
+                    "cost_session":cost_session,"entry_slippage_bps":entry_bps,"entry_slippage_measured":measured.is_some(),"exit_slippage_bps":exit_bps}),
             },
             recorded_at: Mutex::new(None),
         };
@@ -283,13 +329,13 @@ impl Trader<'_, '_> {
             cost: Some(jiaoyi_ctrader::entry_guard::Cost {
                 prepared_spread: spread,
                 commission_round_trip: commission,
-                slippage_bps_per_side: mp::LIVE_SLIPPAGE_BPS_PER_SIDE,
+                slippage_bps_per_side: per_side,
                 original_r: risk_distance,
             }),
         };
         let policy = Policy {
             edge: Ok(()),
-            max_risk: sized.max_risk,
+            max_risk: sized.max_risk.min(equity * risk_pct / 100. - held),
         };
         let sent = match gate::send_entry(
             self.session,

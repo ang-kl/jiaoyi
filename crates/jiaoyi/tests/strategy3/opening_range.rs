@@ -97,28 +97,54 @@ async fn opening_range_live_protected_manual_silver_gold_fill_and_time_exit(pool
     });
 }
 
-#[sqlx::test(migrator = "store::MIGRATOR")]
-async fn opening_range_yields_to_same_symbol_manual_gold(pool: PgPool) {
+async fn same_symbol_manual(pool: PgPool, env: Environment, hedged: bool) {
     let (mut f, _) = metal_fixture(&pool).await;
-    f.grant.as_mut().unwrap()[0].is_live = Some(true);
-    store::upsert_account(&pool, DEMO, Environment::Live)
-        .await
-        .unwrap();
+    f.grant.as_mut().unwrap()[0].is_live = Some(env == Environment::Live);
+    f.trader.as_mut().unwrap().account_type = Some(if hedged { 0 } else { 1 });
+    store::upsert_account(&pool, DEMO, env).await.unwrap();
     let mut manual = s3_position(9091, 1, OPEN);
     manual.trade_data.label = None;
-    f.positions.lock().unwrap().push(manual);
-    let open = "2026-11-27T08:00:00Z".parse().unwrap();
-    with_trader!(&pool, f, Environment::Live, ORB, |t, log| {
+    f.positions.lock().unwrap().push(manual.clone());
+    let open: DateTime<Utc> = "2026-11-27T01:00:00Z".parse().unwrap();
+    let policy = EntryPolicy {
+        demo_opening_range_account: Some(DEMO),
+        ..ORB
+    };
+    with_trader!(&pool, f, env, policy, |t, log| {
         cross(&mut t, open).await;
-        assert!(orders(&log).is_empty());
-        let why: String = sqlx::query_scalar(
-            "SELECT reason FROM trading_decisions WHERE kind='opening_range_decision'",
+        let why: Vec<String> = sqlx::query_scalar(
+            "SELECT reason FROM trading_decisions WHERE kind='opening_range_decision' ORDER BY id",
         )
-        .fetch_one(&pool)
+        .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(why, "yield_to_human_position_or_order");
+        assert_eq!(orders(&log).len(), usize::from(hedged), "{why:?}");
+        if hedged {
+            t.reconcile(open + Duration::minutes(7)).await.unwrap();
+            t.session_end(open + Duration::minutes(50)).await.unwrap();
+            assert_eq!(log.lock().unwrap().closes.len(), 1);
+            assert_ne!(
+                log.lock().unwrap().closes[0].position_id,
+                manual.position_id
+            );
+        } else {
+            assert!(why.iter().any(|s| s.contains("NETTED")), "{why:?}");
+        }
+        assert!(f.positions.lock().unwrap().iter().any(|p| p == &manual));
     });
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn opening_range_live_trades_alongside_manual_gold(pool: PgPool) {
+    same_symbol_manual(pool, Environment::Live, true).await;
+}
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn opening_range_demo_trades_alongside_manual_gold(pool: PgPool) {
+    same_symbol_manual(pool, Environment::Demo, true).await;
+}
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn opening_range_netted_keeps_manual_gold_separate(pool: PgPool) {
+    same_symbol_manual(pool, Environment::Live, false).await;
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
@@ -192,4 +218,81 @@ async fn opening_range_respects_live_pause(pool: PgPool) {
         ..ORB
     };
     verify_opening_range_disabled(pool, Environment::Live, policy).await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn opening_range_tokyo_reopen_closes_only_owned_jpn225(pool: PgPool) {
+    let (mut f, _) = super::metals_coholding::market_fixture(
+        &pool,
+        ["JPN225", "AUS200"],
+        AssetClass::EquityIndex,
+        false,
+    )
+    .await;
+    f.grant.as_mut().unwrap()[0].is_live = Some(true);
+    store::upsert_account(&pool, DEMO, Environment::Live)
+        .await
+        .unwrap();
+    let open: DateTime<Utc> = "2026-11-27T03:30:00Z".parse().unwrap();
+    let mut manual = s3_position(9093, 1, OPEN);
+    manual.trade_data.label = None;
+    f.positions.lock().unwrap().push(manual.clone());
+    with_trader!(&pool, f, Environment::Live, ORB, |t, log| {
+        cross(&mut t, open).await;
+        assert_eq!(orders(&log).len(), 1, "{:?}", decisions(&pool).await);
+        t.reconcile(open + Duration::minutes(6)).await.unwrap();
+        let position = t
+            .own
+            .values()
+            .find(|p| p.symbol_id == GOLD)
+            .unwrap()
+            .position_id;
+        t.session_end(open + Duration::minutes(50)).await.unwrap();
+        assert_eq!(log.lock().unwrap().closes[0].position_id, position);
+        assert!(f.positions.lock().unwrap().contains(&manual));
+    });
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn opening_range_rolling_crypto_dispatches_once_on_completed_break(pool: PgPool) {
+    let (mut f, _) = super::metals_coholding::market_fixture(
+        &pool,
+        ["BTCUSD", "ETHUSD"],
+        AssetClass::Crypto,
+        false,
+    )
+    .await;
+    f.grant.as_mut().unwrap()[0].is_live = Some(true);
+    store::upsert_account(&pool, DEMO, Environment::Live)
+        .await
+        .unwrap();
+    let open: DateTime<Utc> = "2026-11-27T00:00:00Z".parse().unwrap();
+    let policy = EntryPolicy {
+        crypto_4h: false,
+        ..ORB
+    };
+    with_trader!(&pool, f, Environment::Live, policy, |t, log| {
+        for sec in (0..=62 * 60).step_by(10) {
+            let bid = match sec / 60 {
+                30 => 63_000.,
+                61.. => 60_456.,
+                _ if sec % 20 == 0 => OPEN,
+                _ => 60_450.,
+            };
+            t.on_quote(
+                GOLD,
+                Some(bid),
+                Some(bid + 5.),
+                open + Duration::seconds(sec),
+            )
+            .await
+            .unwrap();
+            if sec < 62 * 60 {
+                assert!(orders(&log).is_empty());
+            }
+        }
+        assert_eq!(orders(&log).len(), 1, "{:?}", decisions(&pool).await.last());
+        let order = orders(&log).remove(0);
+        assert!(order.relative_stop_loss.unwrap() > 0 && order.relative_take_profit.unwrap() > 0);
+    });
 }
