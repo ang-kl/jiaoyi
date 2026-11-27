@@ -17,6 +17,7 @@
 pub mod allowlist;
 pub mod bars;
 pub mod indicators;
+pub mod opening_range;
 pub mod research;
 pub mod schedule;
 pub mod seal;

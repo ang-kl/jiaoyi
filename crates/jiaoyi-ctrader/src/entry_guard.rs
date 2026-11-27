@@ -21,6 +21,13 @@ pub struct Quote {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // Keep the bounded proof together on the rare entry path.
 pub enum Signal {
+    OpeningRange {
+        setup: jiaoyi_core::opening_range::Setup,
+        peer_id: i64,
+        book: crate::trading::S3BookProof,
+        margin: Option<crate::margin::CachedGuard>,
+        calendar: Option<crate::market_hours::ContractCalendar>,
+    },
     Trend {
         level: f64,
     },
@@ -123,7 +130,7 @@ impl EntryGuard {
             "max_quote_age_ms": MAX_QUOTE_AGE.as_millis(),
             "broker_calendar_symbol_id": match &self.signal {
                 Signal::PullbackBounded { calendar, .. } => Some(calendar.symbol_id),
-                Signal::PullbackConfirmed { calendar, .. } => calendar.as_ref().map(|c|c.symbol_id),
+                Signal::PullbackConfirmed { calendar, .. } | Signal::OpeningRange { calendar, .. } => calendar.as_ref().map(|c|c.symbol_id),
                 _ => None,
             },
             "pullback_admitted_price": match &self.signal {
@@ -178,12 +185,17 @@ impl EntryGuard {
             ));
         }
         let calendar = match &self.signal {
-            Signal::PullbackBounded { calendar, .. } => Some(calendar),
+            Signal::OpeningRange {
+                calendar: Some(calendar),
+                ..
+            }
+            | Signal::PullbackBounded { calendar, .. } => Some(calendar),
             Signal::PullbackConfirmed {
                 calendar: Some(calendar),
                 ..
             } => Some(calendar),
-            Signal::PullbackConfirmed { calendar: None, .. } => {
+            Signal::OpeningRange { calendar: None, .. }
+            | Signal::PullbackConfirmed { calendar: None, .. } => {
                 return Err(fail(
                     "ENTRY_BROKER_CALENDAR_UNKNOWN",
                     "confirmed entry requires broker calendar evidence",
@@ -297,6 +309,26 @@ impl EntryGuard {
             }
         }
         let side = match &self.signal {
+            Signal::OpeningRange { setup, margin, .. } => {
+                let fresh = quote.is_some_and(|q| {
+                    [q.bid, q.ask].iter().all(|leg| {
+                        leg.is_some_and(|(_, at)| {
+                            (now - at).num_milliseconds() <= jiaoyi_core::opening_range::MAX_AGE_MS
+                        })
+                    })
+                });
+                let native = |price| jiaoyi_core::strategy3::targets::price_ticks(price, 5);
+                let supports = native(bid)
+                    .zip(native(ask))
+                    .is_some_and(|(b, a)| setup.execution_price(b, a).is_ok());
+                (fresh
+                    && supports
+                    && margin.is_some()
+                    && self.cost.is_some()
+                    && (self.side == Side::Buy)
+                        == (setup.side == jiaoyi_core::strategy3::targets::Dir::Buy))
+                    .then_some(self.side)
+            }
             Signal::Trend { level } if level.is_finite() && *level > 0.0 => match self.side {
                 Side::Buy => (ask >= *level).then_some(Side::Buy),
                 Side::Sell => (bid <= *level).then_some(Side::Sell),
@@ -402,7 +434,8 @@ impl EntryGuard {
             let cost = cost_reserve(
                 if matches!(
                     self.signal,
-                    Signal::Pullback { .. }
+                    Signal::OpeningRange { .. }
+                        | Signal::Pullback { .. }
                         | Signal::PullbackBounded { .. }
                         | Signal::PullbackConfirmed { .. }
                 ) {

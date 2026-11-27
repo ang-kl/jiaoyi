@@ -33,6 +33,7 @@ fn active_accounts(allowlist: Allowlist, environments: Option<&str>) -> (Allowli
 }
 
 pub const CRYPTO_DISABLED: &str = "CRYPTO_4H_DISABLED_ARM_B";
+pub const LIVE_INTRADAY_ONLY: &str = "LIVE_INTRADAY_ONLY";
 pub const LIVE_PAUSED: &str = "LIVE_EXECUTION_PAUSED_PRE_QUALIFICATION";
 
 /// Operator switches for opening new exposure. Read once per strategy session.
@@ -41,14 +42,20 @@ pub struct EntryPolicy {
     /// Opt-in for Strategy 3 crypto entries on Live.
     pub crypto_4h: bool,
     pub live_execution: bool,
+    /// Use the intraday opening range alongside S3 and manage existing S1 positions to exit.
+    pub opening_range_account: Option<i64>,
 }
 
 impl EntryPolicy {
     pub(crate) fn from_env() -> Self {
-        Self::from_values(
+        let mut policy = Self::from_values(
             var("JIAOYI_S3_ENABLE_CRYPTO_4H").as_deref(),
             var("JIAOYI_ENABLE_LIVE_EXECUTION").as_deref(),
-        )
+        );
+        policy.opening_range_account = var("JIAOYI_LIVE_OPENING_RANGE_ACCOUNT_ID")
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .filter(|id| *id > 0);
+        policy
     }
 
     fn from_values(crypto: Option<&str>, live: Option<&str>) -> Self {
@@ -57,7 +64,21 @@ impl EntryPolicy {
         Self {
             crypto_4h: enabled(crypto),
             live_execution: enabled(live),
+            opening_range_account: None,
         }
+    }
+
+    pub(crate) fn opening_range(self, env: Environment, account: i64) -> bool {
+        env == Environment::Live
+            && self.live_execution
+            && self.opening_range_account == Some(account)
+    }
+
+    pub(crate) fn s1_refusal(self, env: Environment, account: i64) -> Option<&'static str> {
+        self.live_refusal(env).or_else(|| {
+            self.opening_range(env, account)
+                .then_some(LIVE_INTRADAY_ONLY)
+        })
     }
 
     pub(crate) fn live_refusal(self, env: Environment) -> Option<&'static str> {

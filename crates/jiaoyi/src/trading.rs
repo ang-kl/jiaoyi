@@ -2356,7 +2356,7 @@ async fn on_quote(
     let Some(side) = triggered(l, sym.bid, sym.ask) else {
         return Ok(());
     };
-    if let Some(reason) = ctx.entry_policy.live_refusal(ctx.env) {
+    if let Some(reason) = ctx.entry_policy.s1_refusal(ctx.env, account_id) {
         d.note(Some(name), "skip", reason, json!({"reason_code":reason}))
             .await;
         return Ok(());

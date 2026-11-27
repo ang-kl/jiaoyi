@@ -1,0 +1,340 @@
+//! The opening-range model shares S3's account-wide execution and ownership
+//! ledger. Its key and policy fingerprint keep its fills out of pullback samples.
+use super::*;
+use jiaoyi_core::opening_range::{self as orb, OpeningRange, Quote, RangeLength, Setup};
+
+pub(super) fn is_breakout(open_key: Option<&str>) -> bool {
+    open_key.is_some_and(|k| k.starts_with("s3:orb1:"))
+}
+
+pub(super) fn profile_hash(open_key: Option<&str>, fallback: &str) -> String {
+    if is_breakout(open_key) {
+        format!("{:x}", Sha256::digest(orb::POLICY.as_bytes()))
+    } else {
+        fallback.to_owned()
+    }
+}
+
+impl Trader<'_, '_> {
+    async fn orb_note(&self, name: &str, reason: &str, detail: Value) -> anyhow::Result<()> {
+        tracing::info!(
+            account = self.account_id(),
+            symbol = name,
+            reason,
+            policy = orb::POLICY,
+            "opening range decision"
+        );
+        ts::record_decision(
+            self.pool,
+            self.account_id(),
+            Some(name),
+            "opening_range_decision",
+            reason,
+            &detail,
+            self.d.version,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(super) async fn opening_range_feed_gap(&mut self) -> anyhow::Result<()> {
+        for (id, range) in &mut self.opening_ranges {
+            if !range.finished {
+                range.finished = true;
+                let sym = &self.syms[id];
+                ts::record_decision(
+                    self.pool,
+                    self.session.account().id(),
+                    Some(&sym.name),
+                    "opening_range_decision",
+                    "quote_stream_lagged",
+                    &json!({"session_open":range.session.open}),
+                    self.d.version,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn expire_opening_ranges(&mut self, now: DateTime<Utc>) -> anyhow::Result<()> {
+        let mut expired = Vec::new();
+        for (&id, range) in &mut self.opening_ranges {
+            if !range.finished && now.timestamp_millis() >= range.expires_ms() {
+                range.finished = true;
+                expired.push((id, range.session.open));
+            }
+        }
+        for (id, open) in expired {
+            if let Some(sym) = self.syms.get(&id) {
+                self.orb_note(
+                    &sym.name,
+                    "window_expired_without_cross",
+                    json!({"session_open":open}),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn observe_opening_range(
+        &mut self,
+        id: i64,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<()> {
+        let sym = &self.syms[&id];
+        let Some(session) = orb::window(&sym.name, now, RangeLength::Five) else {
+            return Ok(());
+        };
+        let (Some(bid), Some(ask), Some(bid_at), Some(ask_at), Some(limits)) =
+            (sym.bid, sym.ask, sym.bid_at, sym.ask_at, sym.limits)
+        else {
+            return Ok(());
+        };
+        if !bid.is_finite() || !ask.is_finite() {
+            return Ok(());
+        }
+        let range = self
+            .opening_ranges
+            .entry(id)
+            .or_insert_with(|| OpeningRange::new(session, RangeLength::Five));
+        if session.open < range.session.open {
+            return Ok(());
+        }
+        if session.open > range.session.open {
+            *range = OpeningRange::new(session, RangeLength::Five);
+        }
+        let quote = Quote {
+            bid: (bid * 100_000.).round() as i64,
+            ask: (ask * 100_000.).round() as i64,
+            bid_ms: bid_at.timestamp_millis(),
+            ask_ms: ask_at.timestamp_millis(),
+        };
+        let checked = if self.protect_during_reads {
+            Utc::now() + self.event_offset
+        } else {
+            now
+        };
+        let Some(result) = range.observe(checked.timestamp_millis(), quote, limits.digits) else {
+            return Ok(());
+        };
+        let name = sym.name.clone();
+        match result {
+            Err(why) => {
+                self.orb_note(&name, why, json!({"session_open":session.open}))
+                    .await
+            }
+            Ok(setup) => {
+                let remaining_ms = (orb::MAX_AGE_MS
+                    - (checked.timestamp_millis() - quote.ask_ms.min(quote.bid_ms)))
+                .min(range.expires_ms() - checked.timestamp_millis())
+                .max(0);
+                let deadline =
+                    tokio::time::Instant::now() + Duration::from_millis(remaining_ms as u64);
+                let revision = self.session.connection().entry_revision(self.account_id());
+                match self
+                    .send_opening_range(id, setup, now, deadline, revision)
+                    .await?
+                {
+                    Ok(outcome) => {
+                        self.orb_note(&name, "sent", json!({"setup":setup,"outcome":outcome}))
+                            .await
+                    }
+                    Err(why) => self.orb_note(&name, &why, json!({"setup":setup})).await,
+                }
+            }
+        }
+    }
+
+    async fn send_opening_range(
+        &mut self,
+        id: i64,
+        setup: Setup,
+        now: DateTime<Utc>,
+        deadline: tokio::time::Instant,
+        revision: u64,
+    ) -> anyhow::Result<Result<Outcome, String>> {
+        let account = self.account_id();
+        let sym = self.syms[&id].clone();
+        if let Some(reason) = self.symbol_entry_refusal(id) {
+            if reason == HUMAN_OCCUPANCY {
+                crate::human_alerts::blocked(self.env, account, "Opening range", &sym.name, reason);
+            }
+            return Ok(Err(reason.into()));
+        }
+        let Some(peer_id) = self.peer_id(id) else {
+            return Ok(Err("peer_symbol_unresolved".into()));
+        };
+        if self.funding_retry_at.is_some_and(|t| now < t) {
+            return Ok(Err("funding_retry_cooldown".into()));
+        }
+        let entry = setup.entry as f64 / 100_000.;
+        let risk_distance = setup.stop_distance as f64 / 100_000.;
+        let (cost, spread, commission, rate) = match self.entry_cost(&sym, entry).await {
+            Ok(c) => c,
+            Err(why) => return Ok(Err(why)),
+        };
+        if cost.total >= risk_distance {
+            return Ok(Err("cost_ge_r".into()));
+        }
+        let _admission = crate::admission::lock(account).await;
+        let rules = rules(self.pool, account, self.env).await?;
+        if rules.paused {
+            return Ok(Err("owner_pause_active".into()));
+        }
+        let exposure = match crate::admission::live_s3_exposure(
+            self.pool,
+            self.session,
+            LIVE_MAX_S3_POSITIONS,
+        )
+        .await
+        {
+            Ok(book) => book,
+            Err(why) => return Ok(Err(why)),
+        };
+        if exposure.holds_symbol(id)
+            || !exposure.unresolved.is_empty()
+            || exposure.other_unresolved
+            || !exposure.orders.is_empty()
+        {
+            return Ok(Err("symbol_occupied_or_unresolved_open".into()));
+        }
+        let held = match self.broker_open_risk(&exposure) {
+            Ok(held) => held,
+            Err(why) => return Ok(Err(why)),
+        };
+        let equity = match fresh_equity(self.session).await {
+            Ok(equity) => equity,
+            Err(why) => return Ok(Err(why)),
+        };
+        let limits = sym.limits.expect("setup requires broker digits");
+        let sized = match size(
+            &rules,
+            equity,
+            setup.stop_distance,
+            rate,
+            &limits,
+            exposure.slots,
+        ) {
+            Ok(sized) => sized,
+            Err(why) => return Ok(Err(why)),
+        };
+        if let Err(why) = within_budget(held, sized.risk, equity, rules.open_risk_pct.min(5.0)) {
+            return Ok(Err(why));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Err("trigger_expired_during_admission".into()));
+        }
+        let key = format!("s3:orb1:{account}:{id}:{}", setup.session.open.timestamp());
+        let side = dir_side(setup.side);
+        let ledger = S3Ledger {
+            inner: PgLedger {
+                pool: self.pool,
+                settings_version: Some(rules.version),
+            },
+            order: s3s::OrderRow {
+                account_id: account,
+                entry_key: key.clone(),
+                label: LABEL.into(),
+                prereg_hash: profile_hash(Some(&key), &self.hash),
+                kind: "open".into(),
+                symbol: sym.name.clone(),
+                symbol_id: id,
+                position_id: None,
+                side: Some(side.as_str().into()),
+                session_date: Some(setup.session.date),
+                decided_at: now,
+                bid: sym.bid,
+                ask: sym.ask,
+                volume: Some(sized.volume),
+                detail: json!({"production_policy":orb::POLICY,"setup":setup,"decided_at":now,
+                    "exit_deadline":setup.exit_at,"session_date":setup.session.date,"sizing":sized,
+                    "cost":cost,"quote_to_deposit":rate}),
+            },
+            recorded_at: Mutex::new(None),
+        };
+        let cmd = Command::Open {
+            symbol_id: id,
+            side,
+            volume: sized.volume,
+            relative_stop: setup.stop_distance,
+            relative_take_profit: Some(setup.target_distance),
+            limits,
+            quote_to_deposit: Some(rate),
+            label: LABEL.into(),
+        };
+        let guard = jiaoyi_ctrader::entry_guard::EntryGuard {
+            connection_generation: self.session.connection().entry_generation(),
+            account_revision: revision,
+            account_id: account,
+            symbol_id: id,
+            side,
+            expires: deadline,
+            signal: jiaoyi_ctrader::entry_guard::Signal::OpeningRange {
+                setup,
+                peer_id,
+                book: gate::S3BookProof::new(&exposure.positions, &exposure.orders),
+                calendar: None,
+                margin: None,
+            },
+            cost: Some(jiaoyi_ctrader::entry_guard::Cost {
+                prepared_spread: spread,
+                commission_round_trip: commission,
+                slippage_bps_per_side: mp::LIVE_SLIPPAGE_BPS_PER_SIDE,
+                original_r: risk_distance,
+            }),
+        };
+        let policy = Policy {
+            edge: Ok(()),
+            max_risk: sized.max_risk,
+        };
+        let sent = match gate::send_entry(
+            self.session,
+            self.allowlist,
+            &ledger,
+            &policy,
+            cmd,
+            &key,
+            Duration::from_secs(rules.order_wait_secs),
+            &guard,
+        )
+        .await
+        {
+            Ok(sent) => sent,
+            Err(SendError::Refused(refusal)) => {
+                notify_broker_refusal(self.env, account, &sym.name, &refusal.reason);
+                return Ok(Err(refusal.reason));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        self.record_fill(
+            &ledger,
+            &key,
+            "open",
+            &sym.name,
+            None,
+            side,
+            Some(entry),
+            sym.bid,
+            sym.ask,
+            sized.volume,
+            &sent,
+        )
+        .await?;
+        if matches!(&sent.outcome, Outcome::Rejected{code:Some(c),..} if c=="NOT_ENOUGH_MONEY") {
+            self.funding_retry_at = Some(now + chrono::Duration::from_std(ENTRY_RETRY)?);
+        }
+        if matches!(sent.outcome, Outcome::Filled { .. }) || partly_filled(&sent) {
+            self.reconcile(Utc::now()).await?;
+        } else if matches!(sent.outcome, Outcome::Unconfirmed) {
+            self.pending.push(Pending {
+                entry_key: key,
+                symbol_id: id,
+                risk: sized.risk,
+                at: now,
+            });
+        }
+        Ok(Ok(sent.outcome))
+    }
+}

@@ -1203,10 +1203,22 @@ pub async fn send_entry<L: Ledger>(
             .into())
         }
     }
+    if let crate::entry_guard::Signal::OpeningRange { setup, .. } = &guard.signal {
+        if !entry_key.starts_with("s3:orb1:")
+            || !matches!(&cmd, Command::Open { relative_stop, relative_take_profit, label, .. }
+            if *relative_stop == setup.stop_distance && *relative_take_profit == Some(setup.target_distance) && label == "jiaoyi-s3")
+        {
+            return Err(Refused {
+                reason: "opening range order differs from its protected plan".into(),
+            }
+            .into());
+        }
+    }
     let mut guard = guard.clone();
     if matches!(
         guard.signal,
         crate::entry_guard::Signal::PullbackConfirmed { calendar: None, .. }
+            | crate::entry_guard::Signal::OpeningRange { calendar: None, .. }
     ) {
         // The fallback path has no cached preparation. Obtain the same broker
         // schedule proof; final writer validation still refuses absent evidence.
@@ -1233,7 +1245,9 @@ pub async fn send_entry<L: Ledger>(
             crate::market_hours::ContractCalendar::from_symbol(symbol).map_err(|e| Refused {
                 reason: format!("broker calendar invalid: {e:?}"),
             })?;
-        if let crate::entry_guard::Signal::PullbackConfirmed { calendar, .. } = &mut guard.signal {
+        if let crate::entry_guard::Signal::PullbackConfirmed { calendar, .. }
+        | crate::entry_guard::Signal::OpeningRange { calendar, .. } = &mut guard.signal
+        {
             *calendar = Some(proof);
         }
     }
@@ -1283,6 +1297,30 @@ async fn send_inner<L: Ledger>(
                 (&prepared.receipt, &prepared.pair_book)
             } else {
                 fresh = broker_entry_admission(session, ledger, &cmd, true).await?;
+                if let Some(original) = guard
+                    .filter(|g| matches!(g.signal, crate::entry_guard::Signal::OpeningRange { .. }))
+                {
+                    let mut bound = original.clone();
+                    if let crate::entry_guard::Signal::OpeningRange {
+                        peer_id,
+                        book,
+                        margin,
+                        ..
+                    } = &mut bound.signal
+                    {
+                        book.validate_opening_range(&fresh.2, &fresh.1, bound.symbol_id, *peer_id)
+                            .map_err(|reason| Refused {
+                                reason: reason.into(),
+                            })?;
+                        let mut proof = fresh
+                            .0
+                            .metals_coholding_guard()
+                            .map_err(|reason| Refused { reason })?;
+                        proof.candidate_max_risk = Some(policy.max_risk);
+                        *margin = Some(proof);
+                        coholding_guard = Some(bound);
+                    }
+                }
                 (&fresh.0, &fresh.1)
             };
             let coholding = guard

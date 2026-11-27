@@ -1015,6 +1015,7 @@ mod tests {
             crate::config::EntryPolicy {
                 crypto_4h: false,
                 live_execution: true,
+                opening_range_account: None,
             },
         )
         .await
