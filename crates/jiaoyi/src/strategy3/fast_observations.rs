@@ -17,7 +17,7 @@ pub(super) const CASH_SYMBOLS: [(&str, AssetClass); 3] = [
     ("USDJPY", AssetClass::Fx),
 ];
 
-fn cash_window(symbol: &str, at: DateTime<Utc>) -> Option<(&'static str, Session)> {
+pub(super) fn cash_window(symbol: &str, at: DateTime<Utc>) -> Option<(&'static str, Session)> {
     let (mut label, rule) = match symbol {
         "AUS200" => (
             "sydney",
@@ -57,7 +57,7 @@ struct Bar {
 }
 
 #[derive(Default)]
-struct Rolling {
+pub(super) struct Rolling {
     bars: VecDeque<Bar>,
     last: Option<i64>,
     rearm_at: i64,
@@ -66,7 +66,7 @@ struct Rolling {
 // Midpoint bars use twice the midpoint in integer units. Require contiguous
 // quote coverage, including the first boundary following a complete warm-up.
 impl Rolling {
-    fn observe(&mut self, quote: Quote) -> Option<Dir> {
+    pub(super) fn observe(&mut self, quote: Quote) -> Option<(Dir, i64, i64)> {
         let ts = quote.at();
         if self.last.is_some_and(|last| ts < last) {
             return None;
@@ -97,10 +97,10 @@ impl Rolling {
             let (long_high, long_low) = bounds(1);
             if high > low && high - low <= (long_high - long_low) / 2 {
                 if decision.close > high {
-                    side = Some(Dir::Buy);
+                    side = Some((Dir::Buy, low / 2, high / 2 + high % 2));
                 }
                 if decision.close < low {
-                    side = Some(Dir::Sell);
+                    side = Some((Dir::Sell, low / 2, high / 2 + high % 2));
                 }
             }
         }
@@ -193,7 +193,7 @@ impl Observations {
         });
         let candidate = if crypto {
             state.label = "crypto_rolling";
-            state.rolling.observe(quote)
+            state.rolling.observe(quote).map(|(side, _, _)| side)
         } else {
             let Some((label, session)) = cash_window(name, at) else {
                 if let Some(range) = state.range.take() {

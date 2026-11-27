@@ -883,6 +883,7 @@ async fn broker_entry_admission<L: Ledger>(
     ledger: &L,
     cmd: &Command,
     persist_receipt: bool,
+    breakout: Option<&EntryGuard>,
 ) -> Result<(crate::margin::Receipt, PairBook, pb::ProtoOaReconcileRes), Refused> {
     let account_id = session.account().id();
     let Command::Open {
@@ -902,14 +903,19 @@ async fn broker_entry_admission<L: Ledger>(
     let rec = rec.map_err(|e| Refused {
         reason: format!("the open positions are unreadable ({e}): no entry"),
     })?;
+    let independent =
+        breakout.is_some() && label == "jiaoyi-s3" && trader.account_type == Some(HEDGED);
     let positions: Vec<(i64, Option<String>)> = rec
         .position
         .iter()
+        .filter(|p| !independent || !is_external_entry_label(p.trade_data.label.as_deref()))
         .map(|p| (p.trade_data.symbol_id, p.trade_data.label.clone()))
         .collect();
     let other_orders = || {
         pending_entry_orders(&rec).filter(|o| {
-            o.trade_data.symbol_id == symbol_id && o.trade_data.label.as_deref() != Some(label)
+            o.trade_data.symbol_id == symbol_id
+                && o.trade_data.label.as_deref() != Some(label)
+                && (!independent || !is_external_entry_label(o.trade_data.label.as_deref()))
         })
     };
     // S3 also yields to pending entries. A sibling program reservation keeps
@@ -975,10 +981,43 @@ async fn broker_entry_admission<L: Ledger>(
             accounted_orders.iter().copied().next(),
         )
         .await?;
+        if let Some(EntryGuard {
+            signal: crate::entry_guard::Signal::OpeningRange { peer_id, .. },
+            ..
+        }) = breakout
+        {
+            let name = symbols
+                .symbol
+                .iter()
+                .find(|s| s.symbol_id == symbol_id)
+                .and_then(|s| s.symbol_name.as_deref())
+                .ok_or("missing breakout contract")?;
+            let expected = match jiaoyi_core::strategy3::macro_pullback::peer(name) {
+                Some(name) => {
+                    let mut matches = symbols
+                        .symbol
+                        .iter()
+                        .filter(|s| s.symbol_name.as_deref() == Some(name));
+                    let id = matches.next().ok_or("missing breakout sibling")?.symbol_id;
+                    if matches.next().is_some() {
+                        return Err("ambiguous breakout sibling".into());
+                    }
+                    Some(id)
+                }
+                None if matches!(name, "AUS200" | "JPN225" | "USDJPY") => None,
+                None => return Err("unsupported standalone breakout contract".into()),
+            };
+            if expected != *peer_id || expected == Some(symbol_id) {
+                return Err("breakout sibling identity mismatch".into());
+            }
+        }
         let pair_book = PairBook::new(&rec, &symbols, symbol_id, label, &accounted_orders);
         if label == "jiaoyi-s3"
             && metals_peer_id(&symbols, symbol_id).is_some()
-            && pending_entry_orders(&rec).any(|o| o.trade_data.symbol_id == symbol_id)
+            && pending_entry_orders(&rec).any(|o| {
+                o.trade_data.symbol_id == symbol_id
+                    && (!independent || !is_external_entry_label(o.trade_data.label.as_deref()))
+            })
         {
             return Err("pending order on the same metal: one S3 opening per symbol".into());
         }
@@ -1035,7 +1074,7 @@ pub async fn prepare_entry<L: Ledger>(
     let (admission, symbols) = tokio::join!(
         // Unused warm receipts stay in memory. The chosen S3 proof is stored
         // atomically with its intent/order; do not write one row per refresh.
-        broker_entry_admission(session, ledger, command, false),
+        broker_entry_admission(session, ledger, command, false, None),
         session.symbols_by_id(&symbol_ids)
     );
     let (mut receipt, pair_book, book) = admission?;
@@ -1296,10 +1335,11 @@ async fn send_inner<L: Ledger>(
                 prepared.validate(session, &ledger.admission_namespace(), &cmd, policy)?;
                 (&prepared.receipt, &prepared.pair_book)
             } else {
-                fresh = broker_entry_admission(session, ledger, &cmd, true).await?;
-                if let Some(original) = guard
-                    .filter(|g| matches!(g.signal, crate::entry_guard::Signal::OpeningRange { .. }))
-                {
+                let breakout = guard.filter(|g| {
+                    matches!(g.signal, crate::entry_guard::Signal::OpeningRange { .. })
+                });
+                fresh = broker_entry_admission(session, ledger, &cmd, true, breakout).await?;
+                if let Some(original) = breakout {
                     let mut bound = original.clone();
                     if let crate::entry_guard::Signal::OpeningRange {
                         peer_id,

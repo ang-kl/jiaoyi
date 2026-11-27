@@ -30,38 +30,36 @@ impl S3BookProof {
         }
     }
 
-    /// Compare the sizing snapshot to the actual margin book. Only a verified
-    /// metals sibling may carry external exposure, which the margin check prices.
+    /// External positions remain in the full margin book. Same-symbol netting
+    /// and pending ownership are resolved separately from this S3 sizing proof.
     pub(super) fn validate_opening_range(
         &self,
         current: &pb::ProtoOaReconcileRes,
         pairs: &PairBook,
         symbol: i64,
-        peer: i64,
+        peer: Option<i64>,
     ) -> Result<(), &'static str> {
-        if *self != Self::new(&current.position, &current.order)
-            || pairs.occupied.contains(&symbol)
-            || !self.opening_orders.is_empty()
+        if *self != Self::new(&current.position, &current.order) || !self.opening_orders.is_empty()
         {
             return Err("opening range exposure changed or symbol occupied");
         }
-        if peer <= 0 || peer == symbol || pairs.metals_peer.is_some_and(|id| id != peer) {
-            return Err("opening range sibling identity unknown");
-        }
-        if !pairs.occupied.contains(&peer) {
-            return Ok(());
-        }
-        if pairs.metals_peer != Some(peer) {
-            return Err("opening range sibling reservation active");
-        }
-        if current
+        for data in current
             .position
             .iter()
             .map(|p| &p.trade_data)
-            .chain(current.order.iter().map(|o| &o.trade_data))
-            .any(|t| t.symbol_id == peer && t.label.as_deref() == Some("jiaoyi-s1"))
+            .chain(pending_entry_orders(current).map(|o| &o.trade_data))
         {
-            return Err("opening range sibling reserved by S1");
+            if super::is_external_entry_label(data.label.as_deref()) {
+                continue;
+            }
+            if data.symbol_id == symbol {
+                return Err("opening range symbol occupied by program");
+            }
+            if Some(data.symbol_id) == peer
+                && !(peer == pairs.metals_peer && data.label.as_deref() == Some("jiaoyi-s3"))
+            {
+                return Err("opening range sibling reservation active");
+            }
         }
         Ok(())
     }

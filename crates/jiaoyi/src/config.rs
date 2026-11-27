@@ -44,6 +44,8 @@ pub struct EntryPolicy {
     pub live_execution: bool,
     /// Use the intraday opening range alongside S3 and manage existing S1 positions to exit.
     pub opening_range_account: Option<i64>,
+    pub demo_opening_range_account: Option<i64>,
+    pub rolling_crypto_breakouts: bool,
 }
 
 impl EntryPolicy {
@@ -55,26 +57,35 @@ impl EntryPolicy {
         let plan = plan_accounts(allowlist, var(ENVIRONMENTS_VAR).as_deref());
         let selector = std::env::var_os("JIAOYI_LIVE_OPENING_RANGE_ACCOUNT_ID");
         policy.opening_range_account =
-            Self::select_opening_range_account(&plan, selector.as_deref());
+            Self::select_opening_range_account(&plan, Environment::Live, selector.as_deref());
+        let demo = std::env::var_os("JIAOYI_DEMO_OPENING_RANGE_ACCOUNT_ID");
+        policy.demo_opening_range_account =
+            Self::select_opening_range_account(&plan, Environment::Demo, demo.as_deref());
+        policy.rolling_crypto_breakouts = std::env::var_os("JIAOYI_FAST_CRYPTO_BREAKOUT")
+            .is_none_or(|v| {
+                v.to_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
+            });
         policy
     }
 
-    /// Default to the sole permitted Live worker. A supplied selector, including
+    /// Default to the sole permitted worker in this environment. A supplied selector, including
     /// "off" or a malformed value, always takes precedence over this default.
     fn select_opening_range_account(
         plan: &AccountPlan,
+        environment: Environment,
         selector: Option<&std::ffi::OsStr>,
     ) -> Option<i64> {
-        let mut live = plan
+        let mut candidates = plan
             .permitted
             .iter()
-            .filter_map(|(account, env)| (*env == Environment::Live).then_some(account.id()));
+            .filter_map(|(account, env)| (*env == environment).then_some(account.id()));
         if let Some(value) = selector {
             let requested = value.to_str()?.trim().parse::<i64>().ok()?;
-            return live.find(|&id| id == requested);
+            return candidates.find(|&id| id == requested);
         }
-        let first = live.next()?;
-        live.next().is_none().then_some(first)
+        let first = candidates.next()?;
+        candidates.next().is_none().then_some(first)
     }
 
     fn from_values(crypto: Option<&str>, live: Option<&str>) -> Self {
@@ -84,6 +95,8 @@ impl EntryPolicy {
             crypto_4h: enabled(crypto),
             live_execution: enabled(live),
             opening_range_account: None,
+            demo_opening_range_account: None,
+            rolling_crypto_breakouts: false,
         }
     }
 
@@ -91,6 +104,11 @@ impl EntryPolicy {
         env == Environment::Live
             && self.live_execution
             && self.opening_range_account == Some(account)
+    }
+
+    pub(crate) fn fast_breakouts(self, env: Environment, account: i64) -> bool {
+        self.opening_range(env, account)
+            || (env == Environment::Demo && self.demo_opening_range_account == Some(account))
     }
 
     pub(crate) fn s1_refusal(self, env: Environment, account: i64) -> Option<&'static str> {
@@ -240,14 +258,22 @@ mod entry_policy_tests {
     fn opening_range_defaults_to_one_permitted_live_worker_and_respects_the_global_pause() {
         let allowlist = Allowlist::parse(Some("101,102")).unwrap();
         let plan = plan_accounts(&allowlist, Some("101:live,102:demo,999:live"));
-        let account = EntryPolicy::select_opening_range_account(&plan, None);
+        let account = EntryPolicy::select_opening_range_account(&plan, Environment::Live, None);
         assert_eq!(account, Some(101));
         let enabled = EntryPolicy {
             opening_range_account: account,
+            demo_opening_range_account: EntryPolicy::select_opening_range_account(
+                &plan,
+                Environment::Demo,
+                None,
+            ),
             ..EntryPolicy::from_values(None, Some("true"))
         };
         assert!(enabled.opening_range(Environment::Live, 101));
         assert!(!enabled.opening_range(Environment::Demo, 102));
+        assert!(enabled.fast_breakouts(Environment::Demo, 102));
+        assert!(!enabled.fast_breakouts(Environment::Demo, 101));
+        assert_eq!(enabled.s1_refusal(Environment::Demo, 102), None);
         assert!(!enabled.opening_range(Environment::Live, 999));
         assert_eq!(
             enabled.s1_refusal(Environment::Live, 101),
@@ -260,7 +286,11 @@ mod entry_policy_tests {
         .opening_range(Environment::Live, 101));
         for selector in ["off", "0", "", "bad", "102", "999"] {
             assert_eq!(
-                EntryPolicy::select_opening_range_account(&plan, Some(selector.as_ref())),
+                EntryPolicy::select_opening_range_account(
+                    &plan,
+                    Environment::Live,
+                    Some(selector.as_ref())
+                ),
                 None,
                 "{selector}"
             );
@@ -271,13 +301,23 @@ mod entry_policy_tests {
     fn multiple_live_workers_require_a_matching_selector() {
         let allowlist = Allowlist::parse(Some("101,102")).unwrap();
         let plan = plan_accounts(&allowlist, Some("101:live,102:live"));
-        assert_eq!(EntryPolicy::select_opening_range_account(&plan, None), None);
         assert_eq!(
-            EntryPolicy::select_opening_range_account(&plan, Some(" 102 ".as_ref())),
+            EntryPolicy::select_opening_range_account(&plan, Environment::Live, None),
+            None
+        );
+        assert_eq!(
+            EntryPolicy::select_opening_range_account(
+                &plan,
+                Environment::Live,
+                Some(" 102 ".as_ref())
+            ),
             Some(102)
         );
         let demo = plan_accounts(&allowlist, Some("101:demo,102:demo"));
-        assert_eq!(EntryPolicy::select_opening_range_account(&demo, None), None);
+        assert_eq!(
+            EntryPolicy::select_opening_range_account(&demo, Environment::Live, None),
+            None
+        );
     }
 
     #[test]

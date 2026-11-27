@@ -12,6 +12,15 @@ pub(super) async fn pair_fixture(
     names: [&str; 2],
     class: AssetClass,
 ) -> (FakeBroker, Session) {
+    market_fixture(pool, names, class, true).await
+}
+
+pub(super) async fn market_fixture(
+    pool: &PgPool,
+    names: [&str; 2],
+    class: AssetClass,
+    with_pullback_history: bool,
+) -> (FakeBroker, Session) {
     store::upsert_account(pool, DEMO, Environment::Demo)
         .await
         .unwrap();
@@ -106,24 +115,26 @@ pub(super) async fn pair_fixture(
         )
         .await
         .unwrap();
-        let Some(SessionRule::Production(market)) = prod::rule_for(name, class) else {
-            panic!("expected a registered production market for {name}");
-        };
-        assert!(prod::windows_on(market, session.date).contains(&session));
-        let mut history = Vec::new();
-        for prior in prod::same_slot_before(market, session.open, 20) {
-            for minute in (0..(prior.close - prior.open).num_minutes()).step_by(30) {
-                history.push(m30_bar(
-                    prior.open + Duration::minutes(minute),
-                    e5(OPEN),
-                    e5(OPEN + 500.0),
-                    e5(OPEN - 500.0),
-                    e5(OPEN + 450.0),
-                    100,
-                ));
+        if with_pullback_history {
+            let Some(SessionRule::Production(market)) = prod::rule_for(name, class) else {
+                panic!("expected a registered production market for {name}");
+            };
+            assert!(prod::windows_on(market, session.date).contains(&session));
+            let mut history = Vec::new();
+            for prior in prod::same_slot_before(market, session.open, 20) {
+                for minute in (0..(prior.close - prior.open).num_minutes()).step_by(30) {
+                    history.push(m30_bar(
+                        prior.open + Duration::minutes(minute),
+                        e5(OPEN),
+                        e5(OPEN + 500.0),
+                        e5(OPEN - 500.0),
+                        e5(OPEN + 450.0),
+                        100,
+                    ));
+                }
             }
+            broker.m30_bars.insert(id, history);
         }
-        broker.m30_bars.insert(id, history);
         broker.fill_quotes.insert(id, (60_455.0, 60_460.0));
         store::ticks::insert(
             pool,

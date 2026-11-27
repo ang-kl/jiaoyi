@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
 mod breakout_cost;
+pub use breakout_cost::breakout_entry_reserves;
 mod entry_cost;
 pub use entry_cost::EntryCost;
 
@@ -621,6 +622,7 @@ pub async fn costs(pool: &PgPool) -> Result<Value, sqlx::Error> {
             a,
             r.get::<String, _>("symbol"),
         );
+        let symbol = key.2.clone();
         let e = by.entry(key).or_default();
         let kind: String = r.get("kind");
         let outcome: String = r.get("outcome");
@@ -632,7 +634,7 @@ pub async fn costs(pool: &PgPool) -> Result<Value, sqlx::Error> {
             let detail: Value = r.get("detail");
             if let Ok(open) = open.parse::<DateTime<Utc>>() {
                 e.breakout_cost.record(
-                    open,
+                    jiaoyi_core::opening_range::execution_session(&symbol, open),
                     r.get("sample_at"),
                     &kind,
                     detail["reason"].as_str(),

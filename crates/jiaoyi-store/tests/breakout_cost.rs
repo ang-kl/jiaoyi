@@ -34,3 +34,37 @@ async fn costs_attributes_breakout_exits_to_their_own_open_and_market(pool: PgPo
     assert_eq!(groups[1]["mean_signed_slippage_bps"], 10.);
     assert_eq!(groups[1]["priced_fills"], 1);
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn entry_reserve_requires_thirty_dates_and_matching_broker_deals(pool: PgPool) {
+    sqlx::query("INSERT INTO strategy3_orders(account_id,entry_key,label,prereg_hash,kind,symbol,symbol_id,side,decided_at,volume,detail)
+        SELECT 17, 's3:orb1:17:8:'||n, 'jiaoyi-s3','p','open','JPN225',8,'buy', now()-n*interval '1 day',100,
+        jsonb_build_object('setup',jsonb_build_object('session',jsonb_build_object('open',to_char((now() AT TIME ZONE 'UTC')::date-n,'YYYY-MM-DD')||'T03:30:00Z')))
+        FROM generate_series(1,30) n").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO strategy3_fills(account_id,entry_key,label,prereg_hash,kind,symbol,outcome,sent_at,decision_price)
+        SELECT account_id,entry_key,label,prereg_hash,kind,symbol,'filled',decided_at,100 FROM strategy3_orders").execute(&pool).await.unwrap();
+    let insert = "INSERT INTO trading_events(account_id,entry_key,payload_type,kind,deal_id,symbol_id,price,volume,raw,received_at)
+        SELECT account_id,entry_key,1,'ORDER_FILLED',id,8,100.02,100,''::bytea,decided_at FROM strategy3_orders WHERE id BETWEEN $1 AND $2";
+    sqlx::query(insert)
+        .bind(1i64)
+        .bind(29i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(trading::breakout_entry_reserves(&pool, 17)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query(insert)
+        .bind(30i64)
+        .bind(30i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = trading::breakout_entry_reserves(&pool, 17).await.unwrap();
+    assert!((r[&("JPN225".into(), "tokyo_pm")] - 2.).abs() < 1e-8);
+    assert!(trading::breakout_entry_reserves(&pool, 18)
+        .await
+        .unwrap()
+        .is_empty());
+}

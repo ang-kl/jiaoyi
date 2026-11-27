@@ -2,7 +2,7 @@
 use crate::strategy3::{sessions, targets::Dir};
 use crate::universe::AssetClass;
 use crate::watchlist_breakout::{Breakout, Direction, Observation};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use serde::Serialize;
 
 pub const POLICY: &str = "opening_range_breakout_18617_v1";
@@ -36,6 +36,21 @@ pub fn window(symbol: &str, at: DateTime<Utc>, length: RangeLength) -> Option<se
         sessions::session_at(&rule, at)
             .filter(|s| at < s.open + Duration::minutes(length.minutes() + 90))
     })
+}
+
+/// Execution-cost cohorts use the original entry window, including on exit.
+pub fn execution_session(symbol: &str, open: DateTime<Utc>) -> &'static str {
+    match (symbol, open.hour(), open.minute()) {
+        ("BTCUSD" | "ETHUSD", _, _) if open.weekday().number_from_monday() > 5 => "crypto_weekend",
+        ("BTCUSD" | "ETHUSD", _, _) => "crypto_weekday",
+        ("AUS200", 0 | 23, 0) => "sydney",
+        ("USDJPY" | "JPN225", 0, 0) => "tokyo_am",
+        ("USDJPY" | "JPN225", 3, 30) => "tokyo_pm",
+        ("XAUUSD", 1, 0) => "singapore_clock_proxy",
+        ("XAUUSD" | "XAGUSD", 7 | 8, 0) => "london",
+        ("XAUUSD" | "XAGUSD" | "NAS100", 13 | 14, 30) => "new_york",
+        _ => "unclassified",
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,63 +204,90 @@ impl OpeningRange {
         self.previous = Some(q);
         let long = above.observe(now_ms, q.at(), q.bid);
         let short = below.observe(now_ms, q.at(), q.ask);
-        let (side, level, entry) = match (long, short) {
-            (Observation::Crossed, _) => (Dir::Buy, self.high, q.ask),
-            (_, Observation::Crossed) => (Dir::Sell, self.low, q.bid),
+        let side = match (long, short) {
+            (Observation::Crossed, _) => Dir::Buy,
+            (_, Observation::Crossed) => Dir::Sell,
             (Observation::Missed, _) | (_, Observation::Missed) => {
                 return self.skip("cross_after_quote_gap")
             }
             _ => return None,
         };
         self.finished = true;
-        let geometry = || {
-            if !(0..=5).contains(&digits) {
-                return None;
-            }
-            let tick = 10_i64.pow((5 - digits) as u32);
-            if entry % tick != 0 {
-                return None;
-            }
-            // Stop one quarter of the frozen range behind the broken edge.
-            let buffer = ceil_div(self.high - self.low, 4);
-            let stop_distance =
-                ceil_div((entry - level).abs().checked_add(buffer)?, tick).checked_mul(tick)?;
-            let target_distance =
-                ceil_div((stop_distance / tick).checked_mul(3)?, 2).checked_mul(tick)?;
-            let (sl, tp) = if side == Dir::Buy {
-                (
-                    entry.checked_sub(stop_distance)?,
-                    entry.checked_add(target_distance)?,
-                )
-            } else {
-                (
-                    entry.checked_add(stop_distance)?,
-                    entry.checked_sub(target_distance)?,
-                )
-            };
-            if sl <= 0 || tp <= 0 {
-                return None;
-            }
-            Some((stop_distance, target_distance))
-        };
-        let Some((stop_distance, target_distance)) = geometry() else {
-            return Some(Err("invalid_order_geometry"));
-        };
-        if q.ask - q.bid > stop_distance / 4 {
-            return Some(Err("spread_over_quarter_r"));
-        }
-        let at = DateTime::from_timestamp_millis(q.at())?;
-        Some(Ok(Setup {
+        Some(breakout_setup(
             side,
-            low: self.low,
-            high: self.high,
-            entry,
-            stop_distance,
-            target_distance,
-            session: self.session,
-            exit_at: (at + Duration::minutes(45)).min(self.session.close - Duration::minutes(5)),
-        }))
+            self.low,
+            self.high,
+            q,
+            digits,
+            self.session,
+        ))
     }
+}
+
+/// Bind a completed range to an executable quote and a broker-protected exit.
+pub fn breakout_setup(
+    side: Dir,
+    low: i64,
+    high: i64,
+    q: Quote,
+    digits: i32,
+    session: sessions::Session,
+) -> Result<Setup, &'static str> {
+    if low <= 0 || high <= low || q.bid <= 0 || q.ask < q.bid {
+        return Err("invalid_order_geometry");
+    }
+    let (level, entry) = match side {
+        Dir::Buy if q.bid > high => (high, q.ask),
+        Dir::Sell if q.ask < low => (low, q.bid),
+        _ => return Err("back_inside_range"),
+    };
+    let geometry = || {
+        if !(0..=5).contains(&digits) {
+            return None;
+        }
+        let tick = 10_i64.pow((5 - digits) as u32);
+        if entry % tick != 0 {
+            return None;
+        }
+        // Stop one quarter of the frozen range behind the broken edge.
+        let buffer = ceil_div(high - low, 4);
+        let stop_distance =
+            ceil_div((entry - level).abs().checked_add(buffer)?, tick).checked_mul(tick)?;
+        let target_distance =
+            ceil_div((stop_distance / tick).checked_mul(3)?, 2).checked_mul(tick)?;
+        let (sl, tp) = if side == Dir::Buy {
+            (
+                entry.checked_sub(stop_distance)?,
+                entry.checked_add(target_distance)?,
+            )
+        } else {
+            (
+                entry.checked_add(stop_distance)?,
+                entry.checked_sub(target_distance)?,
+            )
+        };
+        if sl <= 0 || tp <= 0 {
+            return None;
+        }
+        Some((stop_distance, target_distance))
+    };
+    let Some((stop_distance, target_distance)) = geometry() else {
+        return Err("invalid_order_geometry");
+    };
+    if q.ask - q.bid > stop_distance / 4 {
+        return Err("spread_over_quarter_r");
+    }
+    let at = DateTime::from_timestamp_millis(q.at()).ok_or("invalid_quote_time")?;
+    Ok(Setup {
+        side,
+        low,
+        high,
+        entry,
+        stop_distance,
+        target_distance,
+        session,
+        exit_at: (at + Duration::minutes(45)).min(session.close - Duration::minutes(5)),
+    })
 }
 
 fn ceil_div(value: i64, divisor: i64) -> i64 {

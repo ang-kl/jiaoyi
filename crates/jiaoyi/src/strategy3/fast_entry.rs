@@ -1016,6 +1016,8 @@ mod tests {
                 crypto_4h: false,
                 live_execution: true,
                 opening_range_account: None,
+                demo_opening_range_account: None,
+                rolling_crypto_breakouts: true,
             },
         )
         .await
