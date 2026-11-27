@@ -8,6 +8,7 @@
 
 mod exposure_fx;
 mod fast_entry;
+mod fast_observations;
 mod opening_range;
 pub mod preopen;
 mod session_end;
@@ -28,6 +29,11 @@ pub fn data_universe(mut names: Vec<(String, AssetClass)>) -> Vec<(String, Asset
                 "XAUUSD" | "XAGUSD" => AssetClass::Metal,
                 _ => AssetClass::Crypto,
             };
+            names.push((name.to_owned(), class));
+        }
+    }
+    for (name, class) in fast_observations::CASH_SYMBOLS {
+        if !names.iter().any(|(n, _)| n == name) {
             names.push((name.to_owned(), class));
         }
     }
@@ -1357,6 +1363,7 @@ impl<'a> Decisions<'a> {
 pub struct Trader<'a, 'c> {
     entry_policy: crate::config::EntryPolicy,
     fast_cache: fast_entry::Cache,
+    fast_observations: Option<fast_observations::Worker>,
     opening_ranges: HashMap<i64, jiaoyi_core::opening_range::OpeningRange>,
     breakout_shadow: Option<crate::breakout_shadow::Observer>,
     human_locks: std::collections::HashSet<i64>,
@@ -1730,6 +1737,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         let mut t = Trader {
             entry_policy,
             fast_cache: Default::default(),
+            fast_observations: None,
             opening_ranges: HashMap::new(),
             breakout_shadow: None,
             human_locks: Default::default(),
@@ -1937,6 +1945,7 @@ impl<'a, 'c> Trader<'a, 'c> {
     async fn refresh_resolved_symbols(&mut self) -> anyhow::Result<()> {
         let missing: Vec<&str> = mp::CORE
             .into_iter()
+            .chain(fast_observations::CASH_SYMBOLS.map(|(name, _)| name))
             .filter(|name| {
                 !self
                     .syms
@@ -1971,6 +1980,9 @@ impl<'a, 'c> Trader<'a, 'c> {
         }
         if self.deposit.is_none() {
             self.deposit = fresh.deposit;
+        }
+        if let Some(worker) = &self.fast_observations {
+            worker.update(&self.syms);
         }
         if !added.is_empty() {
             if let Some(observer) = &self.breakout_shadow {
@@ -4848,6 +4860,12 @@ pub async fn run_session_with_policy(
     let ids: Vec<i64> = t.syms.keys().copied().collect();
     let mut spots = conn.spot_events();
     let mut execs = conn.executions();
+    t.fast_observations = Some(fast_observations::Worker::start(
+        conn.spot_events(),
+        account_id,
+        &t.syms,
+        shutdown.clone(),
+    ));
     if crate::breakout_shadow::enabled(std::env::var("JIAOYI_BREAKOUT_SHADOW").ok().as_deref()) {
         t.breakout_shadow = Some(crate::breakout_shadow::Observer::start(
             conn.spot_events(),
@@ -4862,6 +4880,7 @@ pub async fn run_session_with_policy(
     tracing::info!(
         account = account_id,
         opening_range_enabled = entry_policy.opening_range(env, account_id),
+        fast_observation_policy = "asia_cash_and_rolling_crypto_18621",
         "opening range session policy"
     );
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(r0.reconcile_secs));

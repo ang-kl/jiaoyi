@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
+mod breakout_cost;
 mod entry_cost;
 pub use entry_cost::EntryCost;
 
@@ -554,12 +555,18 @@ pub async fn costs(pool: &PgPool) -> Result<Value, sqlx::Error> {
     // Strategy 3's quote → deposit rate is on its order; Strategy 1's on its fill.
     let fills = sqlx::query(
         "SELECT 's1' AS strategy, f.account_id, f.symbol, f.kind, f.outcome, f.latency_ms,
-                f.slippage, f.spread, f.decision_price, f.position_id, f.volume, f.detail
+                f.slippage, f.spread, f.decision_price, f.position_id, f.volume, f.detail,
+                NULL::text AS orb_open, f.sent_at AS sample_at
          FROM strategy1_fills f
          UNION ALL
          SELECT 's3', f.account_id, f.symbol, f.kind, f.outcome, f.latency_ms, f.slippage,
-                f.spread, f.decision_price, f.position_id, f.volume, o.detail
-         FROM strategy3_fills f JOIN strategy3_orders o ON o.entry_key = f.entry_key",
+                f.spread, f.decision_price, f.position_id, f.volume, o.detail,
+                CASE WHEN o.entry_key LIKE 's3:orb1:%' THEN o.detail #>> '{setup,session,open}'
+                     ELSE origin.detail #>> '{setup,session,open}' END, f.sent_at
+         FROM strategy3_fills f JOIN strategy3_orders o
+           ON o.account_id = f.account_id AND o.entry_key = f.entry_key
+         LEFT JOIN strategy3_orders origin ON origin.account_id = f.account_id
+           AND origin.entry_key = (o.detail->>'open_entry_key') AND origin.entry_key LIKE 's3:orb1:%' ",
     )
     .fetch_all(pool)
     .await?;
@@ -589,6 +596,7 @@ pub async fn costs(pool: &PgPool) -> Result<Value, sqlx::Error> {
     type Key = (String, i64, String);
     #[derive(Default)]
     struct Acc {
+        breakout_cost: breakout_cost::Groups,
         entries: u64,
         exits: u64,
         broker_exits: u64,
@@ -620,6 +628,20 @@ pub async fn costs(pool: &PgPool) -> Result<Value, sqlx::Error> {
         let slip: Option<f64> = r.get("slippage");
         let spread: Option<f64> = r.get("spread");
         let price: Option<f64> = r.get("decision_price");
+        if let Some(open) = r.get::<Option<&str>, _>("orb_open") {
+            let detail: Value = r.get("detail");
+            if let Ok(open) = open.parse::<DateTime<Utc>>() {
+                e.breakout_cost.record(
+                    open,
+                    r.get("sample_at"),
+                    &kind,
+                    detail["reason"].as_str(),
+                    &outcome,
+                    slip.zip(price)
+                        .and_then(|(s, p)| (p > 0.).then_some(10_000. * s / p)),
+                );
+            }
+        }
         // A trailing-stop amend moves a stop; it fills nothing.
         if kind == "trail" {
             e.stop_amends += 1;
@@ -670,6 +692,7 @@ pub async fn costs(pool: &PgPool) -> Result<Value, sqlx::Error> {
                 "exits_filled": e.exits,
                 "broker_exits_filled": e.broker_exits,
                 "orders_not_filled": e.not_filled,
+                "opening_range_slippage_by_session_and_order_type": e.breakout_cost.rows(),
                 "stop_amends": e.stop_amends,
                 "entry_order_to_fill_ms_median": median(e.entry_latency),
                 "exit_order_to_fill_ms_median": median(e.exit_latency),
