@@ -250,7 +250,9 @@ impl Trader<'_, '_> {
                 volume: Some(sized.volume),
                 detail: json!({"production_policy":orb::POLICY,"setup":setup,"decided_at":now,
                     "exit_deadline":setup.exit_at,"session_date":setup.session.date,"sizing":sized,
-                    "cost":cost,"quote_to_deposit":rate}),
+                    "cost":cost,"quote_to_deposit":rate,
+                    "trigger_bid_received_at":sym.bid_at,"trigger_ask_received_at":sym.ask_at,
+                    "slippage_fallback_bps_per_side":mp::LIVE_SLIPPAGE_BPS_PER_SIDE}),
             },
             recorded_at: Mutex::new(None),
         };
