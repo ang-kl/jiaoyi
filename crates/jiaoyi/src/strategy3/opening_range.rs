@@ -201,10 +201,9 @@ impl Trader<'_, '_> {
                 let deadline =
                     tokio::time::Instant::now() + Duration::from_millis(remaining_ms as u64);
                 let revision = self.session.connection().entry_revision(self.account_id());
-                match self
-                    .send_opening_range(id, setup, now, deadline, revision)
-                    .await?
-                {
+                // The broker-admission and recovery future is large and is only
+                // needed on a crossing. Keep it off the quote loop's stack.
+                match Box::pin(self.send_opening_range(id, setup, now, deadline, revision)).await? {
                     Ok(outcome) => {
                         self.orb_note(&name, "sent", json!({"setup":setup,"outcome":outcome}))
                             .await

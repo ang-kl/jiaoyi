@@ -296,3 +296,40 @@ async fn opening_range_rolling_crypto_dispatches_once_on_completed_break(pool: P
         assert!(order.relative_stop_loss.unwrap() > 0 && order.relative_take_profit.unwrap() > 0);
     });
 }
+
+/// A resting, fully protected manual order is part of gross expected margin,
+/// even when its label is blank and it occupies the same metal.
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn opening_range_hedged_accepts_protected_manual_working_order(pool: PgPool) {
+    use jiaoyi_ctrader::messages::{ProtoOaOrder, ProtoOaReconcileRes, ProtoOaTradeData};
+    let (mut broker, _) = metal_fixture(&pool).await;
+    broker.grant.as_mut().unwrap()[0].is_live = Some(true);
+    store::upsert_account(&pool, DEMO, Environment::Live)
+        .await
+        .unwrap();
+    let book = ProtoOaReconcileRes {
+        ctid_trader_account_id: DEMO,
+        order: vec![ProtoOaOrder {
+            order_id: 55,
+            order_type: 2,
+            order_status: 1,
+            limit_price: Some(OPEN - 100.),
+            stop_loss: Some(OPEN - 200.),
+            executed_volume: Some(0),
+            trade_data: ProtoOaTradeData {
+                symbol_id: GOLD,
+                volume: 1,
+                trade_side: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    broker.scripted_books.lock().unwrap().extend(vec![book; 32]);
+    let open = "2026-11-27T08:00:00Z".parse().unwrap();
+    with_trader!(&pool, broker, Environment::Live, ORB, |t, log| {
+        cross(&mut t, open).await;
+        assert_eq!(orders(&log).len(), 1, "{:?}", decisions(&pool).await);
+    });
+}

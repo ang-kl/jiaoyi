@@ -1993,7 +1993,13 @@ impl<'a, 'c> Trader<'a, 'c> {
         {
             return Ok(());
         }
-        let fresh = Trader::new(self.pool, self.allowlist, self.env, self.session).await?;
+        let fresh = Box::pin(Trader::new(
+            self.pool,
+            self.allowlist,
+            self.env,
+            self.session,
+        ))
+        .await?;
         let mut added = Vec::new();
         for (id, sym) in fresh.syms {
             if let Some(existing) = self.syms.get_mut(&id) {
@@ -4975,7 +4981,8 @@ pub async fn run_session_with_policy(
     let fx_preparation = exposure_fx::run(pool, session, shutdown.clone());
     tokio::pin!(fx_preparation);
     initializing.complete();
-    let management = async {
+    // Allocate the long-lived quote and admission state machine once per account.
+    let mut management = Box::pin(async {
         loop {
             tokio::select! {
                 changed=fast_rx.changed()=>{
@@ -5057,8 +5064,7 @@ pub async fn run_session_with_policy(
                 },
             }
         }
-    };
-    tokio::pin!(management);
+    });
     // Poll the read-only worker even while an actor handler awaits the
     // database or an execution receipt. Only the actor owns trading state.
     tokio::select! {
