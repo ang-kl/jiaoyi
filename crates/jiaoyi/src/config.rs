@@ -33,7 +33,6 @@ fn active_accounts(allowlist: Allowlist, environments: Option<&str>) -> (Allowli
 }
 
 pub const CRYPTO_DISABLED: &str = "CRYPTO_4H_DISABLED_ARM_B";
-pub const LIVE_INTRADAY_ONLY: &str = "LIVE_INTRADAY_ONLY";
 pub const LIVE_PAUSED: &str = "LIVE_EXECUTION_PAUSED_PRE_QUALIFICATION";
 
 /// Operator switches for opening new exposure. Read once per strategy session.
@@ -42,7 +41,7 @@ pub struct EntryPolicy {
     /// Opt-in for Strategy 3 crypto entries on Live.
     pub crypto_4h: bool,
     pub live_execution: bool,
-    /// Use the intraday opening range alongside S3 and manage existing S1 positions to exit.
+    /// Selected Live account for opening-range entries.
     pub opening_range_account: Option<i64>,
     pub demo_opening_range_account: Option<i64>,
     pub rolling_crypto_breakouts: bool,
@@ -109,13 +108,6 @@ impl EntryPolicy {
     pub(crate) fn fast_breakouts(self, env: Environment, account: i64) -> bool {
         self.opening_range(env, account)
             || (env == Environment::Demo && self.demo_opening_range_account == Some(account))
-    }
-
-    pub(crate) fn s1_refusal(self, env: Environment, account: i64) -> Option<&'static str> {
-        self.live_refusal(env).or_else(|| {
-            self.opening_range(env, account)
-                .then_some(LIVE_INTRADAY_ONLY)
-        })
     }
 
     pub(crate) fn live_refusal(self, env: Environment) -> Option<&'static str> {
@@ -273,12 +265,7 @@ mod entry_policy_tests {
         assert!(!enabled.opening_range(Environment::Demo, 102));
         assert!(enabled.fast_breakouts(Environment::Demo, 102));
         assert!(!enabled.fast_breakouts(Environment::Demo, 101));
-        assert_eq!(enabled.s1_refusal(Environment::Demo, 102), None);
         assert!(!enabled.opening_range(Environment::Live, 999));
-        assert_eq!(
-            enabled.s1_refusal(Environment::Live, 101),
-            Some(LIVE_INTRADAY_ONLY)
-        );
         assert!(!EntryPolicy {
             live_execution: false,
             ..enabled
