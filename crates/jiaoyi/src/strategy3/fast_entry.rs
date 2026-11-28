@@ -1018,6 +1018,7 @@ mod tests {
                 opening_range_account: None,
                 demo_opening_range_account: None,
                 rolling_crypto_breakouts: true,
+                live_rolling_crypto_breakouts: true,
             },
         )
         .await

@@ -1412,10 +1412,17 @@ async fn read_levels(session: &AccountSession<'_>, symbol_id: i64) -> Result<Lev
 /// P&L, in the deposit currency (also Strategy 3's).
 pub async fn fresh_equity(session: &AccountSession<'_>) -> Result<f64, String> {
     let t = session.trader().await.map_err(|e| e.to_string())?;
+    let u = session.unrealized_pnl().await.map_err(|e| e.to_string())?;
+    equity_from_broker(&t, &u)
+}
+
+pub(crate) fn equity_from_broker(
+    t: &jiaoyi_ctrader::messages::ProtoOaTrader,
+    u: &jiaoyi_ctrader::messages::ProtoOaGetPositionUnrealizedPnLRes,
+) -> Result<f64, String> {
     let digits = t
         .money_digits
         .ok_or("the trader record gives no moneyDigits")?;
-    let u = session.unrealized_pnl().await.map_err(|e| e.to_string())?;
     let scale = 10f64.powi(digits as i32);
     let uscale = 10f64.powi(u.money_digits as i32);
     let unrealized: f64 = u

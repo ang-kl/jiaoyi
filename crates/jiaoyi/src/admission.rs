@@ -109,6 +109,7 @@ pub(crate) async fn s3_exposure(
     let unresolved = ts::open_intents_unresolved(pool, session.account().id())
         .await
         .map_err(|e| format!("the unresolved opens are unreadable ({e}): no entry"))?;
+    jiaoyi_ctrader::trading::orb::stage("unresolved_intents");
     let book = session
         .reconcile()
         .await

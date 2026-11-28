@@ -1,6 +1,8 @@
 //! The opening-range model shares S3's account-wide execution and ownership
 //! ledger. Its key and policy fingerprint keep its fills out of pullback samples.
+mod feed;
 use super::*;
+pub(super) use feed::{feed_symbols, run_feed, Detector, FeedEvent, FeedSymbols};
 use jiaoyi_core::opening_range::{self as orb, OpeningRange, Quote, RangeLength, Setup};
 
 pub(super) const SYMBOLS: [&str; 8] = [
@@ -29,7 +31,27 @@ pub(super) fn profile_hash(open_key: Option<&str>, fallback: &str) -> String {
     }
 }
 
+pub(super) async fn next_event(
+    receiver: &mut Option<tokio::sync::mpsc::Receiver<FeedEvent>>,
+) -> anyhow::Result<FeedEvent> {
+    match receiver {
+        Some(rx) => rx
+            .recv()
+            .await
+            .ok_or_else(|| anyhow::anyhow!("ORB feed ended")),
+        None => std::future::pending().await,
+    }
+}
+
 impl Trader<'_, '_> {
+    /// Receive the short-lived inputs collected on this account's broker connection.
+    pub fn attach_orb_preparation(
+        &mut self,
+        snapshots: tokio::sync::watch::Receiver<Option<Arc<gate::orb::PreparedOrb>>>,
+    ) {
+        self.orb_prepared = Some(snapshots);
+    }
+
     /// Cheap connection-local evidence. The durable ledger remains authoritative
     /// for acknowledgements that arrive after the normal order-wait period.
     pub(super) fn report_breakout_activity(&self, since: DateTime<Utc>) {
@@ -71,162 +93,119 @@ impl Trader<'_, '_> {
         Ok(())
     }
 
-    pub(super) async fn opening_range_feed_gap(&mut self) -> anyhow::Result<()> {
-        self.rolling_breakouts.clear();
-        for (id, range) in &mut self.opening_ranges {
-            if !range.finished {
-                range.finished = true;
-                let sym = &self.syms[id];
-                ts::record_decision(
-                    self.pool,
-                    self.session.account().id(),
-                    Some(&sym.name),
-                    "opening_range_decision",
-                    "quote_stream_lagged",
-                    &json!({"session_open":range.session.open}),
-                    self.d.version,
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn expire_opening_ranges(&mut self, now: DateTime<Utc>) -> anyhow::Result<()> {
-        let mut expired = Vec::new();
-        for (&id, range) in &mut self.opening_ranges {
-            if !range.finished && now.timestamp_millis() >= range.expires_ms() {
-                range.finished = true;
-                expired.push((id, range.session.open));
-            }
-        }
-        for (id, open) in expired {
-            if let Some(sym) = self.syms.get(&id) {
-                self.orb_note(
-                    &sym.name,
-                    "window_expired_without_cross",
-                    json!({"session_open":open}),
-                )
-                .await?;
-            }
-        }
-        Ok(())
-    }
-
     pub(super) async fn observe_opening_range(
         &mut self,
         id: i64,
         now: DateTime<Utc>,
     ) -> anyhow::Result<()> {
         let sym = &self.syms[&id];
-
-        let (Some(bid), Some(ask), Some(bid_at), Some(ask_at), Some(limits)) =
+        let (Some(bid), Some(ask), Some(bt), Some(at), Some(limits)) =
             (sym.bid, sym.ask, sym.bid_at, sym.ask_at, sym.limits)
         else {
             return Ok(());
         };
-        if !bid.is_finite() || !ask.is_finite() {
-            return Ok(());
-        }
-        let quote = Quote {
+        let q = Quote {
             bid: (bid * 100_000.).round() as i64,
             ask: (ask * 100_000.).round() as i64,
-            bid_ms: bid_at.timestamp_millis(),
-            ask_ms: ask_at.timestamp_millis(),
+            bid_ms: bt.timestamp_millis(),
+            ask_ms: at.timestamp_millis(),
         };
         let checked = if self.protect_during_reads {
             Utc::now() + self.event_offset
         } else {
             now
         };
-        let (session, expires, result) = if matches!(sym.name.as_str(), "BTCUSD" | "ETHUSD") {
-            if !self.entry_policy.rolling_crypto_breakouts
-                || !quote.valid(checked.timestamp_millis())
-            {
-                return Ok(());
-            }
-            let Some((side, low, high)) =
-                self.rolling_breakouts.entry(id).or_default().observe(quote)
-            else {
-                return Ok(());
-            };
-            let open = DateTime::from_timestamp(quote.at().div_euclid(60_000) * 60, 0)
-                .expect("valid quote timestamp");
-            let session = sessions::Session {
-                date: open.date_naive(),
-                open,
-                close: open + chrono::Duration::hours(1),
-                lunch: None,
-            };
-            (
-                session,
-                quote.at() + orb::MAX_AGE_MS,
-                orb::breakout_setup(side, low, high, quote, limits.digits, session),
-            )
-        } else {
-            let Some(session) = fast_observations::cash_window(&sym.name, now)
-                .map(|(_, s)| s)
-                .or_else(|| orb::window(&sym.name, now, RangeLength::Five))
-            else {
-                return Ok(());
-            };
-            let range = self
-                .opening_ranges
-                .entry(id)
-                .or_insert_with(|| OpeningRange::new(session, RangeLength::Five));
-            if session.open < range.session.open {
-                return Ok(());
-            }
-            if session.open > range.session.open {
-                *range = OpeningRange::new(session, RangeLength::Five);
-            }
-            let Some(result) = range.observe(checked.timestamp_millis(), quote, limits.digits)
-            else {
-                return Ok(());
-            };
-            (session, range.expires_ms(), result)
-        };
-        let name = sym.name.clone();
-        match result {
-            Err(why) => {
-                self.orb_note(&name, why, json!({"session_open":session.open}))
+        if let Some(event) = self.orb_detector.observe(
+            id,
+            &sym.name,
+            limits.digits,
+            q,
+            checked,
+            self.entry_policy
+                .rolling_crypto_enabled(self.env, self.account_id()),
+        ) {
+            self.handle_orb_event(event).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn handle_orb_event(&mut self, event: FeedEvent) -> anyhow::Result<()> {
+        let FeedEvent {
+            id,
+            name,
+            session,
+            signal,
+            revision: source_revision,
+        } = event;
+        let (setup, quote, deadline) = match signal {
+            Ok(s) => s,
+            Err(reason) => {
+                return self
+                    .orb_note(&name, reason, json!({"session_open":session.open}))
                     .await
             }
-            Ok(setup) => {
-                self.breakout_activity.setups += 1;
-                let remaining_ms = (orb::MAX_AGE_MS
-                    - (checked.timestamp_millis() - quote.ask_ms.min(quote.bid_ms)))
-                .min(expires - checked.timestamp_millis())
-                .max(0);
-                let deadline =
-                    tokio::time::Instant::now() + Duration::from_millis(remaining_ms as u64);
-                let revision = self.session.connection().entry_revision(self.account_id());
-                // The broker-admission and recovery future is large and is only
-                // needed on a crossing. Keep it off the quote loop's stack.
-                match Box::pin(self.send_opening_range(id, setup, now, deadline, revision)).await? {
-                    Ok(outcome) => {
-                        self.orb_note(&name, "sent", json!({"setup":setup,"outcome":outcome}))
-                            .await
-                    }
-                    Err(why) => {
-                        self.breakout_activity.admission_refusals += 1;
-                        self.orb_note(&name, &why, json!({"setup":setup})).await
-                    }
-                }
+        };
+        self.breakout_activity.setups += 1;
+        let Some(mut sym) = self
+            .syms
+            .get(&id)
+            .filter(|s| s.name == name && s.limits.is_some())
+            .cloned()
+        else {
+            return self
+                .orb_note(
+                    &name,
+                    "symbol_metadata_changed",
+                    json!({"session_open":session.open}),
+                )
+                .await;
+        };
+        sym.bid = Some(quote.bid as f64 / 100_000.);
+        sym.ask = Some(quote.ask as f64 / 100_000.);
+        sym.bid_at = DateTime::from_timestamp_millis(quote.bid_ms);
+        sym.ask_at = DateTime::from_timestamp_millis(quote.ask_ms);
+        let now = DateTime::from_timestamp_millis(quote.at()).expect("valid quote");
+        let revision = self.session.connection().entry_revision(self.account_id());
+        let result = if tokio::time::Instant::now() >= deadline {
+            tracing::info!(account=self.account_id(),symbol=%name,stage="actor_queue",quote_age_ms=(Utc::now()+self.event_offset-now).num_milliseconds(),"ORB dispatch deadline elapsed");
+            Err("trigger_expired_before_admission".to_owned())
+        } else if source_revision.is_some_and(|r| r != revision) {
+            Err("ENTRY_ACCOUNT_CHANGED: account changed after ORB trigger".into())
+        } else if self.pending.iter().any(|p| p.symbol_id == id)
+            || self.own.values().any(|p| p.symbol_id == id)
+        {
+            Err("symbol_occupied_or_unresolved_open".to_owned())
+        } else {
+            gate::orb::timed(
+                self.account_id(),
+                &name,
+                deadline.saturating_duration_since(tokio::time::Instant::now()),
+                Box::pin(self.send_opening_range(sym, setup, now, deadline, revision)),
+            )
+            .await?
+        };
+        match result {
+            Ok(outcome) => {
+                self.orb_note(&name, "sent", json!({"setup":setup,"outcome":outcome}))
+                    .await
+            }
+            Err(why) => {
+                self.breakout_activity.admission_refusals += 1;
+                self.orb_note(&name, &why, json!({"setup":setup})).await
             }
         }
     }
 
     async fn send_opening_range(
         &mut self,
-        id: i64,
+        sym: Sym,
         setup: Setup,
         now: DateTime<Utc>,
         deadline: tokio::time::Instant,
         revision: u64,
     ) -> anyhow::Result<Result<Outcome, String>> {
         let account = self.account_id();
-        let sym = self.syms[&id].clone();
+        let id = sym.id;
         // The writer reads the account type and full broker book again. Only a
         // verified hedging account can separate manual and automated positions.
         if self.other_program_symbols.contains(&id) && self.book_is_current() {
@@ -260,8 +239,18 @@ impl Trader<'_, '_> {
         if cost.total >= risk_distance {
             return Ok(Err("cost_ge_r".into()));
         }
-        let _admission = crate::admission::lock(account).await;
+        gate::orb::stage("cost");
+        let _admission =
+            match tokio::time::timeout_at(deadline, crate::admission::lock(account)).await {
+                Ok(lock) => lock,
+                Err(_) => {
+                    gate::orb::stage("account_lock_expired");
+                    return Ok(Err("trigger_expired_during_admission".into()));
+                }
+            };
+        gate::orb::stage("account_lock");
         let rules = rules(self.pool, account, self.env).await?;
+        gate::orb::stage("settings");
         if rules.paused {
             return Ok(Err("owner_pause_active".into()));
         }
@@ -282,11 +271,31 @@ impl Trader<'_, '_> {
         {
             return Ok(Err("symbol_occupied_or_unresolved_open".into()));
         }
+        gate::orb::stage("exposure");
         let held = match self.broker_open_risk(&exposure) {
             Ok(held) => held,
             Err(why) => return Ok(Err(why)),
         };
-        let equity = match fresh_equity(self.session).await {
+        let namespace = PgLedger {
+            pool: self.pool,
+            settings_version: Some(rules.version),
+        }
+        .admission_namespace();
+        let warm = self
+            .orb_prepared
+            .as_ref()
+            .and_then(|rx| rx.borrow().clone())
+            .filter(|s| {
+                s.current(self.session, &namespace) && s.expires() >= deadline && s.covers(id)
+            });
+        let equity =
+            if let Some((trader, pnl)) = warm.as_ref().and_then(|s| s.flat_account_values()) {
+                crate::trading::equity_from_broker(trader, pnl)
+            } else {
+                fresh_equity(self.session).await
+            };
+        gate::orb::stage("equity");
+        let equity = match equity {
             Ok(equity) => equity,
             Err(why) => return Ok(Err(why)),
         };
@@ -331,9 +340,9 @@ impl Trader<'_, '_> {
                 bid: sym.bid,
                 ask: sym.ask,
                 volume: Some(sized.volume),
-                detail: json!({"production_policy":orb::POLICY,"execution_revision":18622,"setup":setup,"decided_at":now,
+                detail: json!({"production_policy":orb::POLICY,"execution_revision":18629,"setup":setup,"decided_at":now,
                     "exit_deadline":setup.exit_at,"session_date":setup.session.date,"sizing":sized,
-                    "cost":cost,"quote_to_deposit":rate,
+                    "cost":cost,"quote_to_deposit":rate,"orb_admission_prepared":warm.is_some(),
                     "trigger_bid_received_at":sym.bid_at,"trigger_ask_received_at":sym.ask_at,
                     "cost_session":cost_session,"entry_slippage_bps":entry_bps,"entry_slippage_measured":measured.is_some(),"exit_slippage_bps":exit_bps}),
             },
@@ -374,7 +383,7 @@ impl Trader<'_, '_> {
             edge: Ok(()),
             max_risk: sized.max_risk.min(equity * risk_pct / 100. - held),
         };
-        let sent = match gate::send_entry(
+        let sent = match gate::send_entry_with_orb_inputs(
             self.session,
             self.allowlist,
             &ledger,
@@ -383,6 +392,7 @@ impl Trader<'_, '_> {
             &key,
             Duration::from_secs(rules.order_wait_secs),
             &guard,
+            warm.as_deref(),
         )
         .await
         {
@@ -419,6 +429,20 @@ impl Trader<'_, '_> {
             self.funding_retry_at = Some(now + chrono::Duration::from_std(ENTRY_RETRY)?);
         }
         if matches!(sent.outcome, Outcome::Filled { .. }) || partly_filled(&sent) {
+            if self.orb_symbols.is_some() {
+                let fill_at = sent
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e.kind.as_str(), "ORDER_FILLED" | "ORDER_PARTIAL_FILL"))
+                    .map(|e| e.received_at + self.event_offset)
+                    .min()
+                    .unwrap_or(now)
+                    .max(now);
+                self.protected_through
+                    .entry(id)
+                    .and_modify(|t| *t = (*t).max(fill_at))
+                    .or_insert(fill_at);
+            }
             self.reconcile(Utc::now()).await?;
         } else if matches!(sent.outcome, Outcome::Unconfirmed) {
             self.pending.push(Pending {
@@ -429,5 +453,86 @@ impl Trader<'_, '_> {
             });
         }
         Ok(Ok(sent.outcome))
+    }
+}
+
+pub(super) struct Costs {
+    pub(super) commission: Result<costs::CommissionBook, String>,
+    pub(super) reserves: std::collections::BTreeMap<(String, &'static str), f64>,
+    pub(super) at: std::time::Instant,
+}
+
+pub(super) async fn read_costs(pool: &PgPool, account: i64, breakouts: bool) -> Costs {
+    let commission = async {
+        match jiaoyi_store::research::commission_per_unit(pool, account).await {
+            Ok(samples) => costs::commission_book(&samples),
+            Err(e) => Err(format!("deals unreadable: {e}")),
+        }
+    };
+    let reserves = async {
+        if breakouts {
+            match tokio::time::timeout(
+                Duration::from_millis(500),
+                ts::breakout_entry_reserves(pool, account),
+            )
+            .await
+            {
+                Ok(Ok(profiles)) => return profiles,
+                _ => tracing::warn!(account, "breakout cost samples unavailable; using fallback"),
+            }
+        }
+        Default::default()
+    };
+    let (commission, reserves) = tokio::join!(commission, reserves);
+    Costs {
+        commission,
+        reserves,
+        at: std::time::Instant::now(),
+    }
+}
+
+pub(super) async fn warm_account(
+    pool: &PgPool,
+    session: &AccountSession<'_>,
+    symbols: tokio::sync::watch::Receiver<FeedSymbols>,
+    out: tokio::sync::watch::Sender<Option<Arc<gate::orb::PreparedOrb>>>,
+    crypto: bool,
+    offset: chrono::Duration,
+) -> anyhow::Result<()> {
+    use chrono::Timelike;
+    let ledger = PgLedger {
+        pool,
+        settings_version: None,
+    };
+    let mut cadence = tokio::time::interval(Duration::from_secs(2));
+    cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        cadence.tick().await;
+        let now = Utc::now() + offset;
+        let mut candidates: Vec<_> = symbols
+            .borrow()
+            .iter()
+            .filter_map(|(&id, (name, _, min))| {
+                let needs_inputs = if matches!(name.as_str(), "BTCUSD" | "ETHUSD") {
+                    crypto && (now.second() >= 54 || now.second() <= 1)
+                } else {
+                    fast_observations::cash_window(name, now)
+                        .map(|(_, s)| s)
+                        .or_else(|| orb::window(name, now, RangeLength::Five))
+                        .is_some_and(|s| {
+                            now >= s.open + chrono::Duration::minutes(5)
+                                - chrono::Duration::seconds(5)
+                        })
+                };
+                needs_inputs.then_some((id, *min))
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        candidates.sort_unstable();
+        if let Ok(snapshot) = gate::orb::prepare_orb(session, &ledger, &candidates).await {
+            out.send_replace(Some(Arc::new(snapshot)));
+        }
     }
 }

@@ -255,24 +255,92 @@ async fn opening_range_tokyo_reopen_closes_only_owned_jpn225(pool: PgPool) {
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
 async fn opening_range_rolling_crypto_dispatches_once_on_completed_break(pool: PgPool) {
-    let (mut f, _) = super::metals_coholding::market_fixture(
+    rolling_crypto_replay(pool, AdmissionCase::Cold, 0).await
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn orb_warmed_account_dispatches_before_two_second_deadline(pool: PgPool) {
+    rolling_crypto_replay(pool, AdmissionCase::Warm, 800).await
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn orb_cold_delayed_admission_never_writes_expired_order(pool: PgPool) {
+    rolling_crypto_replay(pool, AdmissionCase::Cold, 800).await
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn orb_prepared_account_refuses_changed_balance_before_writing(pool: PgPool) {
+    rolling_crypto_replay(pool, AdmissionCase::ChangedBalance, 0).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmissionCase {
+    Cold,
+    Warm,
+    ChangedBalance,
+}
+
+async fn rolling_crypto_replay(pool: PgPool, case: AdmissionCase, delay_ms: u64) {
+    let warmed = case != AdmissionCase::Cold;
+    // The process-wide actor lock is per broker account. Independent timing
+    // fixtures must not contend for the other tests' simulated account.
+    let account = match case {
+        AdmissionCase::Warm => 1862901,
+        AdmissionCase::Cold if delay_ms > 0 => 1862902,
+        AdmissionCase::Cold => 1862903,
+        AdmissionCase::ChangedBalance => 1862904,
+    };
+    let (mut f, _) = super::metals_coholding::market_fixture_for_account(
         &pool,
         ["BTCUSD", "ETHUSD"],
         AssetClass::Crypto,
         false,
+        account,
     )
     .await;
     f.grant.as_mut().unwrap()[0].is_live = Some(true);
-    store::upsert_account(&pool, DEMO, Environment::Live)
+    store::upsert_account(&pool, account, Environment::Live)
         .await
         .unwrap();
     let open: DateTime<Utc> = "2026-11-27T00:00:00Z".parse().unwrap();
     let policy = EntryPolicy {
+        opening_range_account: Some(account),
         crypto_4h: false,
         ..ORB
     };
+
+    let delays = f.trader_reply_delays.clone();
     with_trader!(&pool, f, Environment::Live, policy, |t, log| {
         for sec in (0..=62 * 60).step_by(10) {
+            let mut started = None;
+            if sec == 62 * 60 {
+                delays.lock().unwrap().extend(std::iter::repeat_n(
+                    std::time::Duration::from_millis(delay_ms),
+                    3,
+                ));
+                if warmed {
+                    let ledger = trading::PgLedger {
+                        pool: &pool,
+                        settings_version: None,
+                    };
+                    let min = t.syms[&GOLD].limits.unwrap().min;
+                    let prep = jiaoyi_ctrader::trading::orb::prepare_orb(
+                        t.session,
+                        &ledger,
+                        &[(GOLD, min)],
+                    )
+                    .await
+                    .unwrap();
+                    let (_tx, rx) = tokio::sync::watch::channel(Some(std::sync::Arc::new(prep)));
+                    t.attach_orb_preparation(rx);
+                    if case == AdmissionCase::ChangedBalance {
+                        let mut changed = f.trader.clone().unwrap();
+                        changed.balance -= 100;
+                        f.scripted_traders.lock().unwrap().push_back(changed);
+                    }
+                }
+                started = Some(Utc::now());
+            }
             let bid = match sec / 60 {
                 30 => 63_000.,
                 61.. => 60_456.,
@@ -287,13 +355,66 @@ async fn opening_range_rolling_crypto_dispatches_once_on_completed_break(pool: P
             )
             .await
             .unwrap();
-            if sec < 62 * 60 {
-                assert!(orders(&log).is_empty());
+            if let Some(started) = started {
+                let reasons: Vec<String> = sqlx::query_scalar(
+                    "SELECT reason FROM trading_decisions WHERE kind='opening_range_decision' ORDER BY id"
+                ).fetch_all(&pool).await.unwrap();
+                let count = orders(&log).len();
+                if case == AdmissionCase::ChangedBalance {
+                    assert_eq!(count, 0);
+                    assert!(
+                        reasons
+                            .iter()
+                            .any(|s| s.contains("account state changed during margin admission")),
+                        "{reasons:?}"
+                    );
+                    return;
+                }
+                let used: bool = sqlx::query_scalar(
+                    "SELECT (detail->>'orb_admission_prepared')::boolean FROM strategy3_orders WHERE kind='open'"
+                ).fetch_one(&pool).await.unwrap();
+                assert_eq!(used, warmed);
+                let expired = !warmed && delay_ms > 0;
+                let event_kind = if expired {
+                    "REFUSED_BEFORE_SEND"
+                } else {
+                    "ENTRY_VALIDATED_BEFORE_SEND"
+                };
+                let raw: Vec<u8> =
+                    sqlx::query_scalar("SELECT raw FROM trading_events WHERE kind=$1")
+                        .bind(event_kind)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                let evidence: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                let guard = if expired {
+                    &evidence["evidence"]
+                } else {
+                    &evidence
+                };
+                let checked: DateTime<Utc> = guard["checked_at"].as_str().unwrap().parse().unwrap();
+                let dispatch_ms = (checked - started).num_milliseconds();
+                if expired {
+                    assert_eq!(count, 0, "{reasons:?}");
+                    assert_eq!(evidence["code"], "ENTRY_EXPIRED");
+                    assert!(dispatch_ms >= 2_000);
+                    eprintln!("ORB_BENCH cold dispatch_ms={dispatch_ms} delay_ms={delay_ms}");
+                } else {
+                    assert_eq!(count, 1, "{reasons:?}");
+                    assert!((0..2000).contains(&dispatch_ms), "{dispatch_ms}");
+                    let order = orders(&log).remove(0);
+                    assert!(
+                        order.relative_stop_loss.unwrap() > 0
+                            && order.relative_take_profit.unwrap() > 0
+                    );
+                    eprintln!(
+                        "ORB_BENCH warm={warmed} dispatch_ms={dispatch_ms} delay_ms={delay_ms}"
+                    );
+                }
+            } else {
+                assert!(orders(&log).is_empty())
             }
         }
-        assert_eq!(orders(&log).len(), 1, "{:?}", decisions(&pool).await.last());
-        let order = orders(&log).remove(0);
-        assert!(order.relative_stop_loss.unwrap() > 0 && order.relative_take_profit.unwrap() > 0);
     });
 }
 

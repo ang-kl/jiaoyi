@@ -37,6 +37,7 @@
 //!    the wait ends (then `Unconfirmed`: the trader's reconcile decides, the
 //!    order is never resent).
 
+pub mod orb;
 mod pair;
 use pair::metals_peer_id;
 pub(crate) use pair::PairBook;
@@ -884,6 +885,7 @@ async fn broker_entry_admission<L: Ledger>(
     cmd: &Command,
     persist_receipt: bool,
     breakout: Option<&EntryGuard>,
+    warm: Option<&orb::PreparedOrb>,
 ) -> Result<(crate::margin::Receipt, PairBook, pb::ProtoOaReconcileRes), Refused> {
     let account_id = session.account().id();
     let Command::Open {
@@ -896,13 +898,19 @@ async fn broker_entry_admission<L: Ledger>(
         return refuse("prepared admission requires opening command");
     };
     let symbol_id = *symbol_id;
-    let (trader, rec) = tokio::join!(session.trader(), session.margin_book());
-    let trader = trader.map_err(|e| Refused {
-        reason: format!("the account type is unreadable ({e}): no entry"),
-    })?;
-    let rec = rec.map_err(|e| Refused {
-        reason: format!("the open positions are unreadable ({e}): no entry"),
-    })?;
+    let (trader, rec) = if let Some(snapshot) = warm {
+        (snapshot.trader.clone(), snapshot.book.clone())
+    } else {
+        let (trader, rec) = tokio::join!(session.trader(), session.margin_book());
+        let trader = trader.map_err(|e| Refused {
+            reason: format!("the account type is unreadable ({e}): no entry"),
+        })?;
+        let rec = rec.map_err(|e| Refused {
+            reason: format!("the open positions are unreadable ({e}): no entry"),
+        })?;
+        (trader, rec)
+    };
+    orb::stage("broker_book");
     let independent =
         breakout.is_some() && label == "jiaoyi-s3" && trader.account_type == Some(HEDGED);
     let positions: Vec<(i64, Option<String>)> = rec
@@ -972,6 +980,7 @@ async fn broker_entry_admission<L: Ledger>(
             return Err("unresolved entry prevents a reliable margin reservation".into());
         }
         let floor = ledger.margin_floor_pct(account_id).await?;
+        orb::stage("margin_sql");
         let (receipt, symbols) = crate::margin::check_with_symbols(
             session,
             &trader,
@@ -979,6 +988,7 @@ async fn broker_entry_admission<L: Ledger>(
             cmd,
             floor,
             accounted_orders.iter().copied().next(),
+            warm,
         )
         .await?;
         if let Some(EntryGuard {
@@ -1074,7 +1084,7 @@ pub async fn prepare_entry<L: Ledger>(
     let (admission, symbols) = tokio::join!(
         // Unused warm receipts stay in memory. The chosen S3 proof is stored
         // atomically with its intent/order; do not write one row per refresh.
-        broker_entry_admission(session, ledger, command, false, None),
+        broker_entry_admission(session, ledger, command, false, None, None),
         session.symbols_by_id(&symbol_ids)
     );
     let (mut receipt, pair_book, book) = admission?;
@@ -1196,6 +1206,7 @@ pub async fn send_prepared_entry<L: Ledger>(
         wait,
         Some(guard),
         Some(prepared),
+        None,
     )
     .await
 }
@@ -1212,7 +1223,7 @@ pub async fn send<L: Ledger>(
     wait: Duration,
 ) -> Result<Sent, SendError> {
     send_inner(
-        session, allowlist, ledger, policy, cmd, entry_key, wait, None, None,
+        session, allowlist, ledger, policy, cmd, entry_key, wait, None, None, None,
     )
     .await
 }
@@ -1229,6 +1240,35 @@ pub async fn send_entry<L: Ledger>(
     wait: Duration,
     guard: &EntryGuard,
 ) -> Result<Sent, SendError> {
+    send_entry_with_orb_inputs(
+        session, allowlist, ledger, policy, cmd, entry_key, wait, guard, None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_entry_with_orb_inputs<L: Ledger>(
+    session: &AccountSession<'_>,
+    allowlist: &Allowlist,
+    ledger: &L,
+    policy: &Policy,
+    cmd: Command,
+    entry_key: &str,
+    wait: Duration,
+    guard: &EntryGuard,
+    warm: Option<&orb::PreparedOrb>,
+) -> Result<Sent, SendError> {
+    if let Some(warm) = warm {
+        if !matches!(
+            guard.signal,
+            crate::entry_guard::Signal::OpeningRange { .. }
+        ) || !warm.current(session, &ledger.admission_namespace())
+            || !warm.covers(guard.symbol_id)
+            || warm.revision != guard.account_revision
+        {
+            return refuse("ORB preparation expired or account changed").map_err(Into::into);
+        }
+    }
     match &cmd {
         Command::Open {
             symbol_id, side, ..
@@ -1254,6 +1294,9 @@ pub async fn send_entry<L: Ledger>(
         }
     }
     let mut guard = guard.clone();
+    if let Some(snapshot) = warm {
+        guard.expires = guard.expires.min(snapshot.expires());
+    }
     if matches!(
         guard.signal,
         crate::entry_guard::Signal::PullbackConfirmed { calendar: None, .. }
@@ -1261,12 +1304,19 @@ pub async fn send_entry<L: Ledger>(
     ) {
         // The fallback path has no cached preparation. Obtain the same broker
         // schedule proof; final writer validation still refuses absent evidence.
-        let symbols = session
-            .symbols_by_id(&[guard.symbol_id])
-            .await
-            .map_err(|e| Refused {
-                reason: format!("broker calendar unavailable: {e}"),
-            })?;
+        let fresh;
+        let symbols = if let Some(snapshot) = warm {
+            &snapshot.contracts
+        } else {
+            fresh = session
+                .symbols_by_id(&[guard.symbol_id])
+                .await
+                .map_err(|e| Refused {
+                    reason: format!("broker calendar unavailable: {e}"),
+                })?;
+            &fresh
+        };
+        orb::stage("calendar");
         let mut matching = symbols
             .symbol
             .iter()
@@ -1300,6 +1350,7 @@ pub async fn send_entry<L: Ledger>(
         wait,
         Some(&guard),
         None,
+        warm,
     )
     .await
 }
@@ -1315,6 +1366,7 @@ async fn send_inner<L: Ledger>(
     wait: Duration,
     guard: Option<&EntryGuard>,
     prepared: Option<&PreparedEntry>,
+    warm: Option<&orb::PreparedOrb>,
 ) -> Result<Sent, SendError> {
     let account_id = session.account().id();
     let (risk, stop_price) = check(account_id, allowlist, ledger, policy, &cmd).await?;
@@ -1338,7 +1390,14 @@ async fn send_inner<L: Ledger>(
                 let breakout = guard.filter(|g| {
                     matches!(g.signal, crate::entry_guard::Signal::OpeningRange { .. })
                 });
-                fresh = broker_entry_admission(session, ledger, &cmd, true, breakout).await?;
+                if warm.is_some_and(|s| !s.current(session, &ledger.admission_namespace())) {
+                    return Err(Refused {
+                        reason: "ORB preparation expired or account changed".into(),
+                    }
+                    .into());
+                }
+                fresh = broker_entry_admission(session, ledger, &cmd, true, breakout, warm).await?;
+                orb::stage("margin_receipt_persisted");
                 if let Some(original) = breakout {
                     let mut bound = original.clone();
                     if let crate::entry_guard::Signal::OpeningRange {
@@ -1547,6 +1606,7 @@ async fn send_inner<L: Ledger>(
             .into())
         }
     }
+    orb::stage("intent_persisted");
     // Subscribe before writing, so no answer is missed.
     let mut rx = conn.executions();
     let (pt, payload) = frame(account_id, &cmd, entry_key, take_profit);

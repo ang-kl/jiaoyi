@@ -648,6 +648,7 @@ const ALL_ENTRIES: EntryPolicy = EntryPolicy {
     opening_range_account: None,
     demo_opening_range_account: None,
     rolling_crypto_breakouts: true,
+    live_rolling_crypto_breakouts: true,
 };
 
 async fn entry_enabled_trader<'a, 'c>(
@@ -671,11 +672,12 @@ macro_rules! with_trader {
             .clone()
             .unwrap_or_else(|| tokio::sync::broadcast::channel(64).0);
         fake.spot_events = Some(quote_sender.clone());
+        let account = fake.account_id;
+        let list = Allowlist::parse(Some(&account.to_string())).unwrap();
         let (conn, $log) = fake.spawn();
-        let session = loader::authorise($pool, &conn, &broker(), &permitted())
+        let session = loader::authorise($pool, &conn, &broker(), &list.permit(account).unwrap())
             .await
             .unwrap();
-        let list = allowlist();
         let inner = strategy3::Trader::with_entry_policy($pool, &list, $env, &session, $policy)
             .await
             .unwrap();

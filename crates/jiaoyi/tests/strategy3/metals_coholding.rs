@@ -21,13 +21,23 @@ pub(super) async fn market_fixture(
     class: AssetClass,
     with_pullback_history: bool,
 ) -> (FakeBroker, Session) {
-    store::upsert_account(pool, DEMO, Environment::Demo)
+    market_fixture_for_account(pool, names, class, with_pullback_history, DEMO).await
+}
+
+pub(super) async fn market_fixture_for_account(
+    pool: &PgPool,
+    names: [&str; 2],
+    class: AssetClass,
+    with_pullback_history: bool,
+    account: i64,
+) -> (FakeBroker, Session) {
+    store::upsert_account(pool, account, Environment::Demo)
         .await
         .unwrap();
     store::history::record_account_snapshot(
         pool,
         &store::history::AccountSnapshot {
-            account_id: DEMO,
+            account_id: account,
             trader_login: None,
             deposit_asset_id: 1,
             balance: 1_000_000,
@@ -40,6 +50,9 @@ pub(super) async fn market_fixture(
     .unwrap();
     let session = london_fixture();
     let mut broker = fake((60_455.0, 60_460.0));
+    broker.account_id = account;
+    broker.trader.as_mut().unwrap().ctid_trader_account_id = account;
+    broker.grant.as_mut().unwrap()[0].ctid = account;
     settings::change(
         pool,
         "trading.margin_level_floor_pct",
@@ -53,7 +66,7 @@ pub(super) async fn market_fixture(
     settings::change(
         pool,
         "universe.symbols",
-        Some(DEMO),
+        Some(account),
         Some(json!(
             names.map(|name| json!({"name":name,"class":class.as_str()}))
         )),
@@ -65,7 +78,7 @@ pub(super) async fn market_fixture(
     store::ticks::ensure_partitions(pool, session.open.date_naive(), 1)
         .await
         .unwrap();
-    let run = store::start_run(pool, DEMO).await.unwrap();
+    let run = store::start_run(pool, account).await.unwrap();
     for (id, name) in [GOLD, SILVER].into_iter().zip(names) {
         broker
             .light_symbols
@@ -76,7 +89,7 @@ pub(super) async fn market_fixture(
         let metadata = broker.symbols.iter().find(|s| s.symbol_id == id).unwrap();
         store::upsert_symbol(
             pool,
-            &loader::symbol_row(DEMO, name, class, Some(true), metadata, Utc::now()),
+            &loader::symbol_row(account, name, class, Some(true), metadata, Utc::now()),
         )
         .await
         .unwrap();
@@ -99,7 +112,7 @@ pub(super) async fn market_fixture(
         };
         store::history::upsert_deals(
             pool,
-            DEMO,
+            account,
             &[history::deal_row(&commission_sample)],
             Utc::now(),
         )
@@ -108,7 +121,7 @@ pub(super) async fn market_fixture(
         store::record_resolution(
             pool,
             run,
-            DEMO,
+            account,
             name,
             class,
             &Resolution::Resolved { symbol_id: id },
@@ -139,7 +152,7 @@ pub(super) async fn market_fixture(
         store::ticks::insert(
             pool,
             &[store::ticks::TickRow {
-                account_id: DEMO,
+                account_id: account,
                 session_id: format!("native-opening-{id}"),
                 seq: 0,
                 broker_symbol_id: id,

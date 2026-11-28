@@ -344,7 +344,7 @@ pub async fn check(
     command: &Command,
     floor: f64,
 ) -> Result<Receipt, String> {
-    check_with_symbols(session, trader, book, command, floor, None)
+    check_with_symbols(session, trader, book, command, floor, None, None)
         .await
         .map(|(receipt, _)| receipt)
 }
@@ -357,6 +357,7 @@ pub(crate) async fn check_with_symbols(
     command: &Command,
     floor: f64,
     accounted_order_id: Option<i64>,
+    warm: Option<&crate::trading::orb::PreparedOrb>,
 ) -> Result<(Receipt, pb::ProtoOaSymbolsListRes), String> {
     let Command::Open {
         symbol_id,
@@ -379,14 +380,28 @@ pub(crate) async fn check_with_symbols(
         return Err("limited-risk/GSL margin needs compatible guaranteed protection; no ordinary-stop entry".into());
     }
     // Independent read-only requests run concurrently during background admission.
-    let (pnl, calls, symbols) = tokio::join!(
-        session.unrealized_pnl(),
-        session.margin_calls(),
-        session.cached_symbols_list()
-    );
-    let pnl = pnl.map_err(|e| format!("margin P&L unreadable: {e}"))?;
-    let calls = calls.map_err(|e| format!("margin warnings unreadable: {e}"))?;
-    let symbols = symbols.map_err(|e| format!("margin symbol identity unreadable: {e}"))?;
+    let (pnl, calls, symbols) = if let Some(snapshot) = warm {
+        let pnl = if snapshot.flat_account_values().is_some() {
+            snapshot.pnl.clone()
+        } else {
+            session
+                .unrealized_pnl()
+                .await
+                .map_err(|e| format!("margin P&L unreadable: {e}"))?
+        };
+        (pnl, snapshot.calls.clone(), snapshot.symbols.clone())
+    } else {
+        let (pnl, calls, symbols) = tokio::join!(
+            session.unrealized_pnl(),
+            session.margin_calls(),
+            session.cached_symbols_list()
+        );
+        let pnl = pnl.map_err(|e| format!("margin P&L unreadable: {e}"))?;
+        let calls = calls.map_err(|e| format!("margin warnings unreadable: {e}"))?;
+        let symbols = symbols.map_err(|e| format!("margin symbol identity unreadable: {e}"))?;
+        (pnl, calls, symbols)
+    };
+    crate::trading::orb::stage("pnl_warning_symbols");
     if calls
         .margin_call
         .iter()
@@ -430,6 +445,7 @@ pub(crate) async fn check_with_symbols(
             })?;
         paths.insert(asset, path);
     }
+    crate::trading::orb::stage("fx_paths");
     let mut foreign_exposures = Vec::new();
     let mut existing_book_exposures = Vec::new();
     let mut marks = HashMap::new();
@@ -607,10 +623,20 @@ pub(crate) async fn check_with_symbols(
             .chain(amounts)
             .filter(|v| *v > 0)
             .collect();
-        let res = session
-            .expected_margin(id, volumes.iter().copied().collect())
-            .await
-            .map_err(|e| format!("broker margin estimate unreadable: {e}"))?;
+        let fresh;
+        let res = if let Some(cached) = warm.and_then(|s| s.estimates.get(&id)).filter(|r| {
+            volumes
+                .iter()
+                .all(|v| r.margin.iter().any(|m| m.volume == *v))
+        }) {
+            cached
+        } else {
+            fresh = session
+                .expected_margin(id, volumes.iter().copied().collect())
+                .await
+                .map_err(|e| format!("broker margin estimate unreadable: {e}"))?;
+            &fresh
+        };
         let value = |v: i64, index: usize| -> Result<f64, String> {
             if v == 0 {
                 return Ok(0.0);
@@ -656,6 +682,7 @@ pub(crate) async fn check_with_symbols(
     if final_margin < initial_margin {
         return Err("margin estimate falls as gross exposure increases".into());
     }
+    crate::trading::orb::stage("expected_margin");
     let projected = final_margin.max(used + (final_margin - initial_margin));
     let leg_ids: BTreeSet<i64> = paths.values().flatten().map(|l| l.symbol_id).collect();
     let conversion_calendars = if leg_ids.is_empty() {
@@ -684,6 +711,7 @@ pub(crate) async fn check_with_symbols(
     let (after, balance) = tokio::join!(session.margin_book(), session.trader());
     let after = after.map_err(|e| format!("margin final book unreadable: {e}"))?;
     let balance = balance.map_err(|e| format!("margin final balance unreadable: {e}"))?;
+    crate::trading::orb::stage("margin_book_rechecked");
     if !same_book(book, &after) || trader != &balance {
         return Err("account state changed during margin admission".into());
     }
