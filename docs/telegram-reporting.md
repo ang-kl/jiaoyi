@@ -23,11 +23,15 @@ default. `ENGINEERING_TELEGRAM_INTERVAL_SECONDS` optionally changes that cadence
 the requested initial six-hour audit is delivered separately. Delivery status
 and the reporter source digest appear under `/status.telegram_reporting`.
 
-### Daily Demo S3 directions
+### Daily Live and Demo S3 direction reports
 
-At 00:05 Singapore time, Engineering starts the report for the preceding Singapore calendar day. The scheduled owner digest includes the latest dated table. The worker also keeps a private copy that the owner can read with `python3 /app/worker.py direction-report --date YYYY-MM-DD` inside the Engineering service.
+At 00:05 Singapore time, Engineering collects the preceding Singapore calendar day for each account through its read-only monitor connection. The private owner digest includes the latest dated report for each. Read a saved day with `python3 /app/worker.py direction-report --account live --date YYYY-MM-DD` or select `--account demo`. Omitting the account selects Demo. Earlier saved Demo reports retain their original contents.
 
-Read each symbol from the first recorded band break through the first recorded fill of an opening order. Repeated receipts for one setup or order can describe the same event. The table shows observed counts and identifies gaps. A session blocked before evaluation has no observed candidate direction. The report uses the existing read-only monitor database connection.
+Macro-pullback counts follow decision marks through confirmation and first fill. Opening-range counts follow recorded crossings, qualified setups, pre-send refusals, submissions, acknowledgments, broker rejections and first positive fills. Each stage uses its own day. Side is unknown when an older record omits it. Session-open time, symbol and side identify comparable sessions across accounts. The latest five-minute readiness sample gives quote freshness, cash-window progress or rolling-crypto minute history. Its timestamp identifies the observation time.
+
+Timing samples use a single local monotonic clock. Quote-to-send ends at completion of the socket write. Send-to-fill ends at the first correlated positive fill receipt. Slippage compares the triggering ask or bid with the volume-weighted broker deal price. Positive values are adverse. The saved report includes the sample count, median, nearest-rank p95 and maximum for each metric. Reports count missing samples separately through the submission denominator. Historical and late-reconciled fills can have a fill count with no timing sample.
+
+Realized net groups closing deals by the strategy, symbol and direction of the proven opening position. It includes partial closes, swap, closing commission and P&L conversion fees. The digest reports unattributed deal counts and whether successful broker-history reads cover the day. A missing cost makes the corresponding group's subtotal unavailable.
 
 Owner27October2026: individual stop-loss reviews are internal learning evidence.
 They produce no Telegram message, including retries of historical delivery

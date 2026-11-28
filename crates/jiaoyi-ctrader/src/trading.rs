@@ -1702,6 +1702,17 @@ async fn send_inner<L: Ledger>(
         let Some(mut rec) = decode_execution(account_id, &msg) else {
             continue;
         };
+        if let Some(at) = msg.received_instant {
+            orb::receipt("first_broker_response", at);
+            if rec.kind == "ORDER_ACCEPTED" {
+                orb::receipt("order_accepted", at);
+            }
+            if matches!(rec.kind.as_str(), "ORDER_FILLED" | "ORDER_PARTIAL_FILL")
+                && rec.volume.is_some_and(|v| v > 0)
+            {
+                orb::receipt("first_positive_fill", at);
+            }
+        }
         rec.entry_key = Some(entry_key.to_string());
         if let Err(e) = ledger.record_event(&rec).await {
             // The frame has already been written. Never call this a refusal,

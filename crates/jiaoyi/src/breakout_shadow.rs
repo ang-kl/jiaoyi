@@ -247,6 +247,7 @@ mod tests {
 
     fn spot(account: i64, symbol_id: i64, sec: i64, bid: u64) -> ReceivedSpot {
         ReceivedSpot {
+            received_instant: tokio::time::Instant::now(),
             received_at: DateTime::from_timestamp(sec, 0).unwrap(),
             event: ProtoOaSpotEvent {
                 ctid_trader_account_id: account,

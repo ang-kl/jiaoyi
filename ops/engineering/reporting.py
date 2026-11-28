@@ -156,12 +156,13 @@ def stamp(value):
     return value.astimezone(SGT).strftime("%d %b %Y %H:%M SGT")
 
 
-def render_demo_directions(daily):
+def render_directions(daily, account="Demo"):
+    label = html.escape(account)
     if daily is None:
-        return "<h2>Demo S3 directions</h2><p>Awaiting the first completed Singapore day report.</p>"
+        return f"<h2>{label} S3 directions</h2><p>Awaiting the first completed Singapore day report.</p>"
 
     esc = lambda value: html.escape(str(value), quote=True)
-    heading = "<h2>Demo S3 directions · " + esc(daily["date_sgt"]) + " SGT</h2>"
+    heading = f"<h2>{label} S3 directions · " + esc(daily["date_sgt"]) + " SGT</h2>"
     report = daily["report"]
     if daily["source_status"] != "ok" or report["status"] == "unavailable":
         if daily.get("source_limit"):
@@ -195,15 +196,84 @@ def render_demo_directions(daily):
         counts(symbol + " outcomes without a same-day trigger", result.get("admission_results_unpaired"))
         counts(symbol + " evidence gaps", result["evidence_notes"])
 
+    breakout_rows = []
+    for symbol, result in report.get("opening_range", {}).items():
+        for side in ("buy", "sell", "unknown"):
+            values = result[side]
+            if not any(values.values()):
+                continue
+            cells = "".join(f"<td>{esc(values[k])}</td>" for k in ("crossed", "setup", "refused", "submitted", "acknowledged", "broker_rejected", "filled"))
+            breakout_rows.append(f"<tr><th>{esc(symbol)}</th><td>{side}</td>{cells}</tr>")
+        counts(symbol + " before opening-range crossing", result["before_cross"])
+        for side, codes in (result["reasons"] or {}).items():
+            counts(symbol + " " + side + " breakout refusals", codes)
+        timing = result["timing"] or {}
+        if timing.get("submissions"):
+            counts(symbol + " submission preparation", timing["preparation"])
+            for metric, summary in timing.items():
+                if isinstance(summary, dict) and summary.get("n"):
+                    counts(symbol + " " + metric, summary)
+    breakout = ""
+    if "opening_range" in report:
+        breakout = ("<h3>Opening-range breakouts</h3><table><tr><th>Symbol</th><th>Side</th><th>Crossed</th>"
+                    "<th>Setup</th><th>Refused before send</th><th>Submitted</th><th>Acknowledged</th><th>Broker rejected</th><th>Filled</th></tr>"
+                    + "".join(breakout_rows) + "</table>" if breakout_rows else
+                    "<h3>Opening-range breakouts</h3><p>No crossing, submission or fill recorded.</p>")
+    readiness = report.get("readiness")
+    if readiness:
+        breakout += f'<h3>Feed sample · {esc(stamp(readiness["sampled_at"]))}</h3>'
+        for symbol, sample in sorted(readiness["symbols"].items()):
+            bars = sample.get("observed_minute_bars")
+            warmup = "" if bars is None else f" · {esc(bars)}/62 minute bars"
+            freshness = "fresh" if sample.get("fresh") is True else "stale or missing"
+            breakout += f'<p>{esc(symbol)} · {esc(sample["state"])} · {freshness}{warmup}</p>'
+    cash = report.get("realized")
+    if cash is None and "realized" in report:
+        breakout += "<p>Realized net is unavailable for this collection.</p>"
+    if cash:
+        coverage = "complete" if cash["history_covers_day"] else "incomplete"
+        breakout += (f"<h3>Realized net on matched closing deals</h3><p>Broker history coverage {coverage}. "
+                     f'Unattributed closing deals: {esc(cash["unattributed_closing_deals"])}.</p>')
+        for group in cash["groups"]:
+            net = "unavailable" if group["observed_net"] is None else f'{group["observed_net"]:.2f} USD'
+            breakout += (f'<p>{esc(group["strategy"])} · {esc(group["symbol"])} {esc(group["side"])} · '
+                         f'{esc(group["closing_deals"])} closes · {esc(net)}</p>')
     return (heading + "<p>Band and trend counts use distinct decision marks. Confirmations count setups. "
             "Submissions and fills count opening orders, including partial fills. Each stage uses its own "
             "recorded day, so an order can fill the day after submission. A dash means evidence is missing. "
             "Zero means no matching record was found.</p>"
             "<table><tr><th>Symbol</th><th>Side</th><th>Band break</th><th>Trend pass</th>"
             "<th>Pullback confirmed</th><th>Submitted</th><th>Filled</th><th>Evidence</th></tr>"
-            + "".join(rows) + "</table>"
+            + "".join(rows) + "</table>" + breakout
             + ("<details><summary>Blocks, rejections and evidence gaps</summary><ul>"
                + "".join(reasons) + "</ul></details>" if reasons else ""))
+
+
+def render_session_comparison(demo, live):
+    if not demo or not live or demo["date_sgt"] != live["date_sgt"]:
+        return ""
+    if any(day.get("source_status") != "ok" or "opening_range" not in day["report"] for day in (demo, live)):
+        return ""
+    by_session = {}
+    for label, day in (("Demo", demo), ("Live", live)):
+        for symbol, result in day["report"]["opening_range"].items():
+            for event in result.get("sessions") or ():
+                key = (event["open"], symbol, event["side"])
+                observed = ", ".join(event["observations"])
+                cost = event.get("estimated_round_trip_cost_bps")
+                if cost is not None:
+                    observed += f" · estimated cost {cost:.2f} bp"
+                by_session.setdefault(key, {})[label] = observed
+    if not by_session:
+        return ""
+    rows = []
+    for (at, symbol, side), observed in sorted(by_session.items()):
+        cells = (stamp(at), symbol, side, observed.get("Demo", "No matching record"),
+                 observed.get("Live", "No matching record"))
+        rows.append("<tr>" + "".join(f"<td>{html.escape(value)}</td>" for value in cells) + "</tr>")
+    return ("<details><summary>Compare breakout sessions on Live and Demo</summary>"
+            "<table><tr><th>Session (SGT)</th><th>Symbol</th><th>Side</th><th>Demo</th><th>Live</th></tr>"
+            + "".join(rows) + "</table></details>")
 
 
 def render(data):
@@ -248,7 +318,9 @@ def render(data):
             "<p><b>Invariant benchmark:</b> each strategy/account's latest20 fully closed owned positions; "
             "≥73% net wins (15/20=75%) and the risk:reward objective1:1.38. Realized net payoff reference1.38 is measured separately from registered stop/target geometry. "
             "Fewer than20 is insufficient evidence; one passing overlapping window is not consistency.</p>"
-            + render_demo_directions(data.get("demo_s3_directions"))
+            + render_directions(data.get("demo_s3_directions"))
+            + render_directions(data.get("live_s3_directions"), "Live")
+            + render_session_comparison(data.get("demo_s3_directions"), data.get("live_s3_directions"))
             + "<h2>Delivered changes on main</h2><ul>" + commits + "</ul>"
             "<h2>Worker attempts and unreleased candidates</h2><table><tr><th>Job</th><th>State</th><th>Candidate/result</th><th>Release diagnostic</th></tr>"
             + jobs + "</table>" + housekeeping + tests + "<h2>Changes added in this request / pending facts</h2><ul>" + notes + "</ul>"
@@ -377,7 +449,8 @@ def collect(coordinator, hours=6, until=None):
     return {"since": since.isoformat(), "until": until.isoformat(), "state": coordinator.status()["state"],
             "sessions": coordinator.store.used(), "limit": coordinator.config.limit, "jobs": jobs, "commits": commits,
             "notes": notes, "internal_review_count": internal_review_count,
-            "demo_s3_directions": coordinator.reporter.direction_reports.latest()}
+            "demo_s3_directions": coordinator.reporter.direction_reports.latest(),
+            "live_s3_directions": coordinator.reporter.live_direction_reports.latest()}
 
 
 class Reporter:
@@ -395,6 +468,7 @@ class Reporter:
         from monitoring.direction_schedule import DirectionReports
         self.market_validation = MarketValidation(coordinator)
         self.direction_reports = DirectionReports(coordinator)
+        self.live_direction_reports = DirectionReports(coordinator, "live")
 
     def incident_telegram_enabled(self):
         return self.env.get("ENGINEERING_INCIDENT_TELEGRAM_ENABLED", "1") == "1"
@@ -597,7 +671,8 @@ class Reporter:
         # independent observer and must never inherit this network latency.
         threading.Thread(target=self.incident_delivery_loop, daemon=True).start()
         threading.Thread(target=self.market_validation.run, daemon=True).start()
-        threading.Thread(target=self.direction_reports.run, name="demo-direction-reports", daemon=True).start()
+        threading.Thread(target=self.direction_reports.run, args=(self.live_direction_reports,),
+                         name="direction-reports", daemon=True).start()
         # Private read-only diagnostics explain retained failed proposals without
         # paying for another model attempt or exposing a public detail endpoint.
         for job in reversed(self.store.jobs(("failed",))[-10:]):

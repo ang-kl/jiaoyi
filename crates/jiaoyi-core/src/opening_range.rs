@@ -113,6 +113,7 @@ pub struct OpeningRange {
     high: i64,
     low: i64,
     crosses: Option<(Breakout, Breakout)>,
+    crossed_side: Option<Dir>,
     pub finished: bool,
 }
 
@@ -127,8 +128,30 @@ impl OpeningRange {
             low: i64::MAX,
             high: 0,
             crosses: None,
+            crossed_side: None,
             finished: false,
         }
+    }
+
+    pub fn crossed_side(&self) -> Option<Dir> {
+        self.crossed_side
+    }
+
+    /// Report the observed stage without advancing the detector.
+    pub fn observed_stage(&self) -> &'static str {
+        if self.finished {
+            "finished"
+        } else if self.crosses.is_some() {
+            "watching_cross"
+        } else if self.previous.is_some() {
+            "building_range"
+        } else {
+            "awaiting_quote"
+        }
+    }
+
+    pub fn last_observed_ms(&self) -> Option<i64> {
+        self.previous.map(Quote::at)
     }
 
     pub fn expires_ms(&self) -> i64 {
@@ -213,6 +236,7 @@ impl OpeningRange {
             _ => return None,
         };
         self.finished = true;
+        self.crossed_side = Some(side);
         Some(breakout_setup(
             side,
             self.low,

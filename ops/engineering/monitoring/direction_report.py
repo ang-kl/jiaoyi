@@ -1,8 +1,9 @@
-"""Count observed daily Demo S3 receipts. No trading code or broker calls."""
+"""Count observed daily S3 receipts. No trading code or broker calls."""
 from collections import Counter, defaultdict
 from datetime import timedelta
 from math import isfinite
 
+from .breakout_report import ORB_SYMBOLS, opening_range_report, realized_report
 from .direction_source import ACCOUNT_ID
 from .projection import CORE_SYMBOLS, instant, obj
 
@@ -293,13 +294,24 @@ def _symbol(rows, orders, start, end, decisions_complete, orders_complete):
     return result
 
 
-def summarize_direction_evidence(evidence):
+def _readiness(sample, start, end):
+    sample = obj(sample)
+    at = instant(sample.get("sampled_at"))
+    if at is None or not start <= at < end:
+        return None
+    fields = ("state", "fresh", "bid_age_ms", "ask_age_ms", "observed_minute_bars", "last_valid_evaluation_ms", "session_open")
+    return {"sampled_at": at.isoformat(), "symbols": {
+        symbol: {field: obj(values).get(field) for field in fields}
+        for symbol, values in obj(sample.get("symbols")).items() if symbol in ORB_SYMBOLS}}
+
+
+def summarize_direction_evidence(evidence, account=ACCOUNT_ID):
     """Return only aggregate output; count stages in a half-open SGT report day."""
     evidence = obj(evidence)
     start = instant(evidence.get("window_start"))
     end = instant(evidence.get("window_end"))
     usable = (start is not None and end is not None and start < end
-              and evidence.get("account_id") == ACCOUNT_ID and evidence.get("status") in ("ok", "partial"))
+              and evidence.get("account_id") == account and evidence.get("status") in ("ok", "partial"))
     decisions_ok = usable and evidence.get("decisions_complete") is True and isinstance(evidence.get("decisions"), list)
     orders_ok = usable and evidence.get("orders_complete") is True and isinstance(evidence.get("orders"), list)
     status = "available" if decisions_ok and orders_ok else "partial" if decisions_ok or orders_ok else "unavailable"
@@ -307,7 +319,7 @@ def summarize_direction_evidence(evidence):
     for target, name, complete in ((decisions, "decisions", decisions_ok), (orders, "orders", orders_ok)):
         if complete:
             for row in evidence[name]:
-                if isinstance(row, dict) and row.get("symbol") in CORE_SYMBOLS:
+                if isinstance(row, dict) and row.get("symbol") in (*CORE_SYMBOLS, *ORB_SYMBOLS):
                     target[row["symbol"]].append(row)
     return {
         "status": status,
@@ -322,5 +334,10 @@ def summarize_direction_evidence(evidence):
             "admission": "One status per in-day consumption receipt. Outcomes with no matching same-day consumption are separate and may carry in from an earlier day.",
             "blocks": "Pre-signal block counts are distinct diagnostic receipts. The producer suppresses unchanged reasons, so the number of missed trades is unknown.",
         },
-        "symbols": {s: _symbol(decisions[s], orders[s], start, end, decisions_ok, orders_ok) for s in CORE_SYMBOLS},
+        "symbols": {s: _symbol([r for r in decisions[s] if r.get("kind") not in ("opening_range_crossing", "opening_range_decision")],
+                               [r for r in orders[s] if not (r.get("entry_key") or "").startswith("s3:orb1:")],
+                               start, end, decisions_ok, orders_ok) for s in CORE_SYMBOLS},
+        "readiness": _readiness(evidence.get("readiness"), start, end) if usable else None,
+        "opening_range": opening_range_report(decisions, orders, start, end, decisions_ok, orders_ok),
+        "realized": realized_report(evidence.get("closes"), evidence.get("history_complete") is True) if usable else None,
     }

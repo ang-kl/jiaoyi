@@ -438,6 +438,7 @@ impl Trader<'_, '_> {
                     Some(ask),
                     plan.sized.volume,
                     &sent,
+                    None,
                 )
                 .await?;
                 if matches!(&sent.outcome,Outcome::Rejected{code:Some(code),..} if code=="NOT_ENOUGH_MONEY")

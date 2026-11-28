@@ -2,7 +2,7 @@
 //! ledger. Its key and policy fingerprint keep its fills out of pullback samples.
 mod feed;
 use super::*;
-pub(super) use feed::{feed_symbols, run_feed, Detector, FeedEvent, FeedSymbols};
+pub(super) use feed::{feed_symbols, run_feed, Detector, Evidence, FeedEvent, FeedSymbols};
 use jiaoyi_core::opening_range::{self as orb, OpeningRange, Quote, RangeLength, Setup};
 
 pub(super) const SYMBOLS: [&str; 8] = [
@@ -135,13 +135,21 @@ impl Trader<'_, '_> {
             name,
             session,
             signal,
+            received,
+            trigger_at,
+            detected,
+            side,
             revision: source_revision,
         } = event;
         let (setup, quote, deadline) = match signal {
             Ok(s) => s,
             Err(reason) => {
                 return self
-                    .orb_note(&name, reason, json!({"session_open":session.open}))
+                    .orb_note(
+                        &name,
+                        reason,
+                        json!({"session_open":session.open,"trigger_at":trigger_at,"side":side,"stage":"detector"}),
+                    )
                     .await
             }
         };
@@ -156,7 +164,7 @@ impl Trader<'_, '_> {
                 .orb_note(
                     &name,
                     "symbol_metadata_changed",
-                    json!({"session_open":session.open}),
+                    json!({"setup":setup,"trigger_at":trigger_at,"stage":"admission"}),
                 )
                 .await;
         };
@@ -179,19 +187,37 @@ impl Trader<'_, '_> {
             gate::orb::timed(
                 self.account_id(),
                 &name,
+                detected,
+                received,
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
-                Box::pin(self.send_opening_range(sym, setup, now, deadline, revision)),
+                Box::pin(self.send_opening_range(
+                    sym,
+                    setup,
+                    now,
+                    deadline,
+                    revision,
+                    received.is_some(),
+                )),
             )
             .await?
         };
         match result {
             Ok(outcome) => {
-                self.orb_note(&name, "sent", json!({"setup":setup,"outcome":outcome}))
-                    .await
+                self.orb_note(
+                    &name,
+                    "sent",
+                    json!({"setup":setup,"trigger_at":trigger_at,"outcome":outcome}),
+                )
+                .await
             }
             Err(why) => {
                 self.breakout_activity.admission_refusals += 1;
-                self.orb_note(&name, &why, json!({"setup":setup})).await
+                self.orb_note(
+                    &name,
+                    &why,
+                    json!({"setup":setup,"trigger_at":trigger_at,"stage":"admission"}),
+                )
+                .await
             }
         }
     }
@@ -203,6 +229,7 @@ impl Trader<'_, '_> {
         now: DateTime<Utc>,
         deadline: tokio::time::Instant,
         revision: u64,
+        reader_clock: bool,
     ) -> anyhow::Result<Result<Outcome, String>> {
         let account = self.account_id();
         let id = sym.id;
@@ -411,6 +438,16 @@ impl Trader<'_, '_> {
         self.breakout_activity.rejected +=
             u64::from(matches!(&sent.outcome, Outcome::Rejected { .. }));
         tracing::info!(account,symbol=%sym.name,broker_response=received,filled,side=?side,"fast breakout submission");
+        let deal = gate::orb::deal_execution(&sent);
+        let fill_price = deal.map(|(price, _)| price);
+        let timing = json!({
+            "origin": if reader_clock { "quote_receipt" } else { "detection" },
+            "offsets_ms": gate::orb::offsets(),
+            "arrival_price": entry, "fill_price": fill_price, "broker_first_fill_unix_ms": deal.and_then(|(_, at)| at),
+            "adverse_slippage_bps": crate::fills::slippage(side, fill_price, Some(entry)).map(|s| s * 10000. / entry),
+            "prepared": warm.is_some(),
+        });
+        tracing::info!(account, symbol=%sym.name, side=side.as_str(), entry_key=%key, %timing, "ORB execution timing");
         self.record_fill(
             &ledger,
             &key,
@@ -423,6 +460,7 @@ impl Trader<'_, '_> {
             sym.ask,
             sized.volume,
             &sent,
+            Some(timing),
         )
         .await?;
         if matches!(&sent.outcome, Outcome::Rejected{code:Some(c),..} if c=="NOT_ENOUGH_MONEY") {

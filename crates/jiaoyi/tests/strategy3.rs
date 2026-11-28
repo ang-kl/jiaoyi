@@ -4004,6 +4004,7 @@ async fn correlated_local_close_is_not_double_counted_as_broker_exit(pool: PgPoo
         .await
         .unwrap();
         let message = jiaoyi_ctrader::ReceivedExecution {
+            received_instant: None,
             client_msg_id: wire.0,
             payload_type: wire.1 as u32,
             payload: wire.2,
@@ -4149,6 +4150,7 @@ async fn history_recovery_preserves_held_positions_and_excludes_local_fills(pool
         .await
         .unwrap();
         let message = jiaoyi_ctrader::ReceivedExecution {
+            received_instant: None,
             client_msg_id: wire.0,
             payload_type: wire.1 as u32,
             payload: wire.2,
