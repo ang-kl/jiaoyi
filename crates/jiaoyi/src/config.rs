@@ -36,7 +36,7 @@ pub const CRYPTO_DISABLED: &str = "CRYPTO_4H_DISABLED_ARM_B";
 pub const LIVE_PAUSED: &str = "LIVE_EXECUTION_PAUSED_PRE_QUALIFICATION";
 
 /// Operator switches for opening new exposure. Read once per strategy session.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct EntryPolicy {
     /// Opt-in for Strategy 3 crypto entries on Live.
     pub crypto_4h: bool,
@@ -45,6 +45,13 @@ pub struct EntryPolicy {
     pub opening_range_account: Option<i64>,
     pub demo_opening_range_account: Option<i64>,
     pub rolling_crypto_breakouts: bool,
+    pub live_rolling_crypto_breakouts: bool,
+}
+
+impl Default for EntryPolicy {
+    fn default() -> Self {
+        Self::from_values(None, None)
+    }
 }
 
 impl EntryPolicy {
@@ -60,11 +67,14 @@ impl EntryPolicy {
         let demo = std::env::var_os("JIAOYI_DEMO_OPENING_RANGE_ACCOUNT_ID");
         policy.demo_opening_range_account =
             Self::select_opening_range_account(&plan, Environment::Demo, demo.as_deref());
-        policy.rolling_crypto_breakouts = std::env::var_os("JIAOYI_FAST_CRYPTO_BREAKOUT")
-            .is_none_or(|v| {
+        let default_on = |key| {
+            std::env::var_os(key).is_none_or(|v| {
                 v.to_str()
                     .is_some_and(|s| s.trim().eq_ignore_ascii_case("true"))
-            });
+            })
+        };
+        policy.rolling_crypto_breakouts = default_on("JIAOYI_FAST_CRYPTO_BREAKOUT");
+        policy.live_rolling_crypto_breakouts = default_on("JIAOYI_LIVE_FAST_CRYPTO_BREAKOUT");
         policy
     }
 
@@ -96,6 +106,7 @@ impl EntryPolicy {
             opening_range_account: None,
             demo_opening_range_account: None,
             rolling_crypto_breakouts: false,
+            live_rolling_crypto_breakouts: true,
         }
     }
 
@@ -108,6 +119,12 @@ impl EntryPolicy {
     pub(crate) fn fast_breakouts(self, env: Environment, account: i64) -> bool {
         self.opening_range(env, account)
             || (env == Environment::Demo && self.demo_opening_range_account == Some(account))
+    }
+
+    pub(crate) fn rolling_crypto_enabled(self, env: Environment, account: i64) -> bool {
+        self.fast_breakouts(env, account)
+            && self.rolling_crypto_breakouts
+            && (env != Environment::Live || self.live_rolling_crypto_breakouts)
     }
 
     pub(crate) fn live_refusal(self, env: Environment) -> Option<&'static str> {
@@ -282,6 +299,24 @@ mod entry_policy_tests {
                 "{selector}"
             );
         }
+    }
+
+    #[test]
+    fn live_crypto_override_only_applies_to_selected_live_crypto() {
+        let mut p = EntryPolicy {
+            opening_range_account: Some(43002148),
+            demo_opening_range_account: Some(46130058),
+            rolling_crypto_breakouts: true,
+            ..EntryPolicy::from_values(None, Some("true"))
+        };
+        assert!(p.rolling_crypto_enabled(Environment::Live, 43002148));
+        p.live_rolling_crypto_breakouts = false;
+        assert!(p.fast_breakouts(Environment::Live, 43002148));
+        assert!(!p.rolling_crypto_enabled(Environment::Live, 43002148));
+        assert!(p.rolling_crypto_enabled(Environment::Demo, 46130058));
+        assert!(!p.rolling_crypto_enabled(Environment::Demo, 43002148));
+        p.rolling_crypto_breakouts = false;
+        assert!(!p.rolling_crypto_enabled(Environment::Demo, 46130058));
     }
 
     #[test]

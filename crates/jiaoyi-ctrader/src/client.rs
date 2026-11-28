@@ -319,6 +319,9 @@ impl TransportWriter {
         // A cancelled waiter has written no bytes and must not invalidate the
         // other operation holding the stream. Arm only after taking the lock.
         let lock_deadline = guard.map_or(deadline, |g| deadline.min(g.expires));
+        if guard.is_some() {
+            crate::trading::orb::stage("writer_wait_started");
+        }
         let mut stream = tokio::time::timeout_at(lock_deadline, self.stream.lock())
             .await
             .map_err(|_| match guard {
@@ -340,6 +343,9 @@ impl TransportWriter {
             })?;
         if let Some(reason) = self.closed.lock().unwrap().clone() {
             return Err(ClientError::Disconnected(reason));
+        }
+        if guard.is_some() {
+            crate::trading::orb::stage("writer_acquired");
         }
         // This check follows the writer-lock wait and precedes the first
         // possible byte. A refusal here cannot invalidate the shared stream.

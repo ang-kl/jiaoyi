@@ -1369,8 +1369,10 @@ pub struct Trader<'a, 'c> {
     fast_observations: Option<fast_observations::Worker>,
     breakout_entry_bps: std::collections::BTreeMap<(String, &'static str), f64>,
     breakout_activity: opening_range::Activity,
-    rolling_breakouts: HashMap<i64, fast_observations::Rolling>,
-    opening_ranges: HashMap<i64, jiaoyi_core::opening_range::OpeningRange>,
+    orb_detector: opening_range::Detector,
+    orb_events: Option<tokio::sync::mpsc::Receiver<opening_range::FeedEvent>>,
+    orb_prepared: Option<tokio::sync::watch::Receiver<Option<Arc<gate::orb::PreparedOrb>>>>,
+    orb_symbols: Option<tokio::sync::watch::Sender<opening_range::FeedSymbols>>,
     breakout_shadow: Option<crate::breakout_shadow::Observer>,
     human_locks: std::collections::HashSet<i64>,
     other_program_symbols: std::collections::HashSet<i64>,
@@ -1631,7 +1633,9 @@ impl<'a, 'c> Trader<'a, 'c> {
         let revision = self.session.connection().entry_revision(self.account_id());
         let session = self.session;
         // Preserve registered exits while waiting for the fresh broker book.
-        let book = self.protect_while_reading(session.reconcile()).await??;
+        let book = self
+            .protect_while_reading(session.reconcile(), false)
+            .await??;
         self.apply_human_book(&book, revision, now).await
     }
 
@@ -1744,8 +1748,10 @@ impl<'a, 'c> Trader<'a, 'c> {
             entry_policy,
             fast_cache: Default::default(),
             fast_observations: None,
-            opening_ranges: HashMap::new(),
-            rolling_breakouts: HashMap::new(),
+            orb_detector: Default::default(),
+            orb_events: None,
+            orb_prepared: None,
+            orb_symbols: None,
             breakout_activity: Default::default(),
             breakout_entry_bps: Default::default(),
             breakout_shadow: None,
@@ -1823,6 +1829,7 @@ impl<'a, 'c> Trader<'a, 'c> {
     async fn protect_while_reading<F: std::future::Future>(
         &mut self,
         read: F,
+        service_orb: bool,
     ) -> anyhow::Result<F::Output> {
         if !self.protect_during_reads {
             return Ok(read.await);
@@ -1852,6 +1859,9 @@ impl<'a, 'c> Trader<'a, 'c> {
             tokio::select! {
                 _ = stop.wait() => anyhow::bail!("shutdown during historical preparation"),
                 _ = recovered.notified() => self.reconcile(Utc::now()).await?,
+                event = opening_range::next_event(&mut self.orb_events), if service_orb => {
+                    Box::pin(self.handle_orb_event(event?)).await?;
+                },
                 result = &mut read => { progress.complete(); return Ok(result); },
                 _ = exits.tick() => self.check_exits(Utc::now()+self.event_offset).await?,
                 _ = clock.tick() => self.session_end(Utc::now()+self.event_offset).await?,
@@ -1927,32 +1937,20 @@ impl<'a, 'c> Trader<'a, 'c> {
     }
 
     async fn read_commission(&mut self) {
-        self.commission =
-            match jiaoyi_store::research::commission_per_unit(self.pool, self.account_id()).await {
-                Ok(samples) => costs::commission_book(&samples),
-                Err(e) => Err(format!("deals unreadable: {e}")),
-            };
-        if self
-            .entry_policy
-            .fast_breakouts(self.env, self.account_id())
-        {
-            match tokio::time::timeout(
-                Duration::from_millis(500),
-                ts::breakout_entry_reserves(self.pool, self.account_id()),
-            )
-            .await
-            {
-                Ok(Ok(profiles)) => self.breakout_entry_bps = profiles,
-                _ => {
-                    self.breakout_entry_bps.clear();
-                    tracing::warn!(
-                        account = self.account_id(),
-                        "breakout cost samples unavailable; using fallback"
-                    );
-                }
-            }
-        }
-        self.commission_read = Some(std::time::Instant::now());
+        let snapshot = opening_range::read_costs(
+            self.pool,
+            self.account_id(),
+            self.entry_policy
+                .fast_breakouts(self.env, self.account_id()),
+        )
+        .await;
+        self.apply_costs(snapshot);
+    }
+
+    fn apply_costs(&mut self, snapshot: opening_range::Costs) {
+        self.commission = snapshot.commission;
+        self.breakout_entry_bps = snapshot.reserves;
+        self.commission_read = Some(snapshot.at);
     }
 
     fn mids(&self) -> HashMap<String, f64> {
@@ -2016,6 +2014,9 @@ impl<'a, 'c> Trader<'a, 'c> {
         }
         if self.deposit.is_none() {
             self.deposit = fresh.deposit;
+        }
+        if let Some(tx) = &self.orb_symbols {
+            tx.send_replace(opening_range::feed_symbols(&self.syms));
         }
         if let Some(worker) = &self.fast_observations {
             worker.update(&self.syms);
@@ -2514,7 +2515,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             now,
             table,
         );
-        let day = self.protect_while_reading(read).await?;
+        let day = self.protect_while_reading(read, true).await?;
         let name = self.syms[&symbol_id].name.clone();
         match &day {
             Ok(d) => {
@@ -2810,7 +2811,9 @@ impl<'a, 'c> Trader<'a, 'c> {
             .entry_policy
             .fast_breakouts(self.env, self.account_id())
         {
-            self.observe_opening_range(symbol_id, now).await?;
+            if self.orb_symbols.is_none() {
+                self.observe_opening_range(symbol_id, now).await?;
+            }
             // The additional model may have just acquired or reserved this symbol.
             if self.own.values().any(|p| p.symbol_id == symbol_id)
                 || self.pending.iter().any(|p| p.symbol_id == symbol_id)
@@ -3596,7 +3599,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             now,
             prepared,
         );
-        let source = self.protect_while_reading(read).await?;
+        let source = self.protect_while_reading(read, false).await?;
         self.syms.get_mut(&id).unwrap().pullback_source_day = source.ok();
         Ok(())
     }
@@ -4925,6 +4928,46 @@ pub async fn run_session_with_policy(
             shutdown.clone(),
         ));
     }
+    let enabled = entry_policy.fast_breakouts(env, account_id);
+    let crypto = entry_policy.rolling_crypto_enabled(env, account_id);
+    let (orb_symbols, orb_metadata) =
+        tokio::sync::watch::channel(opening_range::feed_symbols(&t.syms));
+    let (orb_tx, orb_events) = tokio::sync::mpsc::channel(64);
+    let (account_tx, account_rx) = tokio::sync::watch::channel(None);
+    let orb_warm = opening_range::warm_account(
+        pool,
+        session,
+        orb_metadata.clone(),
+        account_tx,
+        crypto,
+        offset,
+    );
+    tokio::pin!(orb_warm);
+    t.attach_orb_preparation(account_rx);
+    let (cost_tx, mut cost_rx) = tokio::sync::mpsc::channel(1);
+    let cost_warm = async {
+        loop {
+            tokio::time::sleep(COMMISSION_REFRESH / 2).await;
+            let refreshed = opening_range::read_costs(pool, account_id, true).await;
+            if cost_tx.send(refreshed).await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::pin!(cost_warm);
+    let orb_reader = opening_range::run_feed(
+        || conn.entry_revision(account_id),
+        conn.spot_events(),
+        account_id,
+        orb_metadata,
+        orb_tx,
+        crypto,
+        offset,
+        Utc::now,
+    );
+    tokio::pin!(orb_reader);
+    t.orb_symbols = Some(orb_symbols);
+    t.orb_events = enabled.then_some(orb_events);
     session.subscribe_spots(&ids).await?;
     let mut fast_symbols: Vec<_> = t
         .syms
@@ -4937,8 +4980,8 @@ pub async fn run_session_with_policy(
         account = account_id,
         opening_range_enabled = entry_policy.fast_breakouts(env, account_id),
         fast_symbols_with_broker_limits = ?fast_symbols,
-        rolling_crypto_enabled = entry_policy.rolling_crypto_breakouts && entry_policy.fast_breakouts(env, account_id),
-        fast_execution_revision = 18622,
+        rolling_crypto_enabled = crypto,
+        fast_execution_revision = 18629,
         fast_observation_policy = "asia_cash_and_rolling_crypto_18621",
         "opening range session policy"
     );
@@ -4985,6 +5028,10 @@ pub async fn run_session_with_policy(
     let mut management = Box::pin(async {
         loop {
             tokio::select! {
+                Some(cost)=cost_rx.recv(), if enabled => t.apply_costs(cost),
+                event=opening_range::next_event(&mut t.orb_events), if enabled => {
+                    t.handle_orb_event(event?).await?;
+                },
                 changed=fast_rx.changed()=>{
                     if changed.is_err(){anyhow::bail!("entry preparation channel closed");}
                     t.fast_cache=fast_rx.borrow_and_update().clone();
@@ -5011,7 +5058,6 @@ pub async fn run_session_with_policy(
                     specs_tx.send_replace(preopen::specs(pool, account_id, &t.syms, t.deposit.is_some()).await?);
                 },
                 _ = clock.tick() => {
-                    t.expire_opening_ranges(Utc::now()+offset).await?;
                     let book_current = t.book_is_current();
                     t.sample_shadow_reservations(book_current);
                     if !book_current {
@@ -5057,7 +5103,6 @@ pub async fn run_session_with_policy(
                         warm_tx.send_replace(t.warm_requests(Utc::now()+offset));
                     }
                     Err(RecvError::Lagged(n)) => {
-                        t.opening_range_feed_gap().await?;
                         crate::fast_monitor::actor_quote_lagged(live, account_id, n);
                     },
                     Err(RecvError::Closed) => anyhow::bail!("the connection closed"),
@@ -5069,6 +5114,9 @@ pub async fn run_session_with_policy(
     // database or an execution receipt. Only the actor owns trading state.
     tokio::select! {
         result=&mut management=>result,
+        result=&mut orb_reader, if enabled => result,
+        result=&mut orb_warm, if enabled => result,
+        _=&mut cost_warm, if enabled => Ok(()),
         result=&mut preparation=>result,
         result=&mut fast_preparation=>result,
         result=&mut fx_preparation=>result,
