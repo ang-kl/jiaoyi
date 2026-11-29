@@ -54,6 +54,20 @@ async fn opening_range_live_protected_manual_silver_gold_fill_and_time_exit(pool
         let row: (String,String,i64) = sqlx::query_as("SELECT o.entry_key,o.prereg_hash,i.relative_stop FROM strategy3_orders o JOIN trading_intents i USING(entry_key) WHERE o.kind='open'")
             .fetch_one(&pool).await.unwrap();
         assert!(row.0.starts_with("s3:orb1:"));
+        let timing: serde_json::Value = sqlx::query_scalar("SELECT detail->'execution_timing' FROM strategy3_fills WHERE kind='open' AND entry_key=$1")
+            .bind(&row.0).fetch_one(&pool).await.unwrap();
+        assert_eq!(timing["origin"], "detection");
+        assert_eq!(timing["arrival_price"], 60_461.0);
+        let offsets = &timing["offsets_ms"];
+        for stage in [
+            "detected",
+            "actor_admission",
+            "frame_written",
+            "first_broker_response",
+            "first_positive_fill",
+        ] {
+            assert!(offsets[stage].is_u64(), "{stage}: {timing}");
+        }
         assert_ne!(row.1, strategy3::prereg_hash());
         assert!(row.2 > 0);
         let order = orders(&log).remove(0);

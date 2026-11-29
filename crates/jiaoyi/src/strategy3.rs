@@ -3094,6 +3094,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                     ask,
                     o.volume,
                     &sent,
+                    None,
                 )
                 .await?;
                 self.d
@@ -3282,6 +3283,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                     ask,
                     volume,
                     &sent,
+                    None,
                 )
                 .await?;
                 self.d
@@ -3330,6 +3332,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         ask: Option<f64>,
         volume: i64,
         sent: &gate::Sent,
+        timing: Option<Value>,
     ) -> anyhow::Result<()> {
         let sent_at = ledger.recorded_at.lock().unwrap().unwrap_or_else(Utc::now);
         // The order's deals, summed up by the rule both strategies share: the
@@ -3347,6 +3350,15 @@ impl<'a, 'c> Trader<'a, 'c> {
             crate::fills::exit_side(side)
         };
         let slippage = crate::fills::slippage(trade_side, price, decision_price);
+        let mut detail = json!({"outcome": sent.outcome, "client_msg_id": sent.client_msg_id,
+            "production_policy":ledger.order.detail["production_policy"],
+            "decision_quote":{"bid":bid,"ask":ask,"mid":bid.zip(ask).map(|(b,a)|(b+a)/2.0),
+            "at":ledger.order.decided_at,"at_ms":ledger.order.decided_at.timestamp_millis()},
+            "sent_at_ms":sent_at.timestamp_millis(),"fill_at_ms":answered_at.map(|a|a.timestamp_millis()),
+            "dispatch_quote_source":"trading_events.ENTRY_VALIDATED_BEFORE_SEND keyed by entry_key; decision quote is not dispatch quote"});
+        if let Some(timing) = timing {
+            detail["execution_timing"] = timing;
+        }
         s3s::record_fill(
             self.pool,
             &s3s::FillRow {
@@ -3370,12 +3382,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                     _ => None,
                 },
                 volume: vol,
-                detail: json!({"outcome": sent.outcome, "client_msg_id": sent.client_msg_id,
-                    "production_policy":ledger.order.detail["production_policy"],
-                    "decision_quote":{"bid":bid,"ask":ask,"mid":bid.zip(ask).map(|(b,a)|(b+a)/2.0),
-                    "at":ledger.order.decided_at,"at_ms":ledger.order.decided_at.timestamp_millis()},
-                    "sent_at_ms":sent_at.timestamp_millis(),"fill_at_ms":answered_at.map(|a|a.timestamp_millis()),
-                    "dispatch_quote_source":"trading_events.ENTRY_VALIDATED_BEFORE_SEND keyed by entry_key; decision quote is not dispatch quote"}),
+                detail,
             },
         )
         .await?;
@@ -4359,6 +4366,7 @@ impl<'a, 'c> Trader<'a, 'c> {
                     sym.ask,
                     sized.volume,
                     &sent,
+                    None,
                 )
                 .await?;
                 // Any fill, whatever the last answer (several deals, or part
@@ -4955,12 +4963,16 @@ pub async fn run_session_with_policy(
         }
     };
     tokio::pin!(cost_warm);
+    let (evidence_tx, evidence_rx) = tokio::sync::mpsc::channel(64);
+    let evidence_writer = opening_range::Evidence::persist(pool, account_id, evidence_rx);
+    tokio::pin!(evidence_writer);
     let orb_reader = opening_range::run_feed(
         || conn.entry_revision(account_id),
         conn.spot_events(),
         account_id,
         orb_metadata,
         orb_tx,
+        evidence_tx,
         crypto,
         offset,
         Utc::now,
@@ -5115,6 +5127,7 @@ pub async fn run_session_with_policy(
     tokio::select! {
         result=&mut management=>result,
         result=&mut orb_reader, if enabled => result,
+        _=&mut evidence_writer, if enabled => Ok(()),
         result=&mut orb_warm, if enabled => result,
         _=&mut cost_warm, if enabled => Ok(()),
         result=&mut preparation=>result,

@@ -17,8 +17,44 @@ pub(in crate::strategy3) struct FeedEvent {
     pub(super) id: i64,
     pub(super) name: String,
     pub(super) session: Session,
+    pub(super) received: Option<Instant>,
+    pub(super) trigger_at: Option<DateTime<Utc>>,
+    pub(super) detected: Instant,
+    pub(super) side: Option<Dir>,
     pub(super) revision: Option<u64>,
     pub(super) signal: Result<(Setup, Quote, Instant), &'static str>,
+}
+
+/// Bounded diagnostics have their own writer. A full diagnostics channel must
+/// never hold up a quote or an admission.
+pub(in crate::strategy3) struct Evidence {
+    at: DateTime<Utc>,
+    symbol: Option<String>,
+    kind: &'static str,
+    detail: Value,
+}
+
+impl Evidence {
+    fn publish(self, tx: &mpsc::Sender<Self>, account: i64) {
+        if tx.try_send(self).is_err() {
+            tracing::warn!(account, "opening range evidence channel unavailable");
+        }
+    }
+
+    pub(in crate::strategy3) async fn persist(
+        pool: &PgPool,
+        account: i64,
+        mut rx: mpsc::Receiver<Self>,
+    ) {
+        while let Some(sample) = rx.recv().await {
+            // Use observation time so a delayed insert cannot move a crossing to the next SGT day.
+            if let Err(error) = sqlx::query("INSERT INTO trading_decisions (account_id,symbol,kind,reason,at,detail) VALUES ($1,$2,$3,'observed',$4,$5)")
+                .bind(account).bind(sample.symbol).bind(sample.kind).bind(sample.at).bind(sample.detail)
+                .execute(pool).await {
+                tracing::warn!(account, kind=sample.kind, %error, "opening range evidence write failed");
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -28,6 +64,58 @@ pub(in crate::strategy3) struct Detector {
 }
 
 impl Detector {
+    fn readiness(
+        &self,
+        now: DateTime<Utc>,
+        symbols: &FeedSymbols,
+        quotes: &HashMap<i64, Quote>,
+        crypto: bool,
+    ) -> Value {
+        let mut markets = serde_json::Map::new();
+        for (id, (name, _, _)) in symbols {
+            let quote = quotes.get(id);
+            let now_ms = now.timestamp_millis();
+            let mut sample = json!({"fresh": quote.is_some_and(|q| q.valid(now_ms)),
+                "bid_age_ms": quote.filter(|q| q.bid>0).map(|q| now_ms-q.bid_ms),
+                "ask_age_ms": quote.filter(|q| q.ask>0).map(|q| now_ms-q.ask_ms)});
+            if matches!(name.as_str(), "BTCUSD" | "ETHUSD") {
+                let (bars, last, next) = self
+                    .rolling
+                    .get(id)
+                    .map(|r| r.progress())
+                    .unwrap_or_default();
+                sample["state"] = json!(if !crypto {
+                    "disabled"
+                } else if bars < 62 {
+                    "warming"
+                } else if now_ms / 60_000 < next {
+                    "cooldown"
+                } else {
+                    "awaiting_minute_boundary"
+                });
+                sample["observed_minute_bars"] = json!(bars);
+                sample["last_valid_evaluation_ms"] = json!(last);
+            } else {
+                let window = fast_observations::cash_window(name, now)
+                    .map(|(_, s)| s)
+                    .or_else(|| orb::window(name, now, RangeLength::Five));
+                let r = self
+                    .cash
+                    .get(id)
+                    .filter(|r| window.is_some_and(|s| s.open == r.session.open));
+                sample["session_open"] = json!(window.map(|s| s.open));
+                sample["state"] = json!(match (window, r) {
+                    (None, _) => "outside_session",
+                    (_, Some(r)) => r.observed_stage(),
+                    _ => "awaiting_quote",
+                });
+                sample["last_valid_evaluation_ms"] = json!(r.and_then(|r| r.last_observed_ms()));
+            }
+            markets.insert(name.clone(), sample);
+        }
+        json!({"sampled_at":now,"symbols":markets})
+    }
+
     pub(super) fn observe(
         &mut self,
         id: i64,
@@ -39,7 +127,7 @@ impl Detector {
     ) -> Option<FeedEvent> {
         let now = checked.timestamp_millis();
         let at = DateTime::from_timestamp_millis(q.at())?;
-        let (session, end, result) = if matches!(name, "BTCUSD" | "ETHUSD") {
+        let (session, end, side, result) = if matches!(name, "BTCUSD" | "ETHUSD") {
             if !crypto_enabled || !q.valid(now) {
                 return None;
             }
@@ -54,6 +142,7 @@ impl Detector {
             (
                 session,
                 q.at() + orb::MAX_AGE_MS,
+                Some(side),
                 orb::breakout_setup(side, low, high, q, digits, session),
             )
         } else {
@@ -70,7 +159,8 @@ impl Detector {
             if session.open > r.session.open {
                 *r = OpeningRange::new(session, RangeLength::Five)
             }
-            (session, r.expires_ms(), r.observe(now, q, digits)?)
+            let result = r.observe(now, q, digits)?;
+            (session, r.expires_ms(), r.crossed_side(), result)
         };
         let age_limit = q.bid_ms.min(q.ask_ms) + orb::MAX_AGE_MS;
         let remaining = (end.min(age_limit) - now).max(0) as u64;
@@ -78,6 +168,10 @@ impl Detector {
             id,
             name: name.to_owned(),
             session,
+            received: None,
+            trigger_at: side.map(|_| at),
+            detected: Instant::now(),
+            side,
             revision: None,
             signal: result.map(|s| (s, q, Instant::now() + Duration::from_millis(remaining))),
         })
@@ -96,6 +190,10 @@ impl Detector {
                         id,
                         name: name.clone(),
                         session: range.session,
+                        received: None,
+                        trigger_at: None,
+                        detected: Instant::now(),
+                        side: None,
                         revision: None,
                         signal: Err(if gap {
                             "quote_stream_lagged"
@@ -117,6 +215,7 @@ pub(in crate::strategy3) async fn run_feed(
     account: i64,
     symbols: watch::Receiver<FeedSymbols>,
     events: mpsc::Sender<FeedEvent>,
+    evidence: mpsc::Sender<Evidence>,
     crypto: bool,
     offset: chrono::Duration,
     wall_now: impl Fn() -> DateTime<Utc>,
@@ -125,8 +224,20 @@ pub(in crate::strategy3) async fn run_feed(
     let mut quotes = HashMap::<i64, Quote>::new();
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut sample = tokio::time::interval_at(
+        Instant::now() + Duration::from_secs(15),
+        Duration::from_secs(300),
+    );
+    sample.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        let item = tokio::select! { q=spots.recv()=>Some(q), _=expiry.tick()=>None };
+        let item = tokio::select! { q=spots.recv()=>Some(q), _=expiry.tick()=>None,
+            _=sample.tick()=>{
+                let at = wall_now()+offset;
+                Evidence {at,symbol:None,kind:"opening_range_readiness",
+                    detail:detector.readiness(at, &symbols.borrow(), &quotes, crypto)}.publish(&evidence, account);
+                continue;
+            }
+        };
         let now = wall_now() + offset;
         let decisions = match item {
             Some(Ok(receipt)) => {
@@ -161,6 +272,12 @@ pub(in crate::strategy3) async fn run_feed(
                 else {
                     continue;
                 };
+                if let (Some(side), Some(at)) = (event.side, event.trigger_at) {
+                    Evidence {at,symbol:Some(name.clone()),kind:"opening_range_crossing",
+                        detail:json!({"side":side,"session_open":event.session.open,"trigger_at":at,
+                                      "has_setup":event.signal.is_ok()})}.publish(&evidence, account);
+                }
+                event.received = Some(receipt.received_instant);
                 event.revision = Some(revision());
                 vec![event]
             }
@@ -186,6 +303,49 @@ mod tests {
     use jiaoyi_ctrader::{messages::ProtoOaSpotEvent, ReceivedSpot};
     use std::sync::atomic::{AtomicI64, Ordering};
 
+    #[test]
+    fn readiness_distinguishes_quote_freshness_and_rolling_evaluation() {
+        let now: DateTime<Utc> = "2026-11-05T14:30:00Z".parse().unwrap();
+        let symbols = HashMap::from([
+            (1, ("BTCUSD".to_owned(), 2, 1)),
+            (2, ("NAS100".to_owned(), 2, 1)),
+        ]);
+        let mut detector = Detector::default();
+        let mut quotes = HashMap::new();
+        assert_eq!(
+            detector.readiness(now, &symbols, &quotes, false)["symbols"]["BTCUSD"]["state"],
+            "disabled"
+        );
+        for second in (0..=62 * 60).step_by(5) {
+            let at = now + chrono::Duration::seconds(second);
+            let q = Quote {
+                bid: 100,
+                ask: 101,
+                bid_ms: at.timestamp_millis(),
+                ask_ms: at.timestamp_millis(),
+            };
+            detector.observe(1, "BTCUSD", 2, q, at, true);
+            quotes.insert(1, q);
+        }
+        let end = now + chrono::Duration::minutes(62);
+        let snapshot = detector.readiness(end, &symbols, &quotes, true);
+        let btc = &snapshot["symbols"]["BTCUSD"];
+        assert_eq!(btc["observed_minute_bars"], 62);
+        assert_eq!(btc["last_valid_evaluation_ms"], end.timestamp_millis());
+        assert_eq!(btc["fresh"], true);
+        assert_eq!(snapshot["symbols"]["NAS100"]["fresh"], false);
+        let after_gap = end + chrono::Duration::seconds(11);
+        let mut q = quotes[&1];
+        q.bid_ms = after_gap.timestamp_millis();
+        q.ask_ms = q.bid_ms;
+        detector.observe(1, "BTCUSD", 2, q, after_gap, true);
+        assert_eq!(
+            detector.readiness(after_gap, &symbols, &HashMap::from([(1, q)]), true)["symbols"]
+                ["BTCUSD"]["observed_minute_bars"],
+            1
+        );
+    }
+
     #[tokio::test]
     async fn independent_reader_freezes_range_while_actor_waits_and_preserves_real_gaps() {
         let open: DateTime<Utc> = "2026-11-05T14:30:00Z".parse().unwrap();
@@ -197,12 +357,14 @@ mod tests {
             (3, ("NAS100".to_owned(), 2, 1)),
         ]));
         let (sender, mut decisions) = mpsc::channel(8);
+        let (evidence, mut observations) = mpsc::channel(8);
         let reader = run_feed(
             || 7,
             reader,
             9,
             symbols,
             sender,
+            evidence,
             false,
             chrono::Duration::zero(),
             || DateTime::from_timestamp_millis(clock_ms.load(Ordering::SeqCst)).unwrap(),
@@ -228,6 +390,7 @@ mod tests {
                     };
                     spots
                         .send(ReceivedSpot {
+                            received_instant: tokio::time::Instant::now(),
                             received_at: at,
                             event: ProtoOaSpotEvent {
                                 ctid_trader_account_id: 9,
@@ -248,8 +411,13 @@ mod tests {
                 let event = decisions.recv().await.unwrap();
                 assert!(seen.insert(event.id, event).is_none());
             }
+            let crossing = observations.try_recv().unwrap();
+            assert_eq!(crossing.kind, "opening_range_crossing");
+            assert_eq!(crossing.symbol.as_deref(), Some("XAUUSD"));
+            assert_eq!(crossing.detail["side"], "buy");
             let positive = seen.remove(&1).unwrap();
             assert_eq!(positive.revision, Some(7));
+            assert!(positive.received.is_some_and(|t| t <= positive.detected));
             let (setup, quote, _) = positive.signal.unwrap();
             assert_eq!(setup.side, Dir::Buy);
             assert_eq!(

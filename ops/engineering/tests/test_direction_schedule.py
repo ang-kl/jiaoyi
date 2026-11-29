@@ -23,12 +23,12 @@ class DirectionScheduleTests(unittest.TestCase):
         self.coordinator = worker.Coordinator(self.config)
         self.schedule = self.coordinator.reporter.direction_reports
         self.now = dt.datetime(2026, 11, 25, 0, 5, tzinfo=ds.SGT)
-        self.source = patch.object(ds, "collect_demo_direction_evidence", side_effect=self._available).start()
+        self.source = patch.object(ds, "collect_direction_evidence", side_effect=self._available).start()
         self.addCleanup(patch.stopall)
 
     @staticmethod
-    def _available(env, start, end):
-        return {"status": "ok", "account_id": ACCOUNT_ID, "decisions_complete": True,
+    def _available(env, start, end, account):
+        return {"status": "ok", "account_id": account, "decisions_complete": True,
                 "orders_complete": True, "decisions": [], "orders": [], "private_raw": "broker-secret",
                 "window_start": start.isoformat(), "window_end": end.isoformat()}
 
@@ -41,7 +41,8 @@ class DirectionScheduleTests(unittest.TestCase):
         self.assertEqual(report["report"]["status"], "available")
         self.assertEqual(report["window_start"], "2026-11-23T16:00:00+00:00")
         self.assertEqual(report["window_end_exclusive"], "2026-11-24T16:00:00+00:00")
-        _, start, end = self.source.call_args.args
+        _, start, end, account = self.source.call_args.args
+        self.assertEqual(account, ACCOUNT_ID)
         self.assertEqual((start.isoformat(), end.isoformat()),
                          (report["window_start"], report["window_end_exclusive"]))
         self.assertNotIn("broker-secret", json.dumps(report))
@@ -54,6 +55,15 @@ class DirectionScheduleTests(unittest.TestCase):
         self.assertEqual(self.source.call_count, 4)
         self.assertEqual(restarted.reporter.direction_reports.latest()["date_sgt"], "2026-11-26")
         self.assertEqual(restarted.reporter.direction_reports.latest(dt.date(2026, 11, 25))["source_status"], "ok")
+
+    def test_live_day_is_claimed_and_persisted_independently(self):
+        self.schedule.tick(self.now)
+        live = self.coordinator.reporter.live_direction_reports
+        self.assertIsNone(live.latest())
+        live.tick(self.now)
+        self.assertEqual(self.source.call_args.args[-1], 43002148)
+        self.assertEqual(live.latest()["account"], "live")
+        self.assertEqual(self.schedule.latest()["account"], "demo")
 
     def test_unavailable_is_saved_and_retried_once_after_restart(self):
         self.source.side_effect = RuntimeError("broker-secret")
@@ -119,6 +129,7 @@ class DirectionScheduleTests(unittest.TestCase):
             mocks.enter_context(patch.object(self.coordinator, "discover_models"))
             for sibling in ("activity_loop", "stop_loss_loop", "incident_loop"):
                 mocks.enter_context(patch.object(self.coordinator, sibling))
+            mocks.enter_context(patch.object(self.coordinator.reporter.live_direction_reports, "tick"))
             mocks.enter_context(patch.object(self.schedule, "tick", side_effect=capture))
             self.coordinator.serve()
         self.assertEqual(self.schedule.latest()["source_status"], "ok")

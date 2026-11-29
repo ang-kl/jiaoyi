@@ -61,11 +61,16 @@ pub(super) struct Rolling {
     bars: VecDeque<Bar>,
     last: Option<i64>,
     rearm_at: i64,
+    last_evaluation_ms: Option<i64>,
 }
 
 // Midpoint bars use twice the midpoint in integer units. Require contiguous
 // quote coverage, including the first boundary following a complete warm-up.
 impl Rolling {
+    pub(super) fn progress(&self) -> (usize, Option<i64>, i64) {
+        (self.bars.len(), self.last_evaluation_ms, self.rearm_at)
+    }
+
     pub(super) fn observe(&mut self, quote: Quote) -> Option<(Dir, i64, i64)> {
         let ts = quote.at();
         if self.last.is_some_and(|last| ts < last) {
@@ -73,6 +78,7 @@ impl Rolling {
         }
         if self.last.replace(ts).is_some_and(|last| ts - last > 10_000) {
             self.bars.clear();
+            self.last_evaluation_ms = None;
         }
         let minute = ts.div_euclid(60_000);
         let mid = quote.bid.checked_add(quote.ask)?;
@@ -85,6 +91,7 @@ impl Rolling {
         // Keep one preceding minute to exclude a partially observed first bar.
         let mut side = None;
         if self.bars.len() == 62 && minute >= self.rearm_at {
+            self.last_evaluation_ms = Some(ts);
             let decision = self.bars[61];
             let bounds = |start: usize| {
                 self.bars

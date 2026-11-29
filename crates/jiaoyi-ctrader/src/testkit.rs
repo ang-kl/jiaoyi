@@ -1495,6 +1495,7 @@ pub fn server_fill(
         ..Default::default()
     };
     crate::ReceivedExecution {
+        received_instant: None,
         received_at: chrono::Utc::now(),
         client_msg_id: None,
         payload_type: Oa::ProtoOaExecutionEvent as u32,

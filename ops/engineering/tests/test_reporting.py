@@ -34,7 +34,7 @@ class ReportTests(Fixture, unittest.TestCase):
         self.assertNotIn("<td>unknown</td>", page)
 
     def test_direction_section_reports_unavailable_day_without_manufacturing_counts(self):
-        section = r.render_demo_directions({"date_sgt": "2026-11-18",
+        section = r.render_directions({"date_sgt": "2026-11-18",
                                             "source_status": "unavailable", "report": None})
         self.assertIn("unavailable", section)
         self.assertNotIn("<table>", section)

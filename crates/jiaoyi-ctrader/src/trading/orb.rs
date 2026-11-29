@@ -100,7 +100,7 @@ tokio::task_local! {
     static STAGES: (Instant, std::cell::RefCell<BTreeMap<&'static str,u64>>);
 }
 
-/// Cumulative offsets from actor admission. The scope follows only this
+/// Cumulative offsets from triggering quote receipt (or detection during replay). The scope follows only this
 /// order's future, including its nested broker calls.
 pub fn stage(name: &'static str) {
     let _ = STAGES.try_with(|(start, times)| {
@@ -110,14 +110,35 @@ pub fn stage(name: &'static str) {
     });
 }
 
+// One local monotonic clock covers transport, queues and admission. Broker time
+// is never subtracted from a local timestamp.
+pub fn receipt(stage: &'static str, at: Instant) {
+    let _ = STAGES.try_with(|(start, times)| {
+        if let Some(elapsed) = at.checked_duration_since(*start) {
+            times
+                .borrow_mut()
+                .entry(stage)
+                .or_insert(elapsed.as_millis() as u64);
+        }
+    });
+}
+
+pub fn offsets() -> Option<BTreeMap<&'static str, u64>> {
+    STAGES.try_with(|(_, times)| times.borrow().clone()).ok()
+}
+
 pub async fn timed<T, E>(
     account: i64,
     symbol: &str,
+    detected: Instant,
+    received: Option<Instant>,
     remaining: Duration,
     work: impl std::future::Future<Output = Result<Result<T, String>, E>>,
 ) -> Result<Result<T, String>, E> {
     STAGES
-        .scope((Instant::now(), Default::default()), async {
+        .scope((received.unwrap_or(detected), Default::default()), async {
+            receipt("detected", detected);
+            stage("actor_admission");
             let result = work.await;
             if let Ok(Err(reason)) = &result {
                 if reason.contains("EXPIRED") || reason.contains("expired") {
@@ -135,4 +156,85 @@ pub async fn timed<T, E>(
             result
         })
         .await
+}
+
+/// Opening deal VWAP and first broker execution timestamp. An adopted position
+/// price is never substituted for a missing deal price. Duplicate deliveries
+/// of the same broker deal contribute at most once.
+pub fn deal_execution(sent: &Sent) -> Option<(f64, Option<i64>)> {
+    let mut deals = BTreeMap::new();
+    for event in sent
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind.as_str(), "ORDER_FILLED" | "ORDER_PARTIAL_FILL"))
+    {
+        let deal = pb::ProtoOaExecutionEvent::decode(event.raw.as_slice())
+            .ok()?
+            .deal?;
+        let price = deal.execution_price.filter(|p| p.is_finite() && *p > 0.)?;
+        if deal.filled_volume <= 0 || deal.close_position_detail.is_some() {
+            return None;
+        }
+        let record = (price, deal.filled_volume, deal.execution_timestamp);
+        if deals
+            .insert(deal.deal_id, record)
+            .is_some_and(|old| old != record)
+        {
+            return None;
+        }
+    }
+    let quantity: f64 = deals.values().map(|(_, v, _)| *v as f64).sum();
+    if quantity == 0. {
+        return None;
+    }
+    let vwap = deals.values().map(|(p, v, _)| *p * *v as f64).sum::<f64>() / quantity;
+    let first = deals.values().map(|(_, _, t)| *t).min().filter(|t| *t > 0);
+    Some((vwap, first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slippage_uses_distinct_broker_deals_and_requires_execution_prices() {
+        let fill = |id, volume, price| {
+            let raw = pb::ProtoOaExecutionEvent {
+                ctid_trader_account_id: 123,
+                execution_type: pb::ProtoOaExecutionType::OrderPartialFill as i32,
+                deal: Some(pb::ProtoOaDeal {
+                    deal_id: id,
+                    filled_volume: volume,
+                    execution_price: price,
+                    execution_timestamp: 800 + id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            decode_execution(
+                123,
+                &ReceivedExecution {
+                    received_at: Utc::now(),
+                    received_instant: None,
+                    client_msg_id: None,
+                    payload_type: Oa::ProtoOaExecutionEvent as u32,
+                    payload: raw,
+                },
+            )
+            .unwrap()
+        };
+        let mut sent = Sent {
+            client_msg_id: "test".into(),
+            outcome: Outcome::Unconfirmed,
+            events: vec![
+                fill(2, 3, Some(110.)),
+                fill(1, 1, Some(100.)),
+                fill(2, 3, Some(110.)),
+            ],
+        };
+        assert_eq!(deal_execution(&sent), Some((107.5, Some(801))));
+        sent.events.push(fill(3, 1, None));
+        assert_eq!(deal_execution(&sent), None);
+    }
 }

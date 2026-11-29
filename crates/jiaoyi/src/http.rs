@@ -568,6 +568,7 @@ async fn sqlx_execution_rows(
     Ok(records.into_iter().map(|r| {
         let account: i64 = r.get("account_id");
         let message = jiaoyi_ctrader::ReceivedExecution {
+            received_instant: None,
             received_at: r.get("received_at"), client_msg_id: r.get("client_msg_id"),
             payload_type: r.get::<i32, _>("payload_type") as u32, payload: r.get("raw"),
         };

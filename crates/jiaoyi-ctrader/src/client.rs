@@ -126,6 +126,8 @@ impl SessionEnd {
 /// to a request nobody was waiting on (a trading request's refusal).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceivedExecution {
+    /// Local transport receipt, unavailable for reconstructed historical events.
+    pub received_instant: Option<Instant>,
     pub received_at: DateTime<Utc>,
     pub client_msg_id: Option<String>,
     pub payload_type: u32,
@@ -135,6 +137,7 @@ pub struct ReceivedExecution {
 /// A spot event and the moment the reader task decoded it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReceivedSpot {
+    pub received_instant: Instant,
     pub received_at: DateTime<Utc>,
     pub event: ProtoOaSpotEvent,
 }
@@ -360,6 +363,9 @@ impl TransportWriter {
             .await
             .map_err(|_| ClientError::WriteTimeout(budget))??;
         attempt.completed = true;
+        if guard.is_some() {
+            crate::trading::orb::stage("frame_written");
+        }
         Ok(validation)
     }
 }
@@ -921,6 +927,7 @@ fn route(
         || pt == Oa::ProtoOaErrorRes as i32
         || pt == Common::ErrorRes as i32
     {
+        let received_instant = Instant::now();
         let changed = if pt == Oa::ProtoOaExecutionEvent as i32 {
             Some(pb::ProtoOaExecutionEvent::decode(payload).map(|e| e.ctid_trader_account_id))
         } else if pt == Oa::ProtoOaTrailingSlChangedEvent as i32 {
@@ -946,6 +953,7 @@ fn route(
             }
         }
         let _ = executions.send(ReceivedExecution {
+            received_instant: Some(received_instant),
             received_at: Utc::now(),
             client_msg_id: msg.client_msg_id.clone(),
             payload_type: msg.payload_type,
@@ -970,6 +978,7 @@ fn route(
         }
     } else if pt == Oa::ProtoOaSpotEvent as i32 {
         if let Ok(event) = ProtoOaSpotEvent::decode(payload) {
+            let received_instant = Instant::now();
             let received_at = Utc::now();
             {
                 let mut state = entry_state.lock().unwrap();
@@ -996,7 +1005,11 @@ fn route(
                     }
                 }
             }
-            let _ = spots.send(ReceivedSpot { received_at, event });
+            let _ = spots.send(ReceivedSpot {
+                received_instant,
+                received_at,
+                event,
+            });
         }
     } else if pt == Common::HeartbeatEvent as i32 {
         // The proxy's keep-alive. Nothing to do.

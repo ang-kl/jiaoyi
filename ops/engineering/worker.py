@@ -1765,7 +1765,8 @@ def main():
     sub = p.add_subparsers(dest="command", required=True)
     for command in ("serve", "status", "report", "preflight", "stop", "resume"):
         sub.add_parser(command)
-    direction = sub.add_parser("direction-report", help="read a saved private daily Demo S3 direction report")
+    direction = sub.add_parser("direction-report", help="read a saved private daily account S3 direction report")
+    direction.add_argument("--account", choices=("demo", "live"), default="demo")
     direction.add_argument("--date", type=dt.date.fromisoformat, help="SGT date (YYYY-MM-DD), default latest saved")
     enqueue = sub.add_parser("enqueue")
     enqueue.add_argument("task")
@@ -1777,7 +1778,7 @@ def main():
         from monitoring.direction_schedule import read_saved_report
         path = Path(os.environ.get("ENGINEERING_STATE_DIR", "/data")) / Store.database_path
         try:
-            report = read_saved_report(path, args.date)
+            report = read_saved_report(path, args.date, args.account)
         except (OSError, ValueError, sqlite3.Error):
             p.exit(2, "Unable to read the saved direction report.\n")
         if report is None:
