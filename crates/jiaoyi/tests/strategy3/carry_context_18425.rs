@@ -12,6 +12,7 @@ fn current_preparation(day: &strategy3::Day, session: Session) -> strategy3::pre
         table: Some(day.table.clone()),
         macro_context: day.macro_context.as_ref().ok().copied(),
         macro_context_error: None,
+        median_spread: day.spread.as_ref().ok().copied(),
         spread_ready: true,
         commission_ready: true,
         metadata_ready: true,

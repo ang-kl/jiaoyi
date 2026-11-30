@@ -1122,6 +1122,7 @@ async fn load_day(
     s: Session,
     now: DateTime<Utc>,
     prepared_table: Option<(SigmaTable, mp::Context)>,
+    prepared_spread: Option<(f64, i64)>,
 ) -> Result<Day, (String, DateTime<Utc>)> {
     // The closed preparation bars and the bounded native-open executable
     // opening quotes are independent evidence. A forming opening M30 candle
@@ -1163,10 +1164,14 @@ async fn load_day(
     let observed_open = opening_midpoint(pool, account_id, symbol_id, symbol_name, s, now).await;
     let opening_quote = observed_open.as_ref().ok().map(|(_, v)| v.clone());
     let open = observed_open.map(|(mid, _)| mid);
-    let spread = match s3s::median_spread(pool, account_id, symbol_id).await {
-        Ok(Some(x)) => Ok(x),
-        Ok(None) => Err("no recorded two-sided quote in 7 days: no spread".into()),
-        Err(e) => Err(format!("recorded quotes unreadable: {e}")),
+    let spread = if let Some(spread) = prepared_spread {
+        Ok(spread)
+    } else {
+        match s3s::median_spread(pool, account_id, symbol_id).await {
+            Ok(Some(x)) => Ok(x),
+            Ok(None) => Err("no recorded two-sided quote in 7 days: no spread".into()),
+            Err(e) => Err(format!("recorded quotes unreadable: {e}")),
+        }
     };
     Ok(Day {
         session: s,
@@ -2489,11 +2494,12 @@ impl<'a, 'c> Trader<'a, 'c> {
         let Some(rule) = self.syms.get(&symbol_id).and_then(|x| x.rule) else {
             return Ok(());
         };
-        let table = self
-            .syms
-            .get(&symbol_id)
-            .and_then(|sym| sym.preopen.as_ref())
-            .filter(|p| p.matches(symbol_id, s) && p.table.is_some() && p.macro_context.is_some())
+        let prepared = self.syms[&symbol_id]
+            .preopen
+            .as_ref()
+            .filter(|p| p.matches(symbol_id, s));
+        let prepared_spread = prepared.and_then(|p| p.opening_spread(now));
+        let table = prepared
             .and_then(|p| p.table.clone().zip(p.macro_context))
             .or_else(|| {
                 cached.as_ref().filter(|d| d.session == s).and_then(|d| {
@@ -2514,6 +2520,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             s,
             now,
             table,
+            prepared_spread,
         );
         let day = self.protect_while_reading(read, true).await?;
         let name = self.syms[&symbol_id].name.clone();
@@ -3605,6 +3612,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             arm.session,
             now,
             prepared,
+            None,
         );
         let source = self.protect_while_reading(read, false).await?;
         self.syms.get_mut(&id).unwrap().pullback_source_day = source.ok();
@@ -5083,6 +5091,14 @@ pub async fn run_session_with_policy(
                     Ok(m) => {
                         crate::fast_monitor::observe(live, account_id, "execution", t.server_event(&m)).await?;
                         crate::fast_monitor::execution_processed(live, account_id, m.received_at);
+                        if t.env == Environment::Live && !t.book_is_current()
+                            && gate::closing_deal(account_id, &m)
+                                .is_some_and(|d| t.own.contains_key(&d.position_id))
+                        {
+                            // Coalesce owned exits on the existing clock. Never adopt
+                            // an event as a fresh whole-account ownership snapshot.
+                            clock.reset_immediately();
+                        }
                     },
                     Err(RecvError::Lagged(n)) => {
                         crate::fast_monitor::actor_execution_lagged(live, account_id, n);

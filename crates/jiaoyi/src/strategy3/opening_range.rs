@@ -281,28 +281,6 @@ impl Trader<'_, '_> {
         if rules.paused {
             return Ok(Err("owner_pause_active".into()));
         }
-        let exposure = match crate::admission::live_s3_exposure(
-            self.pool,
-            self.session,
-            LIVE_MAX_S3_POSITIONS,
-        )
-        .await
-        {
-            Ok(book) => book,
-            Err(why) => return Ok(Err(why)),
-        };
-        if exposure.holds_symbol(id)
-            || !exposure.unresolved.is_empty()
-            || exposure.other_unresolved
-            || !exposure.orders.is_empty()
-        {
-            return Ok(Err("symbol_occupied_or_unresolved_open".into()));
-        }
-        gate::orb::stage("exposure");
-        let held = match self.broker_open_risk(&exposure) {
-            Ok(held) => held,
-            Err(why) => return Ok(Err(why)),
-        };
         let namespace = PgLedger {
             pool: self.pool,
             settings_version: Some(rules.version),
@@ -315,13 +293,46 @@ impl Trader<'_, '_> {
             .filter(|s| {
                 s.current(self.session, &namespace) && s.expires() >= deadline && s.covers(id)
             });
-        let equity =
+        // The exposure reader still reads durable intents before the broker book.
+        // Independent equity reads can overlap it while the account lock is held.
+        let exposure_read =
+            crate::admission::live_s3_exposure(self.pool, self.session, LIVE_MAX_S3_POSITIONS);
+        let equity_read = async {
             if let Some((trader, pnl)) = warm.as_ref().and_then(|s| s.flat_account_values()) {
-                crate::trading::equity_from_broker(trader, pnl)
-            } else {
-                fresh_equity(self.session).await
-            };
-        gate::orb::stage("equity");
+                return crate::trading::equity_from_broker(trader, pnl);
+            }
+            let (trader, pnl) =
+                tokio::try_join!(self.session.trader(), self.session.unrealized_pnl())
+                    .map_err(|e| e.to_string())?;
+            crate::trading::equity_from_broker(&trader, &pnl)
+        };
+        let (exposure, equity) = tokio::join!(
+            async {
+                let value = exposure_read.await;
+                gate::orb::stage("exposure");
+                value
+            },
+            async {
+                let value = equity_read.await;
+                gate::orb::stage("equity");
+                value
+            },
+        );
+        let exposure = match exposure {
+            Ok(book) => book,
+            Err(why) => return Ok(Err(why)),
+        };
+        if exposure.holds_symbol(id)
+            || !exposure.unresolved.is_empty()
+            || exposure.other_unresolved
+            || !exposure.orders.is_empty()
+        {
+            return Ok(Err("symbol_occupied_or_unresolved_open".into()));
+        }
+        let held = match self.broker_open_risk(&exposure) {
+            Ok(held) => held,
+            Err(why) => return Ok(Err(why)),
+        };
         let equity = match equity {
             Ok(equity) => equity,
             Err(why) => return Ok(Err(why)),

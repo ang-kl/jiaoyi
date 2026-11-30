@@ -61,6 +61,8 @@ pub struct Prepared {
     pub macro_context: Option<mp::Context>,
     #[serde(default)]
     pub macro_context_error: Option<String>,
+    #[serde(default)]
+    pub median_spread: Option<(f64, i64)>,
     pub spread_ready: bool,
     pub commission_ready: bool,
     pub metadata_ready: bool,
@@ -69,6 +71,18 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn opening_spread(&self, now: DateTime<Utc>) -> Option<(f64, i64)> {
+        if !self.spread_ready
+            || self.source_cutoff_at < self.session.open - chrono::Duration::minutes(START_MINUTES)
+            || self.source_cutoff_at > self.completed_at
+            || self.completed_at > now
+        {
+            return None;
+        }
+        self.median_spread
+            .filter(|(value, n)| value.is_finite() && *value >= 0.0 && *n > 0)
+    }
+
     pub fn ready(&self) -> bool {
         self.table
             .as_ref()
@@ -107,7 +121,11 @@ fn should_attempt(
         return true;
     }
     if p.ready() {
-        return false;
+        // Refresh early forecasts and legacy receipts once in the pre-open window.
+        return now >= session.open - chrono::Duration::minutes(START_MINUTES)
+            && now < session.open
+            && p.opening_spread(now).is_none()
+            && now - p.completed_at >= chrono::Duration::from_std(PREPARE_RETRY).unwrap();
     }
     if now < session.open - chrono::Duration::minutes(START_MINUTES)
         && !p.source_error
@@ -336,6 +354,7 @@ async fn run_attempt(
                             session,
                             cutoff,
                             None,
+                            None,
                         )
                         .await
                         .ok(),
@@ -346,6 +365,10 @@ async fn run_attempt(
                     _=stop.wait()=>return Ok(()),
                     result=tokio::time::timeout(READ_TIMEOUT,read)=>result.ok().flatten(),
                 };
+                let median_spread = day
+                    .as_ref()
+                    .and_then(|d| d.spread.as_ref().ok().copied())
+                    .filter(|(v, n)| v.is_finite() && *v >= 0.0 && *n > 0);
                 let p = Prepared {
                     symbol: spec.symbol.clone(),
                     symbol_id: spec.id,
@@ -354,11 +377,8 @@ async fn run_attempt(
                     source_cutoff_at: cutoff,
                     completed_at: Utc::now() + offset,
                     missing_marks: day.as_ref().map_or(0, |d| missing_marks(&d.table, session)),
-                    spread_ready: day.as_ref().is_some_and(|d| {
-                        d.spread
-                            .as_ref()
-                            .is_ok_and(|(v, n)| v.is_finite() && *v >= 0.0 && *n > 0)
-                    }),
+                    median_spread,
+                    spread_ready: median_spread.is_some(),
                     commission_ready: commission,
                     metadata_ready: spec.metadata_ready,
                     source_error: day.is_none(),
@@ -548,10 +568,34 @@ mod tests {
             }),
             macro_context_error: None,
             missing_marks: 0,
+            median_spread: Some((0.15, 38)),
             spread_ready: true,
             commission_ready: true,
             metadata_ready: true,
             source_error: false,
+        }
+    }
+
+    #[test]
+    fn opening_spread_requires_a_numeric_causal_receipt_from_the_session_warmup() {
+        let mut p = complete();
+        let now = p.session.open;
+        assert_eq!(p.opening_spread(now), Some((0.15, 38)));
+        let mut old = serde_json::to_value(&p).unwrap();
+        old.as_object_mut().unwrap().remove("median_spread");
+        assert!(serde_json::from_value::<Prepared>(old)
+            .unwrap()
+            .opening_spread(now)
+            .is_none());
+        assert!(p
+            .opening_spread(p.completed_at - chrono::Duration::seconds(1))
+            .is_none());
+        p.source_cutoff_at -= chrono::Duration::seconds(1);
+        assert!(p.opening_spread(now).is_none());
+        p.source_cutoff_at = p.completed_at;
+        for invalid in [(0.1, 0), (-1.0, 1), (f64::NAN, 1)] {
+            p.median_spread = Some(invalid);
+            assert!(p.opening_spread(now).is_none());
         }
     }
 
