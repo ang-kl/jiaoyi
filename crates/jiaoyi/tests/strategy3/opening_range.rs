@@ -353,7 +353,7 @@ async fn rolling_crypto_replay(pool: PgPool, case: AdmissionCase, delay_ms: u64)
                         f.scripted_traders.lock().unwrap().push_back(changed);
                     }
                 }
-                started = Some(Utc::now());
+                started = Some((Utc::now(), std::time::Instant::now()));
             }
             let bid = match sec / 60 {
                 30 => 63_000.,
@@ -369,7 +369,7 @@ async fn rolling_crypto_replay(pool: PgPool, case: AdmissionCase, delay_ms: u64)
             )
             .await
             .unwrap();
-            if let Some(started) = started {
+            if let Some((started, injected)) = started {
                 let reasons: Vec<String> = sqlx::query_scalar(
                     "SELECT reason FROM trading_decisions WHERE kind='opening_range_decision' ORDER BY id"
                 ).fetch_all(&pool).await.unwrap();
@@ -416,6 +416,12 @@ async fn rolling_crypto_replay(pool: PgPool, case: AdmissionCase, delay_ms: u64)
                 } else {
                     assert_eq!(count, 1, "{reasons:?}");
                     assert!((0..2000).contains(&dispatch_ms), "{dispatch_ms}");
+                    let written_ms: i64 = sqlx::query_scalar(
+                        "SELECT (detail->'execution_timing'->'offsets_ms'->>'frame_written')::bigint FROM strategy3_fills WHERE kind='open'"
+                    ).fetch_one(&pool).await.unwrap();
+                    let received = log.lock().unwrap().last_new_order_received_at.unwrap();
+                    let injection_ms = received.duration_since(injected).as_millis();
+                    eprintln!("ORB_FRAME warm={warmed} detection_to_frame_ms={written_ms} injection_to_broker_ms={injection_ms}");
                     let order = orders(&log).remove(0);
                     assert!(
                         order.relative_stop_loss.unwrap() > 0

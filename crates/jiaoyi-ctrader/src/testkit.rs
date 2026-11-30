@@ -196,6 +196,7 @@ pub struct FakeLog {
     pub deal_requests: Vec<(i64, i64)>,
     pub account_auths: Vec<i64>,
     pub orders: Vec<pb::ProtoOaNewOrderReq>,
+    pub last_new_order_received_at: Option<std::time::Instant>,
     pub amends: Vec<pb::ProtoOaAmendPositionSltpReq>,
     pub closes: Vec<pb::ProtoOaClosePositionReq>,
 }
@@ -311,7 +312,13 @@ impl FakeBroker {
                 while let Ok(msg) = read_frame(&mut rd).await {
                     let id = msg.client_msg_id.clone();
                     let body = msg.payload.clone().unwrap_or_default();
-                    log2.lock().unwrap().payload_types.push(msg.payload_type);
+                    {
+                        let mut log = log2.lock().unwrap();
+                        log.payload_types.push(msg.payload_type);
+                        if msg.payload_type == Oa::ProtoOaNewOrderReq as u32 {
+                            log.last_new_order_received_at = Some(std::time::Instant::now());
+                        }
+                    }
                     let mut out: Vec<ProtoMessage> = Vec::new();
                     let pt = msg.payload_type as i32;
                     let session_free = pt == Oa::ProtoOaApplicationAuthReq as i32

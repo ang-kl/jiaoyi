@@ -5775,6 +5775,13 @@ async fn demo_can_evaluate_with_unread_ownership_book_while_live_waits(pool: PgP
                     .await
                     .unwrap();
                 assert_eq!(t.syms[&BTC].pullback.is_some(), env == Environment::Demo);
+                t.reconcile(at(60)).await.unwrap();
+                let refreshed = t.trigger_status(BTC, at(60));
+                assert!(refreshed["entry_gates"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|g| { g["code"] != "human_ownership_book_requires_refresh" }));
                 assert!(orders(&log).is_empty());
             }
         }
@@ -6259,6 +6266,7 @@ async fn owner18409_restart_restores_london_and_crypto_from_postgres(pool: PgPoo
             table: Some(table.clone()),
             macro_context: Some(context),
             macro_context_error: None,
+            median_spread: Some((1.75, 7)),
             spread_ready: true,
             commission_ready: true,
             metadata_ready: true,
@@ -6371,6 +6379,11 @@ async fn owner18409_restart_restores_london_and_crypto_from_postgres(pool: PgPoo
                     );
                 }
                 let d = t.syms[id].day.as_ref().unwrap().as_ref().unwrap();
+                assert_eq!(
+                    d.spread,
+                    Ok((1.75, 7)),
+                    "reuse the stored median and sample count"
+                );
                 assert_eq!(
                     d.open,
                     Ok(OPEN),

@@ -67,12 +67,23 @@ pub async fn prepare_orb<L: Ledger>(
     )
     .map_err(|e| e.to_string())?;
     let mut estimates = HashMap::new();
-    for &(id, min) in contracts {
-        if min <= 0 {
-            continue;
+    // Bound the prefetch fan-out. Independent instruments need no ordering;
+    // one failed estimate still falls back to the exact writer-side RPC.
+    let fetch = |&(id, min): &(i64, i64)| async move {
+        let estimate = session.expected_margin(id, vec![min]).await.ok()?;
+        Some((id, estimate))
+    };
+    let mut remaining = contracts.iter().filter(|(_, min)| *min > 0);
+    while let Some(first) = remaining.next() {
+        if started.elapsed() >= PREPARED_ENTRY_MAX_AGE {
+            return Err("ORB preparation expired".into());
         }
-        if let Ok(estimate) = session.expected_margin(id, vec![min]).await {
-            estimates.insert(id, estimate);
+        if let Some(second) = remaining.next() {
+            let (a, b) = tokio::join!(fetch(first), fetch(second));
+            estimates.extend(a);
+            estimates.extend(b);
+        } else {
+            estimates.extend(fetch(first).await);
         }
     }
     let prep = PreparedOrb {
