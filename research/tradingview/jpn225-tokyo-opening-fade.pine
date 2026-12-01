@@ -1,0 +1,30 @@
+//@version=6
+strategy("JPN225 Tokyo opening fade | 0.20% research test", overlay = true,
+     initial_capital = 10000000, currency = currency.JPY, default_qty_type = strategy.fixed,
+     default_qty_value = 1, process_orders_on_close = false, slippage = 0, commission_value = 0)
+
+// Fixed before comparing April–June with July–September 2026.
+bool useFilter = input.bool(true, "Require a 0.20% pre-open move")
+const string TZ = "Asia/Tokyo"
+if barstate.isfirst and (syminfo.prefix != "PEPPERSTONE" or syminfo.ticker != "JPN225" or not chart.is_standard or timeframe.in_seconds() != 60)
+    runtime.error("Use standard one-minute candles on PEPPERSTONE:JPN225.")
+
+int day = dayofmonth(time, TZ)
+int mo = month(time, TZ)
+int minuteOfDay = hour(time, TZ) * 60 + minute(time, TZ)
+int weekday = dayofweek(time, TZ)
+bool holiday = (mo == 4 and day == 29) or (mo == 5 and day >= 4 and day <= 6) or (mo == 7 and day == 20) or (mo == 8 and day == 11) or (mo == 9 and day >= 21 and day <= 23)
+bool sessionDay = year(time, TZ) == 2026 and mo >= 4 and mo <= 9 and weekday >= dayofweek.monday and weekday <= dayofweek.friday and not holiday
+var float startPrice = na
+if day != day[1] or barstate.isfirst
+    startPrice := na
+
+if sessionDay
+    if minuteOfDay == 8 * 60 + 35
+        startPrice := open
+    if minuteOfDay == 8 * 60 + 59 and not na(startPrice)
+        float move = close - startPrice
+        if move != 0 and (not useFilter or math.abs(move) >= startPrice * 0.002)
+            strategy.entry("Fade", move > 0 ? strategy.short : strategy.long)
+    if minuteOfDay == 9 * 60 + 29
+        strategy.close("Fade")
