@@ -49,7 +49,7 @@ The baseline crossed 62,627.6 bid / 62,634.6 ask at entry and 62,627.6 bid / 62,
 
 The chronological evaluation window was fixed on 1 December for **2–30 December 2026**, containing 21 JPX sessions per account. Zero had elapsed at the research cutoff. Collect the two-sided tape from 08:35 JST (07:35 SGT), the 08:40 preparation, its 08:50 readiness decision, and the dated 09:00 admission evidence. Preserve the full through-exit tape, fee schedule, per-side slippage basis, registered position policy, approved drawdown limit and marked account-equity path. A single current equity reading or a per-trade risk cap cannot establish drawdown compliance. The frozen decision requires a mean of at least +30 net points and positive expectancy under spread and latency stress. [Scheduled UTC export windows](prospective-sessions.csv) · [Evidence contract and read-only export](inputs.md)
 
-At the reference commit, the legacy S3 preparer starts at T−20 with a T−10 deadline and selects symbols through its macro peer map. JPN225 is absent from that map. The merged Pine reference supplies the price rule. An account-specific JPN225 fade preparation and a compatible protected-sizing receipt were unavailable. The smallest integration needed for evidence collection is an observation-only JPN225 preparation snapshot plus a pre-open broker history export. The replay consumes those receipts locally. There is no live collector, order integration or forward paper deployment in this change. [Preparation](../../../crates/jiaoyi/src/strategy3/preopen.rs) · [Peer map](../../../crates/jiaoyi-core/src/strategy3/macro_pullback.rs) · [Sizing](../../../crates/jiaoyi/src/strategy3.rs)
+The research recorder now captures each account's T−20 preparation and T−10 readiness check for JPN225 independently of the legacy S3 macro peer map. It uses the account's stored Pepperstone contract, the existing seven-day spread query, and the local receipt time of each side when replaying the Tokyo morning. The recorder and replay run locally with a read-only database connection. The original 1 December archive and study decision retain their original provenance. [Running the recorder](inputs.md#7-prospective-read-only-capture)
 
 ## §7. Reproduction
 
@@ -57,9 +57,9 @@ Run with Python 3.11+ and an IANA timezone database from the repository root. Th
 
 ```sh
 python3 ops/research/jpn225_fade_study.py --as-of 2026-12-01 --out /tmp/jpn225-fade
-unzip -p docs/research/jpn225-fade/broker-replay-results.zip SHA256SUMS > /tmp/jpn225-fade/SHA256SUMS
-(cd /tmp/jpn225-fade && sha256sum -c SHA256SUMS)
-python3 -m unittest discover -s ops/research -p test_jpn225_fade.py -v
+unzip -p docs/research/jpn225-fade/broker-replay-results.zip SHA256SUMS | awk '$2 != "summary.json"' > /tmp/jpn225-fade/previous-tables.sha256
+(cd /tmp/jpn225-fade && sha256sum -c previous-tables.sha256)
+python3 -m unittest discover -s ops/research -p 'test_jpn225_fade*.py' -v
 ```
 
 For the optional SQL integration test, supply a disposable local PostgreSQL 16 container. The test uses temporary fixtures and invokes the read-only export. The other tests exercise quote ordering, bid/ask fills, contracts and costs, historical versus future receipts, timed and protected exits, unresolved exposure and restart deduplication.
@@ -67,8 +67,12 @@ For the optional SQL integration test, supply a disposable local PostgreSQL 16 c
 ```sh
 docker run --rm -d --network none --name jpn225-fade-test -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16
 until docker exec jpn225-fade-test pg_isready -U postgres >/dev/null; do sleep 1; done
-JPN225_FADE_TEST_PG=jpn225-fade-test python3 -m unittest discover -s ops/research -p test_jpn225_fade.py -v
+JPN225_FADE_TEST_PG=jpn225-fade-test python3 -m unittest discover -s ops/research -p 'test_jpn225_fade*.py' -v
 docker stop jpn225-fade-test
 ```
 
-Verification on 1 December passed all 16 replay tests including PostgreSQL, plus 8 existing broker-evidence and market-collection tests. All four canonical outputs matched their SHA-256 sums after restarting the same journal. The SQLite file is derived locally and is excluded from the results archive. [Replay engine](../../../ops/research/jpn225_fade.py) · [Study runner](../../../ops/research/jpn225_fade_study.py) · [Tests](../../../ops/research/test_jpn225_fade.py)
+The original 1 December study passed all 16 replay tests including PostgreSQL, plus 8 existing broker-evidence and market-collection tests. All four original outputs matched their archived SHA-256 sums after restarting the same journal. The SQLite file is derived locally and is excluded from the results archive. [Replay engine](../../../ops/research/jpn225_fade.py) · [Study runner](../../../ops/research/jpn225_fade_study.py) · [Tests](../../../ops/research/test_jpn225_fade.py)
+
+The new engine reproduces the original ledger, coverage and scheduled-session CSVs byte for byte. The new summary differs from the saved one only in the engine SHA-256. The protocol hash and every reported score are identical.
+
+The capture revision passed 24 Tokyo replay and capture tests and one Rust integration test. The integration test sent a migrated PostgreSQL recorder export through the actual Python signal reader. It distinguished a print stamped just before 08:35 JST from the first bid stamped inside that minute, verified the permitted side from the broker calendar, and detected a delayed recorder-gap notice. All prices and positions used to verify the collector were synthetic. [Collector](../../../crates/jiaoyi/examples/jpn225_capture.rs) · [Capture and replay tests](../../../ops/research/test_jpn225_fade_capture.py)

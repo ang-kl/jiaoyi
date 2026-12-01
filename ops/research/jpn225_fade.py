@@ -59,6 +59,7 @@ class Tape:
     bids: dict
     quotes: list
     digest: str
+    recorder_quality: dict | None = None
 
 
 def tape(job, account, day):
@@ -208,6 +209,8 @@ def admissions(receipt, account, data, op, send):
             "spread_ok",
         ),
     )
+    if "entry_clock_ok" in book and book["entry_clock_ok"] is not True:
+        gaps.append("entry_clock_unverified")
     contract = prep.get("contract", {})
     if (
         not isinstance(contract, dict)
@@ -366,7 +369,11 @@ def simulate(
         "net_points": None,
     }
     if not data:
-        return dict(row, reason="no_broker_export", prior_unresolved=prior_exposure)
+        return dict(
+            row,
+            reason=(receipt or {}).get("recording_gap", "no_broker_export"),
+            prior_unresolved=prior_exposure,
+        )
     row.update(signal(data, op), instrument=data.instrument, quote_digest=data.digest)
     if receipt and "entry_snapshots" in receipt:
         eligible = [b for b in receipt["entry_snapshots"] if op <= b["asof_ms"] <= ready]
@@ -386,6 +393,16 @@ def simulate(
     if delta == 0:
         return dict(row, reason="flat_signal")
     side = ("sell" if delta > 0 else "buy") if strategy == "fade" else strategy
+    prep = receipt["preparation"]
+    book = receipt["entry"]
+    if side == "sell" and "broker_short_open" in book and book["broker_short_open"] is not True:
+        return dict(row, reason="broker_short_unavailable")
+    if (
+        side == "sell"
+        and "broker_short_intervals_ms" in prep
+        and not inside(ready, prep["broker_short_intervals_ms"])
+    ):
+        return dict(row, reason="broker_short_unavailable")
     row["side"] = side
     plan = None
     if variant == "protected":
@@ -399,7 +416,13 @@ def simulate(
         (
             q
             for q in data.quotes
-            if ready <= q.at < op + RULE["entry_window_ms"] and inside(q.at, hours)
+            if ready <= q.at < op + RULE["entry_window_ms"]
+            and inside(q.at, hours)
+            and (
+                side != "sell"
+                or "broker_short_intervals_ms" not in prep
+                or inside(q.at, prep["broker_short_intervals_ms"])
+            )
         ),
         None,
     )

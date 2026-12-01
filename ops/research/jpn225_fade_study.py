@@ -25,8 +25,17 @@ from jpn225_fade import (
     simulate,
     tape,
 )
+from jpn225_fade_capture import (
+    IncompleteRecording,
+    combine_receipts,
+    recorded_tape,
+)
+from jpn225_fade_capture import (
+    receipt as capture_receipt,
+)
 
 KNOWN_SKIPS = {
+    "broker_short_unavailable",
     "flat_signal",
     "entry_window_expired",
     "spread_limit",
@@ -65,9 +74,24 @@ def load_day(inputs, account, day):
     raw = receipt = None
     if folder and (folder / "receipts.json").is_file():
         receipt = json.loads((folder / "receipts.json").read_text())
-    if folder and (folder / "store.json").is_file():
-        if (folder / "market.json").exists():
-            raise ValueError("ambiguous quote source")
+    capture = capture_receipt(folder, account, day) if folder else None
+    if capture:
+        receipt = combine_receipts(capture, receipt)
+    sources = [
+        n
+        for n in ("recorded.json", "store.json", "market.json")
+        if folder and (folder / n).exists()
+    ]
+    if len(sources) > 1:
+        raise ValueError("ambiguous quote source")
+    if sources == ["recorded.json"]:
+        raw = (folder / sources[0]).read_bytes()
+        try:
+            data = recorded_tape(json.loads(raw), account, day, digest(raw))
+        except IncompleteRecording as err:
+            receipt = dict(receipt or {}, recording_gap=str(err))
+            data = None
+    elif folder and (folder / "store.json").is_file():
         raw = (folder / "store.json").read_bytes()
         if not raw.strip():
             raise ValueError("empty SQL export; verify date, account and instrument")
@@ -245,6 +269,7 @@ def run(out, asof, inputs=None):
     plan_sha = digest(PROTOCOL.read_bytes())
     engine_sha = digest(
         Path(__file__).with_name("jpn225_fade.py").read_bytes() + Path(__file__).read_bytes()
+        + Path(__file__).with_name("jpn225_fade_capture.py").read_bytes()
     )
     rows, inventory, diagnostic = [], [], []
     # This database is exclusively local to one immutable research run. A crash rolls
@@ -283,6 +308,8 @@ def run(out, asof, inputs=None):
                             else None,
                         }
                     )
+                    if data and data.recorder_quality is not None:
+                        inventory[-1].update(data.recorder_quality)
                     if data and (account, day) == (RULE["archived_account"], KNOWN_DAY):
                         diagnostic = quote_diagnostic(data, day)
                     ih = digest(dump([plan_sha, engine_sha, raw_sha, receipt]).encode())
@@ -324,7 +351,7 @@ def run(out, asof, inputs=None):
                                             arm,
                                             bool(unresolved),
                                         )
-                                        if data is None and raw_sha:
+                                        if data is None and raw_sha and not (receipt or {}).get("recording_gap"):
                                             row["reason"] = "broker_history_download_incomplete"
                                         row["cohort"] = cohort
                                         db.execute(
