@@ -71,6 +71,33 @@ impl Rolling {
         (self.bars.len(), self.last_evaluation_ms, self.rearm_at)
     }
 
+    /// Direction if the in-progress minute closed at its latest observed price.
+    /// Reading this preview cannot arm a trade or consume the detector.
+    pub(super) fn preview(&self, next_minute: i64) -> Option<(Dir, i64, i64)> {
+        if self.bars.len() != 62 || next_minute < self.rearm_at {
+            return None;
+        }
+        let decision = self.bars[61];
+        let bounds = |start: usize| {
+            self.bars
+                .range(start..61)
+                .fold((i64::MIN, i64::MAX), |(hi, lo), b| {
+                    (hi.max(b.high), lo.min(b.low))
+                })
+        };
+        let (high, low) = bounds(46);
+        let (long_high, long_low) = bounds(1);
+        if high > low && high - low <= (long_high - long_low) / 2 {
+            if decision.close > high {
+                return Some((Dir::Buy, low / 2, high / 2 + high % 2));
+            }
+            if decision.close < low {
+                return Some((Dir::Sell, low / 2, high / 2 + high % 2));
+            }
+        }
+        None
+    }
+
     pub(super) fn observe(&mut self, quote: Quote) -> Option<(Dir, i64, i64)> {
         let ts = quote.at();
         if self.last.is_some_and(|last| ts < last) {
@@ -88,28 +115,10 @@ impl Rolling {
             bar.close = mid;
             return None;
         }
-        // Keep one preceding minute to exclude a partially observed first bar.
-        let mut side = None;
+        // The live signal is evaluated only once the next quote closes the minute.
+        let side = self.preview(minute);
         if self.bars.len() == 62 && minute >= self.rearm_at {
             self.last_evaluation_ms = Some(ts);
-            let decision = self.bars[61];
-            let bounds = |start: usize| {
-                self.bars
-                    .range(start..61)
-                    .fold((i64::MIN, i64::MAX), |(hi, lo), b| {
-                        (hi.max(b.high), lo.min(b.low))
-                    })
-            };
-            let (high, low) = bounds(46);
-            let (long_high, long_low) = bounds(1);
-            if high > low && high - low <= (long_high - long_low) / 2 {
-                if decision.close > high {
-                    side = Some((Dir::Buy, low / 2, high / 2 + high % 2));
-                }
-                if decision.close < low {
-                    side = Some((Dir::Sell, low / 2, high / 2 + high % 2));
-                }
-            }
         }
         if side.is_some() {
             self.rearm_at = minute + 61;

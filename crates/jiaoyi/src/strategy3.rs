@@ -10,6 +10,7 @@ mod exposure_fx;
 mod fast_entry;
 mod fast_observations;
 mod opening_range;
+pub use opening_range::prepare_breakout_margin;
 pub mod preopen;
 mod session_end;
 #[cfg(test)]
@@ -4950,10 +4951,13 @@ pub async fn run_session_with_policy(
         tokio::sync::watch::channel(opening_range::feed_symbols(&t.syms));
     let (orb_tx, orb_events) = tokio::sync::mpsc::channel(64);
     let (account_tx, account_rx) = tokio::sync::watch::channel(None);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(HashMap::new());
     let orb_warm = opening_range::warm_account(
         pool,
         session,
         orb_metadata.clone(),
+        &r0,
+        stop_rx,
         account_tx,
         crypto,
         offset,
@@ -4979,6 +4983,7 @@ pub async fn run_session_with_policy(
         conn.spot_events(),
         account_id,
         orb_metadata,
+        stop_tx,
         orb_tx,
         evidence_tx,
         crypto,

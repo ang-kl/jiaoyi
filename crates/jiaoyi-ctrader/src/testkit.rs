@@ -82,7 +82,11 @@ pub struct FakeBroker {
     pub trader: Option<pb::ProtoOaTrader>,
     /// Explicit margin replies; None gives a well-funded synthetic account.
     pub margin_reply: Option<pb::ProtoOaExpectedMarginRes>,
-    /// Test-only gate for independently delayed expected-margin replies.
+    /// Per-request simulated broker latency; independent reads can overlap.
+    pub expected_margin_delay: Duration,
+    /// Shared switch for delaying the other independent admission reads.
+    pub admission_read_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Optional test gate in addition to the simulated latency.
     pub margin_reply_gate: Option<Arc<tokio::sync::Semaphore>>,
     pub margin_calls_reply: Option<pb::ProtoOaMarginCallListRes>,
     /// Ordered account-read replies; empty queues use the normal fake state.
@@ -801,13 +805,22 @@ impl FakeBroker {
                                 })
                                 .encode_to_vec(),
                         );
-                        if let Some(gate) = self.margin_reply_gate.clone() {
+                        if !self.expected_margin_delay.is_zero() || self.margin_reply_gate.is_some()
+                        {
+                            let gate = self.margin_reply_gate.clone();
+                            let delay = self.expected_margin_delay;
                             let writer = wr.clone();
                             tokio::spawn(async move {
-                                if let Ok(permit) = gate.acquire().await {
+                                if let Some(gate) = gate {
+                                    let Ok(permit) = gate.acquire().await else {
+                                        return;
+                                    };
                                     permit.forget();
-                                    let _ = write_frame(&mut *writer.lock().await, &message).await;
                                 }
+                                if !delay.is_zero() {
+                                    tokio::time::sleep(delay).await;
+                                }
+                                let _ = write_frame(&mut *writer.lock().await, &message).await;
                             });
                         } else {
                             out.push(message);
@@ -1384,6 +1397,35 @@ impl FakeBroker {
                         ));
                     } else {
                         out.push(oa_error(id, "UNSUPPORTED_MESSAGE"));
+                    }
+                    let delay_ms = self.admission_read_delay_ms.load(SeqCst);
+                    if delay_ms > 0
+                        && !out.is_empty()
+                        && matches!(
+                            Oa::try_from(pt).ok(),
+                            Some(
+                                Oa::ProtoOaTraderReq
+                                    | Oa::ProtoOaSymbolByIdReq
+                                    | Oa::ProtoOaSymbolsListReq
+                                    | Oa::ProtoOaReconcileReq
+                                    | Oa::ProtoOaGetPositionUnrealizedPnlReq
+                                    | Oa::ProtoOaMarginCallListReq
+                            )
+                        )
+                    {
+                        let writer = wr.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            for message in out {
+                                if write_frame(&mut *writer.lock().await, &message)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                        continue;
                     }
                     for m in out {
                         if write_frame(&mut *wr.lock().await, &m).await.is_err() {

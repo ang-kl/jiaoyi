@@ -474,3 +474,342 @@ async fn opening_range_hedged_accepts_protected_manual_working_order(pool: PgPoo
         assert_eq!(orders(&log).len(), 1, "{:?}", decisions(&pool).await);
     });
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BookWarmup {
+    Minimum,
+    Production {
+        changed_size: bool,
+        margin_stressed: bool,
+    },
+    SlowBookReads,
+    Exact {
+        width: usize,
+        margin_stressed: bool,
+    },
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn demo_six_s1_minimum_cache_expires(pool: PgPool) {
+    replay_six_positions(pool, BookWarmup::Minimum).await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn demo_six_s1_exact_two_wide_expires(pool: PgPool) {
+    replay_six_positions(
+        pool,
+        BookWarmup::Exact {
+            width: 2,
+            margin_stressed: false,
+        },
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn demo_six_s1_exact_three_wide_dispatch(pool: PgPool) {
+    replay_six_positions(
+        pool,
+        BookWarmup::Exact {
+            width: 3,
+            margin_stressed: false,
+        },
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn demo_six_s1_exact_cache_preserves_margin_floor(pool: PgPool) {
+    replay_six_positions(
+        pool,
+        BookWarmup::Exact {
+            width: 3,
+            margin_stressed: true,
+        },
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn demo_six_s1_exact_cache_with_800ms_account_reads(pool: PgPool) {
+    replay_six_positions(pool, BookWarmup::SlowBookReads).await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn orb_book_prewarm_dispatches_six_s1(pool: PgPool) {
+    replay_six_positions(
+        pool,
+        BookWarmup::Production {
+            changed_size: false,
+            margin_stressed: false,
+        },
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn orb_book_prewarm_falls_back_for_changed_size(pool: PgPool) {
+    replay_six_positions(
+        pool,
+        BookWarmup::Production {
+            changed_size: true,
+            margin_stressed: false,
+        },
+    )
+    .await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn orb_book_prewarm_refuses_insufficient_margin(pool: PgPool) {
+    replay_six_positions(
+        pool,
+        BookWarmup::Production {
+            changed_size: false,
+            margin_stressed: true,
+        },
+    )
+    .await;
+}
+
+async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
+    use tracing::instrument::WithSubscriber;
+    // These independent SQLx fixtures share one process-wide broker account ID.
+    static FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _fixture = FIXTURE.lock().await;
+    const ACCOUNT: i64 = 46130058;
+    let (mut f, _) = super::metals_coholding::market_fixture_for_account(
+        &pool,
+        ["BTCUSD", "ETHUSD"],
+        AssetClass::Crypto,
+        false,
+        ACCOUNT,
+    )
+    .await;
+    f.trader.as_mut().unwrap().balance = 2_500_000;
+    // With this deterministic book, frozen range and anticipated crossing:
+    // 150 USD risk / 1.21 USD per cent-unit = 123, rounded down.
+    // Assert that the actor's independent, trigger-time sizing agrees.
+    const EXPECTED_SIZE: i64 = 123;
+    f.expected_margin_delay = std::time::Duration::from_millis(800);
+    let under_floor = matches!(
+        warmup,
+        BookWarmup::Exact {
+            margin_stressed: true,
+            ..
+        } | BookWarmup::Production {
+            margin_stressed: true,
+            ..
+        }
+    );
+    for i in 0..6 {
+        let symbol = 300 + i;
+        let mut light = f.light_symbols[0].clone();
+        light.symbol_id = symbol;
+        f.light_symbols.push(light);
+        let mut pos = s3_position(1000 + i, 100 + i, 100.0);
+        pos.trade_data.label = Some("jiaoyi-s1".into());
+        pos.trade_data.symbol_id = symbol;
+        pos.stop_loss = Some(99.9);
+        pos.used_margin = Some(if under_floor { 200_000 } else { 100 });
+        f.positions.lock().unwrap().push(pos);
+    }
+    let open: DateTime<Utc> = "2026-11-27T00:00:00Z".parse().unwrap();
+    let policy = EntryPolicy {
+        demo_opening_range_account: Some(ACCOUNT),
+        ..ALL_ENTRIES
+    };
+    with_trader!(&pool, f, Environment::Demo, policy, |t, log| {
+        // Legacy pullback preparation is independent of the ORB detector.
+        t.syms.get_mut(&GOLD).unwrap().rule = None;
+        let mut bounds = (i64::MAX, 0_i64);
+        for sec in (0..62 * 60).step_by(10) {
+            let bid = match sec / 60 {
+                30 => 63_000.,
+                61 => 60_456.,
+                _ if sec % 20 == 0 => OPEN,
+                _ => 60_450.,
+            };
+            if (46..61).contains(&(sec / 60)) {
+                let mid = ((bid + 2.5) * 100_000.0).round() as i64;
+                bounds = (bounds.0.min(mid), bounds.1.max(mid));
+            }
+            t.on_quote(
+                GOLD,
+                Some(bid),
+                Some(bid + 5.),
+                open + Duration::seconds(sec),
+            )
+            .await
+            .unwrap();
+        }
+        let ledger = trading::PgLedger {
+            pool: &pool,
+            settings_version: None,
+        };
+        let min = t.syms[&GOLD].limits.unwrap().min;
+        assert_eq!(min, 1);
+        let seed = if matches!(warmup, BookWarmup::Minimum) {
+            min
+        } else {
+            0
+        };
+        if warmup == BookWarmup::SlowBookReads {
+            f.admission_read_delay_ms
+                .store(800, std::sync::atomic::Ordering::SeqCst);
+        }
+        let mut prep = if let BookWarmup::Production { changed_size, .. } = warmup {
+            let at = open + Duration::minutes(61) + Duration::seconds(59);
+            let q = jiaoyi_core::opening_range::Quote {
+                bid: 6_045_600_000,
+                ask: 6_046_100_000,
+                bid_ms: at.timestamp_millis(),
+                ask_ms: at.timestamp_millis(),
+            };
+            let preview = jiaoyi_core::opening_range::breakout_setup(
+                jiaoyi_core::strategy3::targets::Dir::Buy,
+                bounds.0,
+                bounds.1,
+                q,
+                t.syms[&GOLD].limits.unwrap().digits,
+                Session {
+                    date: open.date_naive(),
+                    open,
+                    close: open + Duration::hours(3),
+                    lunch: None,
+                },
+            )
+            .unwrap();
+            let stop = if changed_size {
+                2 * preview.stop_distance
+            } else {
+                preview.stop_distance
+            };
+            let rules = strategy3::rules(&pool, ACCOUNT, Environment::Demo)
+                .await
+                .unwrap();
+            strategy3::prepare_breakout_margin(
+                t.session,
+                &ledger,
+                &rules,
+                &[(GOLD, min)],
+                &HashMap::from([(GOLD, stop)]),
+            )
+            .await
+            .unwrap()
+        } else {
+            jiaoyi_ctrader::trading::orb::prepare_orb(t.session, &ledger, &[(GOLD, seed)])
+                .await
+                .unwrap()
+        };
+        let width = match warmup {
+            BookWarmup::Minimum | BookWarmup::Production { .. } => None,
+            BookWarmup::Exact { width, .. } => Some(width),
+            BookWarmup::SlowBookReads => Some(3),
+        };
+        if let Some(width) = width {
+            prep.warm_replay_book(t.session, GOLD, min, EXPECTED_SIZE, width)
+                .await
+                .unwrap();
+        }
+        let (_tx, rx) = tokio::sync::watch::channel(Some(std::sync::Arc::new(prep)));
+        t.attach_orb_preparation(rx);
+        log.lock().unwrap().margin_requests.clear();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("jiaoyi_ctrader::margin=info,jiaoyi_ctrader::trading::orb=info")
+            .with_ansi(false)
+            .with_test_writer()
+            .finish();
+        let start = std::time::Instant::now();
+        t.on_quote(
+            GOLD,
+            Some(60_456.),
+            Some(60_461.),
+            open + Duration::minutes(62),
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+        let reasons: Vec<String> = sqlx::query_scalar(
+            "SELECT reason FROM trading_decisions WHERE kind='opening_range_decision' ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let persisted: Option<(i64,bool)> = sqlx::query_as(
+            "SELECT volume,(detail->>'orb_admission_prepared')::boolean FROM strategy3_orders WHERE kind='open'"
+        ).fetch_optional(&pool).await.unwrap();
+        let sent = orders(&log);
+        let log = log.lock().unwrap();
+        let calls = log.margin_requests.len();
+        if warmup == BookWarmup::SlowBookReads {
+            assert!(
+                sent.is_empty() && start.elapsed().as_millis() >= 2000,
+                "{reasons:?}"
+            );
+            assert!(
+                reasons.iter().any(|s| s.to_lowercase().contains("expired")),
+                "{reasons:?}"
+            );
+            eprintln!(
+                "DIAG18675 broad_delay elapsed_ms={} calls={calls} reasons={reasons:?}",
+                start.elapsed().as_millis()
+            );
+            return;
+        }
+        if under_floor {
+            assert!(
+                sent.is_empty() && persisted.is_none() && calls == 0,
+                "{reasons:?}"
+            );
+            assert!(
+                reasons
+                    .iter()
+                    .any(|s| s.contains("margin") && s.contains("250")),
+                "{reasons:?}"
+            );
+            return;
+        }
+        let (volume, prepared) =
+            persisted.unwrap_or_else(|| panic!("missing open intent: {reasons:?}"));
+        assert_eq!(volume, EXPECTED_SIZE);
+        match warmup {
+            BookWarmup::Exact {
+                width: 3,
+                margin_stressed: false,
+            }
+            | BookWarmup::Production { .. } => {
+                assert!(prepared);
+                let changed = matches!(
+                    warmup,
+                    BookWarmup::Production {
+                        changed_size: true,
+                        ..
+                    }
+                );
+                assert_eq!(calls, usize::from(changed));
+                assert_eq!(sent.len(), 1, "{reasons:?}");
+                let dispatch = log
+                    .last_new_order_received_at
+                    .unwrap()
+                    .duration_since(start)
+                    .as_millis();
+                eprintln!("DIAG18675 exact dispatch_ms={dispatch}");
+                assert!(dispatch < if changed { 2_000 } else { 1_000 }, "{dispatch}");
+            }
+            _ => {
+                assert!(sent.is_empty());
+                assert_eq!(prepared, matches!(warmup, BookWarmup::Minimum));
+                assert_eq!(calls, 7, "{reasons:?}");
+                assert!(
+                    reasons.iter().any(|s| s.contains("ENTRY_EXPIRED")),
+                    "{reasons:?}"
+                );
+                assert!(start.elapsed().as_millis() > 2_000);
+                eprintln!(
+                    "DIAG18675 expired receipt_selected={prepared} elapsed_ms={} calls={calls}",
+                    start.elapsed().as_millis()
+                );
+            }
+        }
+    });
+}

@@ -1,7 +1,7 @@
 //! Short-lived inputs for an opening-range order whose side, size and stop are
 //! only known at the crossing. No order is authorized by warming these reads.
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio::time::Instant;
 
 pub struct PreparedOrb {
@@ -32,9 +32,119 @@ impl PreparedOrb {
             && self.revision == session.connection().entry_revision(self.account)
             && self.epoch == entry_epoch(namespace, self.account, false)
     }
+    /// A receipt must stay valid through the entry deadline. Record why the
+    /// actor discarded it, so the margin reader can attribute its cold reads.
+    pub fn usable_at_crossing(
+        &self,
+        session: &AccountSession<'_>,
+        namespace: &str,
+        id: i64,
+        deadline: Instant,
+    ) -> bool {
+        let reason = if self.expires() < deadline || Instant::now() >= self.expires() {
+            "receipt_expired"
+        } else if self.account != session.account().id() || self.namespace != namespace {
+            "receipt_identity_mismatch"
+        } else if !self.current(session, namespace) {
+            "revision_stale"
+        } else if !self.covers(id) {
+            "candidate_unwarmed"
+        } else {
+            return true;
+        };
+        margin_diag(|d| d.receipt = Some(reason));
+        false
+    }
     pub fn covers(&self, id: i64) -> bool {
         self.contracts.symbol.iter().any(|s| s.symbol_id == id)
     }
+    /// Advisory inputs only. A conversion of one is valid solely when the
+    /// instrument settles in the deposit asset. Other instruments still warm
+    /// held volumes and the minimum and fall back to exact reads at the crossing.
+    pub fn deposit_quoted_sizing_inputs(
+        &self,
+        id: i64,
+    ) -> Option<(
+        &pb::ProtoOaTrader,
+        &pb::ProtoOaGetPositionUnrealizedPnLRes,
+        VolumeLimits,
+    )> {
+        let mut assets = self.symbols.symbol.iter().filter(|s| s.symbol_id == id);
+        if assets.next()?.quote_asset_id != Some(self.trader.deposit_asset_id)
+            || assets.next().is_some()
+        {
+            return None;
+        }
+        let mut contracts = self.contracts.symbol.iter().filter(|s| s.symbol_id == id);
+        let s = contracts.next()?;
+        if contracts.next().is_some() {
+            return None;
+        }
+        Some((
+            &self.trader,
+            &self.pnl,
+            VolumeLimits {
+                min: s.min_volume?,
+                max: s.max_volume,
+                step: s.step_volume?,
+                digits: s.digits,
+            },
+        ))
+    }
+
+    async fn prefetch(
+        &mut self,
+        session: &AccountSession<'_>,
+        requests: &[(i64, Vec<i64>)],
+        width: usize,
+    ) -> Result<(), String> {
+        let fetch = async |item: Option<&(i64, Vec<i64>)>| {
+            let (id, volumes) = item?;
+            let reply = session.expected_margin(*id, volumes.clone()).await.ok()?;
+            Some((*id, reply))
+        };
+        for batch in requests.chunks(width) {
+            // Avoid queuing new broker reads beyond the original receipt TTL.
+            if !self.current(session, &self.namespace) {
+                return Err("ORB account changed or preparation expired".into());
+            }
+            let responses = tokio::time::timeout_at(self.expires(), async {
+                tokio::join!(
+                    fetch(batch.first()),
+                    fetch(batch.get(1)),
+                    fetch(batch.get(2))
+                )
+            })
+            .await
+            .map_err(|_| "ORB preparation expired")?;
+            self.estimates.extend(
+                [responses.0, responses.1, responses.2]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+        if !self.current(session, &self.namespace) {
+            return Err("ORB account changed or preparation expired".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "testkit")]
+    pub async fn warm_replay_book(
+        &mut self,
+        session: &AccountSession<'_>,
+        id: i64,
+        min: i64,
+        size: i64,
+        width: usize,
+    ) -> Result<(), String> {
+        if !(2..=3).contains(&width) {
+            return Err("unsupported replay batch width".into());
+        }
+        let requests = estimate_requests(&self.book, &[(id, min, Some(size))])?;
+        self.prefetch(session, &requests, width).await
+    }
+
     pub fn flat_account_values(
         &self,
     ) -> Option<(&pb::ProtoOaTrader, &pb::ProtoOaGetPositionUnrealizedPnLRes)> {
@@ -43,9 +153,77 @@ impl PreparedOrb {
     }
 }
 
-/// Inputs are shared across candidate directions. The margin calculator only
-/// uses an estimate when the broker returned every exact requested volume.
-pub async fn prepare_orb<L: Ledger>(
+// At most three simultaneous reads and nine symbol RPCs per account refresh.
+// Price a signalled candidate and the occupied book before idle candidates.
+// Unrequested or incomplete estimates use the
+// normal writer RPC. Each response is keyed by symbol and exact broker volume.
+const PREFETCH_WIDTH: usize = 3;
+const PREFETCH_SYMBOL_BUDGET: usize = 9;
+
+fn estimate_requests(
+    book: &pb::ProtoOaReconcileRes,
+    candidates: &[(i64, i64, Option<i64>)],
+) -> Result<Vec<(i64, Vec<i64>)>, String> {
+    let mut held = BTreeMap::<(i64, i32), i64>::new();
+    let add = |book: &mut BTreeMap<(i64, i32), i64>, id, side, volume: i64| -> Result<(), String> {
+        if id <= 0 || !(1..=2).contains(&side) || volume <= 0 {
+            return Err("invalid volume for ORB prewarming".into());
+        }
+        let v = book.entry((id, side)).or_default();
+        *v = v.checked_add(volume).ok_or("ORB prewarm volume overflow")?;
+        Ok(())
+    };
+    for p in &book.position {
+        add(
+            &mut held,
+            p.trade_data.symbol_id,
+            p.trade_data.trade_side,
+            p.trade_data.volume,
+        )?;
+    }
+    let mut totals = held.clone();
+    for order in pending_entry_orders(book) {
+        let volume = crate::margin::pending_volume(order)?;
+        if volume > 0 {
+            add(
+                &mut totals,
+                order.trade_data.symbol_id,
+                order.trade_data.trade_side,
+                volume,
+            )?;
+        }
+    }
+    let mut volumes = BTreeMap::<i64, BTreeSet<i64>>::new();
+    for (&(id, _), &v) in held.iter().chain(&totals) {
+        volumes.entry(id).or_default().insert(v);
+    }
+    let occupied: BTreeSet<_> = volumes.keys().copied().collect();
+    let mut predicted = BTreeSet::new();
+    for &(id, min, hint) in candidates {
+        if hint.is_some() {
+            predicted.insert(id);
+        }
+        for side in [1, 2] {
+            let before = totals.get(&(id, side)).copied().unwrap_or_default();
+            for increment in [Some(min), hint].into_iter().flatten().filter(|v| *v > 0) {
+                volumes.entry(id).or_default().insert(
+                    before
+                        .checked_add(increment)
+                        .ok_or("ORB prewarm volume overflow")?,
+                );
+            }
+        }
+    }
+    let mut requests: Vec<_> = volumes
+        .into_iter()
+        .map(|(id, v)| (id, v.into_iter().collect()))
+        .collect();
+    requests.sort_by_key(|(id, _)| (!predicted.contains(id), !occupied.contains(id), *id));
+    requests.truncate(PREFETCH_SYMBOL_BUDGET);
+    Ok(requests)
+}
+
+async fn read_inputs<L: Ledger>(
     session: &AccountSession<'_>,
     ledger: &L,
     contracts: &[(i64, i64)],
@@ -66,26 +244,6 @@ pub async fn prepare_orb<L: Ledger>(
         session.symbols_by_id(&ids)
     )
     .map_err(|e| e.to_string())?;
-    let mut estimates = HashMap::new();
-    // Bound the prefetch fan-out. Independent instruments need no ordering;
-    // one failed estimate still falls back to the exact writer-side RPC.
-    let fetch = |&(id, min): &(i64, i64)| async move {
-        let estimate = session.expected_margin(id, vec![min]).await.ok()?;
-        Some((id, estimate))
-    };
-    let mut remaining = contracts.iter().filter(|(_, min)| *min > 0);
-    while let Some(first) = remaining.next() {
-        if started.elapsed() >= PREPARED_ENTRY_MAX_AGE {
-            return Err("ORB preparation expired".into());
-        }
-        if let Some(second) = remaining.next() {
-            let (a, b) = tokio::join!(fetch(first), fetch(second));
-            estimates.extend(a);
-            estimates.extend(b);
-        } else {
-            estimates.extend(fetch(first).await);
-        }
-    }
     let prep = PreparedOrb {
         account,
         namespace,
@@ -99,7 +257,7 @@ pub async fn prepare_orb<L: Ledger>(
         calls,
         symbols,
         contracts: calendars,
-        estimates,
+        estimates: HashMap::new(),
     };
     if !prep.current(session, &prep.namespace) {
         return Err("ORB account changed or preparation expired".into());
@@ -107,8 +265,114 @@ pub async fn prepare_orb<L: Ledger>(
     Ok(prep)
 }
 
+/// Prepare minimum-volume receipts for callers without a book warming policy.
+pub async fn prepare_orb<L: Ledger>(
+    session: &AccountSession<'_>,
+    ledger: &L,
+    contracts: &[(i64, i64)],
+) -> Result<PreparedOrb, String> {
+    let mut prep = read_inputs(session, ledger, contracts).await?;
+    let requests: Vec<_> = contracts
+        .iter()
+        .filter(|(_, min)| *min > 0)
+        .map(|&(id, min)| (id, vec![min]))
+        .collect();
+    prep.prefetch(session, &requests, 2).await?;
+    Ok(prep)
+}
+
+pub async fn prepare_orb_with_book<L: Ledger>(
+    session: &AccountSession<'_>,
+    ledger: &L,
+    contracts: &[(i64, i64)],
+    hint: impl Fn(&PreparedOrb, i64, i64) -> Option<i64>,
+) -> Result<PreparedOrb, String> {
+    let mut prep = read_inputs(session, ledger, contracts).await?;
+    let candidates: Vec<_> = contracts
+        .iter()
+        .map(|&(id, min)| (id, min, hint(&prep, id, min)))
+        .collect();
+    let requests = estimate_requests(&prep.book, &candidates)?;
+    prep.prefetch(session, &requests, PREFETCH_WIDTH).await?;
+    Ok(prep)
+}
+
 tokio::task_local! {
+    static MARGIN: std::cell::RefCell<MarginDiag>;
     static STAGES: (Instant, std::cell::RefCell<BTreeMap<&'static str,u64>>);
+}
+
+/// Scoped to one admission. Each actual RPC batch emits its own duration so
+/// arbitrarily large books need no growing buffer on the quote path.
+#[derive(Default)]
+pub(crate) struct MarginDiag {
+    pub book_validate_ms: Option<u64>,
+    pub hits: usize,
+    pub misses: usize,
+    pub volume_mismatch: usize,
+    pub occupied_symbol_unwarmed: usize,
+    pub receipt_expired: usize,
+    pub revision_stale: usize,
+    pub other_unwarmed: usize,
+    pub batches: usize,
+    pub durations_ms: [u64; 16],
+    receipt: Option<&'static str>,
+}
+pub(crate) fn margin_diag(f: impl FnOnce(&mut MarginDiag)) {
+    let _ = MARGIN.try_with(|m| f(&mut m.borrow_mut()));
+}
+/// Record book validation even when an invalid position returns early.
+pub(crate) struct BookValidationTimer(Option<Instant>);
+impl BookValidationTimer {
+    pub(crate) fn start() -> Self {
+        Self(MARGIN.try_with(|_| Instant::now()).ok())
+    }
+}
+impl Drop for BookValidationTimer {
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            margin_diag(|d| d.book_validate_ms = Some(start.elapsed().as_millis() as u64));
+        }
+    }
+}
+pub(crate) fn margin_lookup(hit: bool, has_symbol: bool, held: bool) {
+    margin_diag(|d| {
+        if hit {
+            d.hits += 1;
+            return;
+        }
+        d.misses += 1;
+        match d.receipt {
+            Some("receipt_expired") => d.receipt_expired += 1,
+            Some("revision_stale") => d.revision_stale += 1,
+            Some(_) => d.other_unwarmed += 1,
+            _ if has_symbol => d.volume_mismatch += 1,
+            _ if held => d.occupied_symbol_unwarmed += 1,
+            _ => d.other_unwarmed += 1,
+        }
+    });
+}
+fn emit_margin(account: i64, symbol: &str) {
+    margin_diag(|d| {
+        tracing::info!(
+            account,
+            symbol,
+            book_validate_ms = d.book_validate_ms,
+            margin_cache_hits = d.hits,
+            margin_cache_misses = d.misses,
+            volume_mismatch = d.volume_mismatch,
+            occupied_symbol_unwarmed = d.occupied_symbol_unwarmed,
+            receipt_expired = d.receipt_expired,
+            revision_stale = d.revision_stale,
+            other_unwarmed = d.other_unwarmed,
+            receipt_state = ?d.receipt,
+            expected_margin_rpc_batches = d.batches,
+            expected_margin_rpc_symbols = d.misses,
+            rpc_durations_ms = ?&d.durations_ms[..d.batches.min(d.durations_ms.len())],
+            additional_batches_logged = d.batches.saturating_sub(d.durations_ms.len()),
+            "ORB margin diagnostics"
+        );
+    });
 }
 
 /// Cumulative offsets from triggering quote receipt (or detection during replay). The scope follows only this
@@ -150,7 +414,13 @@ pub async fn timed<T, E>(
         .scope((received.unwrap_or(detected), Default::default()), async {
             receipt("detected", detected);
             stage("actor_admission");
-            let result = work.await;
+            let result = MARGIN
+                .scope(Default::default(), async {
+                    let result = work.await;
+                    emit_margin(account, symbol);
+                    result
+                })
+                .await;
             if let Ok(Err(reason)) = &result {
                 if reason.contains("EXPIRED") || reason.contains("expired") {
                     STAGES.with(|(start, times)| {
@@ -247,5 +517,76 @@ mod tests {
         assert_eq!(deal_execution(&sent), Some((107.5, Some(801))));
         sent.events.push(fill(3, 1, None));
         assert_eq!(deal_execution(&sent), None);
+    }
+}
+
+#[cfg(test)]
+mod margin_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn warm_plan_bounds_requests_and_covers_each_gross_side_at_exact_volumes() {
+        let position = |id, side, volume| pb::ProtoOaPosition {
+            trade_data: pb::ProtoOaTradeData {
+                symbol_id: id,
+                trade_side: side,
+                volume,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut book = pb::ProtoOaReconcileRes::default();
+        book.position
+            .extend([position(99, 1, 10), position(99, 1, 5), position(99, 2, 8)]);
+        book.order.push(pb::ProtoOaOrder {
+            order_type: 2,
+            order_status: 1,
+            executed_volume: Some(1),
+            trade_data: pb::ProtoOaTradeData {
+                symbol_id: 99,
+                trade_side: 1,
+                volume: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        for id in 1..=12 {
+            book.position.push(position(id, 1, 20))
+        }
+        let plan = estimate_requests(&book, &[(99, 2, Some(6))]).unwrap();
+        assert_eq!(plan.len(), PREFETCH_SYMBOL_BUDGET);
+        assert_eq!(plan[0], (99, vec![8, 10, 14, 15, 18, 20, 24]));
+        assert_eq!(plan[1], (1, vec![20]));
+        let mut busy: Vec<_> = (200..220).map(|id| (id, 2, None)).collect();
+        busy.push((400, 2, Some(8)));
+        let limited = estimate_requests(&book, &busy).unwrap();
+        assert_eq!(limited[0], (400, vec![2, 8]));
+        assert!(limited[1..].iter().all(|(id, _)| *id < 200));
+        book.position.push(position(99, 1, i64::MAX));
+        assert!(estimate_requests(&book, &[(99, 2, None)]).is_err());
+    }
+
+    #[tokio::test]
+    async fn cache_miss_reasons_are_exclusive_per_symbol_lookup() {
+        MARGIN
+            .scope(Default::default(), async {
+                margin_lookup(true, true, false);
+                margin_lookup(false, true, false);
+                margin_lookup(false, false, true);
+                margin_lookup(false, false, false);
+                margin_diag(|d| d.receipt = Some("receipt_expired"));
+                margin_lookup(false, false, true);
+                margin_diag(|d| d.receipt = Some("revision_stale"));
+                margin_lookup(false, false, true);
+                margin_diag(|d| {
+                    assert_eq!((d.hits, d.misses), (1, 5));
+                    assert_eq!((d.volume_mismatch, d.occupied_symbol_unwarmed), (1, 1));
+                    assert_eq!(
+                        (d.receipt_expired, d.revision_stale, d.other_unwarmed),
+                        (1, 1, 1)
+                    );
+                });
+            })
+            .await;
     }
 }

@@ -133,6 +133,11 @@ impl OpeningRange {
         }
     }
 
+    /// Current range edges for a read-only margin-size estimate.
+    pub fn observed_bounds(&self) -> Option<(i64, i64)> {
+        (!self.finished && self.high > self.low).then_some((self.low, self.high))
+    }
+
     pub fn crossed_side(&self) -> Option<Dir> {
         self.crossed_side
     }

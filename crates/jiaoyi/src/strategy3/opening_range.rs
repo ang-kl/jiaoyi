@@ -290,9 +290,7 @@ impl Trader<'_, '_> {
             .orb_prepared
             .as_ref()
             .and_then(|rx| rx.borrow().clone())
-            .filter(|s| {
-                s.current(self.session, &namespace) && s.expires() >= deadline && s.covers(id)
-            });
+            .filter(|s| s.usable_at_crossing(self.session, &namespace, id, deadline));
         // The exposure reader still reads durable intents before the broker book.
         // Independent equity reads can overlap it while the account lock is held.
         let exposure_read =
@@ -540,10 +538,37 @@ pub(super) async fn read_costs(pool: &PgPool, account: i64, breakouts: bool) -> 
     }
 }
 
+/// Prepare bounded exact margin reads. Every trigger independently repeats
+/// sizing, slot, account-book, margin and time checks before an order can pass.
+pub async fn prepare_breakout_margin(
+    session: &AccountSession<'_>,
+    ledger: &PgLedger<'_>,
+    rules: &Rules,
+    candidates: &[(i64, i64)],
+    stop_hints: &HashMap<i64, i64>,
+) -> Result<gate::orb::PreparedOrb, String> {
+    gate::orb::prepare_orb_with_book(session, ledger, candidates, |prep, id, minimum| {
+        let stop = *stop_hints.get(&id)?;
+        // Live uses the minimum even when the contract needs a currency conversion.
+        if rules.live {
+            return Some(minimum);
+        }
+        let (trader, pnl, limits) = prep.deposit_quoted_sizing_inputs(id)?;
+        let equity = crate::trading::equity_from_broker(trader, pnl).ok()?;
+        size(rules, equity, stop, 1.0, &limits, 0)
+            .ok()
+            .map(|s| s.volume)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn warm_account(
     pool: &PgPool,
     session: &AccountSession<'_>,
     symbols: tokio::sync::watch::Receiver<FeedSymbols>,
+    rules: &Rules,
+    stops: tokio::sync::watch::Receiver<HashMap<i64, (i64, i64)>>,
     out: tokio::sync::watch::Sender<Option<Arc<gate::orb::PreparedOrb>>>,
     crypto: bool,
     offset: chrono::Duration,
@@ -580,7 +605,18 @@ pub(super) async fn warm_account(
             continue;
         }
         candidates.sort_unstable();
-        if let Ok(snapshot) = gate::orb::prepare_orb(session, &ledger, &candidates).await {
+        let hints = stops
+            .borrow()
+            .iter()
+            .filter_map(|(&id, &(at, stop))| {
+                (0..=orb::MAX_AGE_MS)
+                    .contains(&(now.timestamp_millis() - at))
+                    .then_some((id, stop))
+            })
+            .collect();
+        if let Ok(snapshot) =
+            prepare_breakout_margin(session, &ledger, rules, &candidates, &hints).await
+        {
             out.send_replace(Some(Arc::new(snapshot)));
         }
     }
