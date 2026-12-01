@@ -177,6 +177,48 @@ impl Detector {
         })
     }
 
+    /// Advisory stop in broker price units. In a cash range use a one-tick
+    /// crossing and the observed spread. Rolling markets can already be past
+    /// the edge during the last seconds of the evaluating minute.
+    pub(super) fn preview_stop(
+        &self,
+        id: i64,
+        name: &str,
+        digits: i32,
+        q: Quote,
+        now: DateTime<Utc>,
+    ) -> Option<i64> {
+        if !q.valid(now.timestamp_millis()) || !(0..=5).contains(&digits) {
+            return None;
+        }
+        let (side, low, high, obs, session) = if matches!(name, "BTCUSD" | "ETHUSD") {
+            let minute = q.at().div_euclid(60_000);
+            let (side, low, high) = self.rolling.get(&id)?.preview(minute + 1)?;
+            let open = DateTime::from_timestamp((minute + 1) * 60, 0)?;
+            (
+                side,
+                low,
+                high,
+                q,
+                Session {
+                    date: open.date_naive(),
+                    open,
+                    close: open + chrono::Duration::hours(1),
+                    lunch: None,
+                },
+            )
+        } else {
+            let range = self.cash.get(&id)?;
+            let (low, high) = range.observed_bounds()?;
+            let bid = high.checked_add(10_i64.pow((5 - digits) as u32))?;
+            let ask = bid.checked_add(q.ask - q.bid)?;
+            (Dir::Buy, low, high, Quote { bid, ask, ..q }, range.session)
+        };
+        orb::breakout_setup(side, low, high, obs, digits, session)
+            .ok()
+            .map(|s| s.stop_distance)
+    }
+
     fn finish(&mut self, symbols: &FeedSymbols, now: i64, gap: bool) -> Vec<FeedEvent> {
         if gap {
             self.rolling.clear()
@@ -214,6 +256,7 @@ pub(in crate::strategy3) async fn run_feed(
     mut spots: broadcast::Receiver<jiaoyi_ctrader::ReceivedSpot>,
     account: i64,
     symbols: watch::Receiver<FeedSymbols>,
+    stops: watch::Sender<HashMap<i64, (i64, i64)>>,
     events: mpsc::Sender<FeedEvent>,
     evidence: mpsc::Sender<Evidence>,
     crypto: bool,
@@ -284,9 +327,25 @@ pub(in crate::strategy3) async fn run_feed(
             Some(Err(broadcast::error::RecvError::Closed)) => anyhow::bail!("ORB spot feed closed"),
             Some(Err(broadcast::error::RecvError::Lagged(_))) => {
                 quotes.clear();
+                stops.send_replace(HashMap::new());
                 detector.finish(&symbols.borrow(), now.timestamp_millis(), true)
             }
-            None => detector.finish(&symbols.borrow(), now.timestamp_millis(), false),
+            None => {
+                // Do this on the existing one-second timer, never per quote.
+                let symbols = symbols.borrow();
+                let previews = symbols
+                    .iter()
+                    .filter_map(|(&id, (name, digits, _))| {
+                        let q = *quotes.get(&id)?;
+                        Some((
+                            id,
+                            (q.at(), detector.preview_stop(id, name, *digits, q, now)?),
+                        ))
+                    })
+                    .collect();
+                stops.send_replace(previews);
+                detector.finish(&symbols, now.timestamp_millis(), false)
+            }
         };
         for event in decisions {
             events
@@ -346,6 +405,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reading_margin_hint_leaves_minute_boundary_signal_intact() {
+        let open: DateTime<Utc> = "2026-11-27T00:00:00Z".parse().unwrap();
+        let mut d = Detector::default();
+        let quote = |sec, bid| {
+            let now = open + chrono::Duration::seconds(sec);
+            let ms = now.timestamp_millis();
+            (
+                now,
+                Quote {
+                    bid,
+                    ask: bid + 500_000,
+                    bid_ms: ms,
+                    ask_ms: ms,
+                },
+            )
+        };
+        for sec in (0..62 * 60).step_by(10) {
+            let bid = match sec / 60 {
+                30 => 63_000,
+                61 => 60_456,
+                _ if sec % 20 == 0 => 60_000,
+                _ => 60_450,
+            };
+            let (now, q) = quote(sec, bid * 100_000);
+            assert!(d.observe(1, "BTCUSD", 2, q, now, true).is_none());
+        }
+        let (now, q) = quote(62 * 60 - 1, 6_045_600_000);
+        assert!(d.observe(1, "BTCUSD", 2, q, now, true).is_none());
+        let stop = d.preview_stop(1, "BTCUSD", 2, q, now).unwrap();
+        assert_eq!(
+            d.preview_stop(1, "BTCUSD", 2, q, now + chrono::Duration::seconds(3)),
+            None
+        );
+        let (now, q) = quote(62 * 60, 6_045_600_000);
+        let event = d.observe(1, "BTCUSD", 2, q, now, true).unwrap();
+        assert_eq!(event.signal.unwrap().0.stop_distance, stop);
+    }
+
     #[tokio::test]
     async fn independent_reader_freezes_range_while_actor_waits_and_preserves_real_gaps() {
         let open: DateTime<Utc> = "2026-11-05T14:30:00Z".parse().unwrap();
@@ -363,6 +461,7 @@ mod tests {
             reader,
             9,
             symbols,
+            watch::channel(HashMap::new()).0,
             sender,
             evidence,
             false,

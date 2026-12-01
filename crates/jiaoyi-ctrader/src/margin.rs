@@ -117,7 +117,7 @@ fn position_stop(position: &pb::ProtoOaPosition) -> Option<f64> {
         .filter(|stop| stop.is_finite() && *stop > 0.0)
 }
 
-fn pending_volume(order: &pb::ProtoOaOrder) -> Result<i64, &'static str> {
+pub(crate) fn pending_volume(order: &pb::ProtoOaOrder) -> Result<i64, &'static str> {
     let executed = order
         .executed_volume
         .ok_or("pending executed volume unknown")?;
@@ -446,6 +446,7 @@ pub(crate) async fn check_with_symbols(
         paths.insert(asset, path);
     }
     crate::trading::orb::stage("fx_paths");
+    let validating = crate::trading::orb::BookValidationTimer::start();
     let mut foreign_exposures = Vec::new();
     let mut existing_book_exposures = Vec::new();
     let mut marks = HashMap::new();
@@ -615,6 +616,8 @@ pub(crate) async fn check_with_symbols(
     )?;
     // Two independent broker reads at a time. Preserve sorted-symbol and
     // buy/sell accumulation order; only transport waiting is concurrent.
+    use crate::trading::orb::{margin_diag, margin_lookup};
+    drop(validating);
     let current = &current;
     let estimate = |(id, amounts): (i64, [i64; 2])| async move {
         let before = current.get(&id).copied().unwrap_or_default();
@@ -624,11 +627,18 @@ pub(crate) async fn check_with_symbols(
             .filter(|v| *v > 0)
             .collect();
         let fresh;
-        let res = if let Some(cached) = warm.and_then(|s| s.estimates.get(&id)).filter(|r| {
+        let available = warm.and_then(|s| s.estimates.get(&id));
+        let cached = available.filter(|r| {
             volumes
                 .iter()
                 .all(|v| r.margin.iter().any(|m| m.volume == *v))
-        }) {
+        });
+        margin_lookup(
+            cached.is_some(),
+            available.is_some(),
+            current.contains_key(&id),
+        );
+        let res = if let Some(cached) = cached {
             cached
         } else {
             fresh = session
@@ -666,10 +676,31 @@ pub(crate) async fn check_with_symbols(
     let mut final_margin = 0.0;
     while let Some(first) = estimates.next() {
         let second = estimates.next();
+        let mut prior_misses = 0;
+        margin_diag(|d| prior_misses = d.misses);
+        let batch_started = tokio::time::Instant::now();
         let (a, b) = tokio::join!(estimate(first), async {
             match second {
                 Some(next) => Some(estimate(next).await),
                 None => None,
+            }
+        });
+        margin_diag(|d| {
+            let calls = d.misses - prior_misses;
+            if calls > 0 {
+                let elapsed_ms = batch_started.elapsed().as_millis() as u64;
+                if let Some(slot) = d.durations_ms.get_mut(d.batches) {
+                    *slot = elapsed_ms;
+                }
+                d.batches += 1;
+                tracing::info!(
+                    account,
+                    candidate_symbol_id = *symbol_id,
+                    batch = d.batches,
+                    expected_margin_rpc_symbols = calls,
+                    rpc_durations_ms = elapsed_ms,
+                    "ORB margin RPC batch"
+                );
             }
         });
         for result in std::iter::once(a).chain(b) {
