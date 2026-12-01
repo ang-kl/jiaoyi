@@ -1,0 +1,33 @@
+{
+  "revision": "jpn225-tokyo-fade-1",
+  "reference_commit": "314a130c427b40a0c1f3e430bbc6e87376167f77",
+  "frozen_on_sgt": "2026-12-01",
+  "symbol": "JPN225",
+  "venue": "Pepperstone",
+  "clock": "Asia/Tokyo",
+  "reference": "first actual bid update in 08:35, last actual bid update in 08:59, unchanged skips",
+  "entry": "one attempt at 09:00; eligible after decision plus dispatch delay; strictly before 09:00:05",
+  "exit": "09:30 plus dispatch delay; first fresh executable opposite side; record unresolved if unavailable before Tokyo morning close at 11:30",
+  "max_side_age_ms": 2000,
+  "entry_window_ms": 5000,
+  "gap_flag_ms": 10000,
+  "target_mean_net_points": 30,
+  "historical_inventory": ["2026-10-26", "2026-12-01"],
+  "prospective_evaluation": ["2026-12-02", "2026-12-30"],
+  "accounts": {"43002148":"live","46130058":"demo","49236051":"demo"},
+  "archived_account": 49236051,
+  "archived_symbol_id": 10006,
+  "archive_member_sha256": "f3c550832a902e3e02497f3adcd6dd6cdb9af46ede46b6ae760d00731fadbcbf",
+  "calendar_source": "https://www.jpx.co.jp/english/corporate/about-jpx/calendar/",
+  "calendar_year": 2026,
+  "jpx_closures": ["01-01","01-02","01-03","01-12","02-11","02-23","03-20","04-29","05-03","05-04","05-05","05-06","07-20","08-11","09-21","09-22","09-23","10-12","11-03","11-23","12-31"],
+  "scenarios": {
+    "baseline":{"decision_ms":50,"dispatch_ms":200,"spread_factor":1,"slippage_factor":1},
+    "wide":{"decision_ms":50,"dispatch_ms":200,"spread_factor":2,"slippage_factor":1},
+    "slow":{"decision_ms":200,"dispatch_ms":800,"spread_factor":1,"slippage_factor":1},
+    "combined":{"decision_ms":500,"dispatch_ms":2500,"spread_factor":2,"slippage_factor":2}
+  },
+  "costs": "dated account-specific commissions in round-trip points and per-side adverse slippage bps required; spread is embedded in executable sides; simulated latency is a sensitivity assumption",
+  "paper": "use a dated compatible Jiaoyi sizing/protection receipt for this fade only; require reconciled account and risk/margin inputs; deny unsupported policy mechanics",
+  "acceptance": "Evaluate the complete frozen prospective cohort separately per account. Target mean >=30 net index points; positive paired net expectancy in every stress. Report points drawdown separately from account-currency marked equity drawdown; no qualification without compatible approved drawdown limit and complete account equity-path evidence. No promotion automatically."
+}
