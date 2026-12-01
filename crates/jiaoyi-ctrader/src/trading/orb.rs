@@ -398,6 +398,15 @@ pub fn receipt(stage: &'static str, at: Instant) {
     });
 }
 
+/// Time from the triggering spot receipt (detection in replay) to this writer check.
+pub(crate) fn elapsed_ms_at(at: Instant) -> Option<u64> {
+    STAGES
+        .try_with(|(start, _)| at.checked_duration_since(*start))
+        .ok()
+        .flatten()
+        .map(|elapsed| elapsed.as_millis() as u64)
+}
+
 pub fn offsets() -> Option<BTreeMap<&'static str, u64>> {
     STAGES.try_with(|(_, times)| times.borrow().clone()).ok()
 }

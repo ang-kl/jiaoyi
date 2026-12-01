@@ -119,7 +119,7 @@ impl EntryGuard {
                 })
             })
         };
-        serde_json::json!({
+        let mut snapshot = serde_json::json!({
             "policy": POLICY, "account_id": self.account_id, "symbol_id": self.symbol_id,
             "selected_side": self.side, "checked_at": now,
             "bid": quote.and_then(|q| side(q.bid)), "ask": quote.and_then(|q| side(q.ask)),
@@ -147,7 +147,13 @@ impl EntryGuard {
                 })),
                 _ => None,
             },
-        })
+        });
+        if matches!(self.signal, Signal::OpeningRange { .. }) {
+            snapshot["orb_crossing_to_check_ms"] =
+                crate::trading::orb::elapsed_ms_at(monotonic_now).into();
+            snapshot["orb_max_quote_age_ms"] = jiaoyi_core::opening_range::MAX_AGE_MS.into();
+        }
+        snapshot
     }
 
     pub(crate) fn refusal(
@@ -318,16 +324,26 @@ impl EntryGuard {
                     })
                 });
                 let native = |price| jiaoyi_core::strategy3::targets::price_ticks(price, 5);
-                let supports = native(bid)
+                let refused = |reason| fail("ENTRY_SIGNAL_CHANGED", reason);
+                if !fresh {
+                    return Err(refused("orb_quote_stale"));
+                }
+                let (bid, ask) = native(bid)
                     .zip(native(ask))
-                    .is_some_and(|(b, a)| setup.execution_price(b, a).is_ok());
-                (fresh
-                    && supports
-                    && margin.is_some()
-                    && self.cost.is_some()
-                    && (self.side == Side::Buy)
-                        == (setup.side == jiaoyi_core::strategy3::targets::Dir::Buy))
-                    .then_some(self.side)
+                    .ok_or_else(|| refused("invalid_execution_quote"))?;
+                setup.execution_price(bid, ask).map_err(refused)?;
+                if margin.is_none() {
+                    return Err(refused("orb_margin_proof_missing"));
+                }
+                if self.cost.is_none() {
+                    return Err(refused("orb_cost_proof_missing"));
+                }
+                if (self.side == Side::Buy)
+                    != (setup.side == jiaoyi_core::strategy3::targets::Dir::Buy)
+                {
+                    return Err(refused("orb_side_mismatch"));
+                }
+                Some(self.side)
             }
             Signal::Trend { level } if level.is_finite() && *level > 0.0 => match self.side {
                 Side::Buy => (ask >= *level).then_some(Side::Buy),
@@ -619,6 +635,78 @@ mod tests {
             expires: Instant::now() + Duration::from_secs(5),
             account_revision: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn orb_writer_explains_archived_nas100_reversal_and_distinguishes_staleness() {
+        use jiaoyi_core::opening_range::{self as orb, RangeLength};
+        // NAS100.csv, 2026-11-05: sell crossing then first executable quote 200 ms later.
+        let trigger = DateTime::from_timestamp_millis(1793889375648).unwrap();
+        let session = orb::window("NAS100", trigger, RangeLength::Five).unwrap();
+        let setup = orb::breakout_setup(
+            Dir::Sell,
+            2785090000,
+            2810280000,
+            orb::Quote {
+                bid: 2784920000,
+                ask: 2785030000,
+                bid_ms: trigger.timestamp_millis(),
+                ask_ms: trigger.timestamp_millis(),
+            },
+            1,
+            session,
+        )
+        .unwrap();
+        let start = Instant::now();
+        let checked = start + Duration::from_millis(200);
+        let now = trigger + chrono::Duration::milliseconds(200);
+        let mut g = guard();
+        g.side = Side::Sell;
+        g.signal = Signal::OpeningRange {
+            setup,
+            peer_id: None,
+            book: crate::trading::S3BookProof::new(&[], &[]),
+            margin: None,
+            calendar: Some(calendar()),
+        };
+        let q = Quote {
+            bid: Some((27851.1, now)),
+            ask: Some((27852.2, now)),
+        };
+        let refusal = crate::trading::orb::timed(
+            7,
+            "NAS100",
+            start,
+            Some(start),
+            Duration::from_secs(2),
+            async { Ok::<_, ()>(Ok(g.validate(Some(&q), 0, now, checked).unwrap_err())) },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(refusal.code, "ENTRY_SIGNAL_CHANGED");
+        assert_eq!(refusal.reason, "back_inside_range");
+        assert_eq!(refusal.evidence["orb_crossing_to_check_ms"], 200);
+        assert_eq!(refusal.evidence["ask"]["receipt_age_ms"], 0);
+        let stale = g
+            .validate(
+                Some(&q),
+                0,
+                now + chrono::Duration::milliseconds(2001),
+                checked,
+            )
+            .unwrap_err();
+        assert_eq!(stale.reason, "orb_quote_stale");
+        let outside = Quote {
+            bid: Some((27849.2, now)),
+            ask: Some((27850.3, now)),
+        };
+        assert_eq!(
+            g.validate(Some(&outside), 0, now, checked)
+                .unwrap_err()
+                .reason,
+            "orb_margin_proof_missing"
+        );
     }
 
     #[test]
