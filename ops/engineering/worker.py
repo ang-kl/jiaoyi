@@ -1770,6 +1770,8 @@ def main():
     direction.add_argument("--date", type=dt.date.fromisoformat, help="SGT date (YYYY-MM-DD), default latest saved")
     direction.add_argument("--ledger", action="store_true", help="read private candidate and broker-deal evidence for an explicit date")
     direction.add_argument("--statement", type=Path, help="reconcile cTrader CSV deal IDs against the selected ledger day")
+    direction.add_argument("--session-open", type=dt.datetime.fromisoformat,
+                           help="read evidence for one completed 95-minute cash ORB entry window (ISO with offset)")
     enqueue = sub.add_parser("enqueue")
     enqueue.add_argument("task")
     acceptance = sub.add_parser("accept-repository", help="register private, exact approved artifact receipts; no inference or deployment")
@@ -1777,6 +1779,27 @@ def main():
     acceptance.add_argument("--receipt", required=True)
     args = p.parse_args()
     if args.command == "direction-report":
+        if args.session_open is not None:
+            start = args.session_open
+            if start.utcoffset() is None or args.date or args.ledger or args.statement:
+                p.error("--session-open requires an offset and is used without date, ledger or statement")
+            end = start + dt.timedelta(minutes=95)
+            if end > dt.datetime.now(dt.timezone.utc):
+                p.error("the entry window is still open")
+            from monitoring.direction_report import summarize_direction_evidence
+            from monitoring.direction_source import ACCOUNTS, collect_direction_evidence
+            account = ACCOUNTS[args.account]
+            # Include an expiry receipt written on the boundary. Use an exclusive end.
+            cutoff = min(end + dt.timedelta(seconds=1), dt.datetime.now(dt.timezone.utc))
+            evidence = collect_direction_evidence(os.environ, start, cutoff, account)
+            report = summarize_direction_evidence(evidence, account)
+            rows = report["cash_session_last_observation"]
+            print(json.dumps({"account": args.account, "open": start.isoformat(),
+                              "end_exclusive": cutoff.isoformat(), "coverage": report["status"],
+                              "source_reason": evidence.get("reason"),
+                              "sessions": None if rows is None else [
+                                  r for r in rows if dt.datetime.fromisoformat(r["open"]) == start]}, indent=2))
+            return
         if args.statement and not args.ledger:
             p.error("--statement requires --ledger")
         if args.ledger:

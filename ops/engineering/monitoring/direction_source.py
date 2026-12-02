@@ -52,6 +52,7 @@ def collect_direction_evidence(env, start, end, account=ACCOUNT_ID, *, ledger=Fa
             return _unavailable('readonly_evidence_invalid')
         return {'status': 'ok', 'account_id': account, 'window_start': start.isoformat(),
                 'window_end': end.isoformat(), 'decisions_complete': True, 'orders_complete': True,
+                'session_samples': payload.get('session_samples') or [],
                 'readiness': payload.get('readiness'), 'decisions': payload['decisions'], 'orders': payload['orders'],
                 's1_receipts': payload.get('s1_receipts') or [], 's1_decisions': payload.get('s1_decisions') or [],
                 's1_complete': payload.get('s1_complete') is True,
