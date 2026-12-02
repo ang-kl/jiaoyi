@@ -627,7 +627,7 @@ pub(crate) async fn check_with_symbols(
             .filter(|v| *v > 0)
             .collect();
         let fresh;
-        let available = warm.and_then(|s| s.estimates.get(&id));
+        let available = warm.and_then(|s| s.estimate(id));
         let cached = available.filter(|r| {
             volumes
                 .iter()

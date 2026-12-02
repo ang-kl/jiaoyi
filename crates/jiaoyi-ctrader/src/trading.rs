@@ -1295,7 +1295,7 @@ pub async fn send_entry_with_orb_inputs<L: Ledger>(
     }
     let mut guard = guard.clone();
     if let Some(snapshot) = warm {
-        guard.expires = guard.expires.min(snapshot.expires());
+        guard.expires = guard.expires.min(snapshot.book_expires());
     }
     if matches!(
         guard.signal,

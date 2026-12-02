@@ -854,6 +854,14 @@ impl Connection {
                 got: res.ctid_trader_account_id,
             });
         }
+        // Reauthorising on the same socket invalidates prior book and margin proofs.
+        self.entry_state
+            .lock()
+            .unwrap()
+            .revisions
+            .entry(account.id())
+            .and_modify(|revision| *revision = revision.saturating_add(1))
+            .or_insert(0);
         Ok(AccountSession {
             conn: self,
             account: account.clone(),

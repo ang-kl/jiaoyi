@@ -290,7 +290,7 @@ impl Trader<'_, '_> {
             .orb_prepared
             .as_ref()
             .and_then(|rx| rx.borrow().clone())
-            .filter(|s| s.usable_at_crossing(self.session, &namespace, id, deadline));
+            .filter(|s| s.usable_at_crossing(self.session, &namespace, id));
         // The exposure reader still reads durable intents before the broker book.
         // Independent equity reads can overlap it while the account lock is held.
         let exposure_read =
@@ -546,19 +546,26 @@ pub async fn prepare_breakout_margin(
     rules: &Rules,
     candidates: &[(i64, i64)],
     stop_hints: &HashMap<i64, i64>,
+    previous: Option<&gate::orb::PreparedOrb>,
 ) -> Result<gate::orb::PreparedOrb, String> {
-    gate::orb::prepare_orb_with_book(session, ledger, candidates, |prep, id, minimum| {
-        let stop = *stop_hints.get(&id)?;
-        // Live uses the minimum even when the contract needs a currency conversion.
-        if rules.live {
-            return Some(minimum);
-        }
-        let (trader, pnl, limits) = prep.deposit_quoted_sizing_inputs(id)?;
-        let equity = crate::trading::equity_from_broker(trader, pnl).ok()?;
-        size(rules, equity, stop, 1.0, &limits, 0)
-            .ok()
-            .map(|s| s.volume)
-    })
+    gate::orb::prepare_orb_with_book(
+        session,
+        ledger,
+        candidates,
+        previous,
+        |prep, id, minimum| {
+            let stop = *stop_hints.get(&id)?;
+            // Live uses the minimum even when the contract needs a currency conversion.
+            if rules.live {
+                return Some(minimum);
+            }
+            let (trader, pnl, limits, conversion) = prep.sizing_inputs(session, id)?;
+            let equity = crate::trading::equity_from_broker(trader, pnl).ok()?;
+            size(rules, equity, stop, conversion, &limits, 0)
+                .ok()
+                .map(|s| s.volume)
+        },
+    )
     .await
 }
 
@@ -593,10 +600,7 @@ pub(super) async fn warm_account(
                     fast_observations::cash_window(name, now)
                         .map(|(_, s)| s)
                         .or_else(|| orb::window(name, now, RangeLength::Five))
-                        .is_some_and(|s| {
-                            now >= s.open + chrono::Duration::minutes(5)
-                                - chrono::Duration::seconds(5)
-                        })
+                        .is_some_and(|s| now >= s.open + chrono::Duration::minutes(5))
                 };
                 needs_inputs.then_some((id, *min))
             })
@@ -614,8 +618,16 @@ pub(super) async fn warm_account(
                     .then_some((id, stop))
             })
             .collect();
-        if let Ok(snapshot) =
-            prepare_breakout_margin(session, &ledger, rules, &candidates, &hints).await
+        let previous = out.borrow().clone();
+        if let Ok(snapshot) = prepare_breakout_margin(
+            session,
+            &ledger,
+            rules,
+            &candidates,
+            &hints,
+            previous.as_deref(),
+        )
+        .await
         {
             out.send_replace(Some(Arc::new(snapshot)));
         }
