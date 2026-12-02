@@ -15,7 +15,7 @@ def _unavailable(reason):
     return {'status': 'unavailable', 'reason': reason}
 
 
-def collect_direction_evidence(env, start, end, account=ACCOUNT_ID):
+def collect_direction_evidence(env, start, end, account=ACCOUNT_ID, *, ledger=False):
     """Read one bounded repeatable snapshot. Receipt times use the application's clock."""
     try:
         start, end = _clock(start), _clock(end)
@@ -33,7 +33,7 @@ def collect_direction_evidence(env, start, end, account=ACCOUNT_ID):
         pg_env['PGAPPNAME'] = 'jiaoyi-direction-report'
         result = subprocess.run(
             ['psql', '-X', '-q', '-A', '-t', '-w', '--set=ON_ERROR_STOP=1',
-             '--set', f'account={account}', '--set', f'since={start.isoformat()}', '--set', f'until={end.isoformat()}'],
+             '--set', f'ledger={str(ledger).lower()}', '--set', f'account={account}', '--set', f'since={start.isoformat()}', '--set', f'until={end.isoformat()}'],
             input=SQL_PATH.read_text(), text=True, capture_output=True, env=pg_env,
             timeout=5, check=False)
         if result.returncode:
@@ -53,6 +53,8 @@ def collect_direction_evidence(env, start, end, account=ACCOUNT_ID):
         return {'status': 'ok', 'account_id': account, 'window_start': start.isoformat(),
                 'window_end': end.isoformat(), 'decisions_complete': True, 'orders_complete': True,
                 'readiness': payload.get('readiness'), 'decisions': payload['decisions'], 'orders': payload['orders'],
+                's1_receipts': payload.get('s1_receipts') or [], 's1_decisions': payload.get('s1_decisions') or [],
+                's1_complete': payload.get('s1_complete') is True,
                 'closes': payload.get('closes') if payload.get('closes_complete') is True else None,
                 'history_complete': payload.get('history_complete') is True}
     except FileNotFoundError:

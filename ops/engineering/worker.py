@@ -1768,6 +1768,8 @@ def main():
     direction = sub.add_parser("direction-report", help="read a saved private daily account S3 direction report")
     direction.add_argument("--account", choices=("demo", "live"), default="demo")
     direction.add_argument("--date", type=dt.date.fromisoformat, help="SGT date (YYYY-MM-DD), default latest saved")
+    direction.add_argument("--ledger", action="store_true", help="read private candidate and broker-deal evidence for an explicit date")
+    direction.add_argument("--statement", type=Path, help="reconcile cTrader CSV deal IDs against the selected ledger day")
     enqueue = sub.add_parser("enqueue")
     enqueue.add_argument("task")
     acceptance = sub.add_parser("accept-repository", help="register private, exact approved artifact receipts; no inference or deployment")
@@ -1775,6 +1777,24 @@ def main():
     acceptance.add_argument("--receipt", required=True)
     args = p.parse_args()
     if args.command == "direction-report":
+        if args.statement and not args.ledger:
+            p.error("--statement requires --ledger")
+        if args.ledger:
+            if args.date is None:
+                p.error("--ledger requires --date")
+            from monitoring.direction_schedule import SGT
+            from monitoring.direction_source import ACCOUNTS, collect_direction_evidence
+            from monitoring.candidate_ledger import candidate_ledger, reconcile_statement
+            start = dt.datetime.combine(args.date, dt.time(), SGT)
+            account = ACCOUNTS[args.account]
+            evidence = collect_direction_evidence(os.environ, start, start + dt.timedelta(days=1), account, ledger=True)
+            report = candidate_ledger(evidence, account)
+            if args.statement:
+                deals = reconcile_statement(args.statement, report, account)
+                report["statement_deals"] = [d for d in deals if dt.datetime.strptime(
+                    d["closed_sgt"].split(".")[0], "%d %b %Y %H:%M:%S").date() == args.date]
+            print(json.dumps(report, indent=2))
+            return
         from monitoring.direction_schedule import read_saved_report
         path = Path(os.environ.get("ENGINEERING_STATE_DIR", "/data")) / Store.database_path
         try:

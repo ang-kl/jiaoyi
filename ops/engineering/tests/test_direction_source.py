@@ -51,6 +51,7 @@ class SourceTests(unittest.TestCase):
         self.assertTrue(container in ('jiaoyi-direction-test-postgres', 'jiaoyi-dev-postgres')
                         or re.fullmatch(r'[0-9a-f]{12,64}', container), 'expected a test container name or ID')
         sql = """
+CREATE TEMP TABLE strategy1_fills(id bigint,account_id bigint,entry_key text,kind text,detail jsonb,symbol text,side text,position_id bigint,outcome text,sent_at timestamptz,answered_at timestamptz,label text);
 CREATE TEMP TABLE strategy3_fills(id bigint,account_id bigint,entry_key text,kind text,detail jsonb);
 CREATE TEMP TABLE deal_fetches(account_id bigint,window_from timestamptz,window_to timestamptz,fetched_at timestamptz,status text,complete boolean,error text);
 CREATE TEMP TABLE deals(account_id bigint,position_id bigint,deal_id bigint,order_id bigint,broker_symbol_id bigint,
@@ -91,11 +92,11 @@ FROM (VALUES
  ('unresolved','ORDER_FILLED',1,22,interval '1 day'),
  ('unknown_day','ORDER_ACCEPTED',NULL,NULL,interval '30 seconds')) cases(key,kind,qty,pid,delta);
 """
-        def query(fixture, account=source.ACCOUNT_ID):
+        def query(fixture, account=source.ACCOUNT_ID, ledger=False):
             result = subprocess.run(
                 ['docker','exec','-i',container,'sh','-c',
                  'exec psql -X -q -A -t -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" "$@"','sh',
-                 '--set=ON_ERROR_STOP=1','--set',f'account={account}','--set',f'since={START.isoformat()}','--set',f'until={END.isoformat()}'],
+                 '--set=ON_ERROR_STOP=1','--set',f'ledger={str(ledger).lower()}','--set',f'account={account}','--set',f'since={START.isoformat()}','--set',f'until={END.isoformat()}'],
                 input=fixture + source.SQL_PATH.read_text(), text=True, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
             return json.loads(result.stdout)
@@ -130,6 +131,13 @@ INSERT INTO deals VALUES
         self.assertTrue(cash['history_complete'])
         self.assertEqual([r['entry_key'] for r in cash['closes']], ['s3:late'])
         self.assertEqual(cash['closes'][0]['close_gross_profit'], 1010)
+        private = query(with_closes + """
+INSERT INTO strategy3_fills VALUES
+ (1,46130058,'s3-broker:46130058:20:701','broker_exit','{"reason":"stop_loss"}'),
+ (2,46130058,'s3-broker:46130058:20:701','broker_exit','{"reason":"stop_loss"}');
+""", ledger=True)
+        self.assertEqual([(c['deal_id'],c['exit_reason']) for c in private['closes']], [(701,'stop_loss')])
+        self.assertEqual([d['id'] for d in private['s1_decisions']], [4])
         mixed = query(with_closes + """
 INSERT INTO deals VALUES (46130058,20,705,899,1,'BUY',5,'FILLED',false,:'since',2,NULL,NULL,NULL,NULL,NULL);
 """)
