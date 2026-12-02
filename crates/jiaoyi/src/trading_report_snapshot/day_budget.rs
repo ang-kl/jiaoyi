@@ -18,6 +18,7 @@ pub(super) async fn observe(
     };
     if detail["environment"] != expected.0
         || read.trader.trader_login != Some(expected.1)
+        || read.trader.access_rights != Some(0)
         || read.trader.ctid_trader_account_id != account
         || detail["currency"] != "USD"
         || detail["source_complete"] != true

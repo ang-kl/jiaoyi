@@ -2,6 +2,7 @@
 CREATE TABLE day_budget_policy (
     account_id bigint PRIMARY KEY,
     enabled boolean NOT NULL DEFAULT false,
+    activated_at timestamptz,
     admission_seq bigint NOT NULL DEFAULT 0
 );
 INSERT INTO day_budget_policy(account_id) VALUES (43002148),(46130058);
@@ -25,6 +26,25 @@ CREATE TABLE day_budget_observations (
     costs_per_unit jsonb NOT NULL,
     FOREIGN KEY(account_id,sgt_day) REFERENCES day_budget_opening
 );
+-- Activation records the real start time and requires a current broker funding
+-- observation for this account. Disabling affects new entries only.
+CREATE FUNCTION activate_account_day_budget() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.enabled AND NOT OLD.enabled THEN
+        IF NOT EXISTS(SELECT 1 FROM day_budget_observations
+            WHERE account_id=NEW.account_id
+              AND sgt_day=(clock_timestamp() AT TIME ZONE 'Asia/Singapore')::date
+              AND observed_at BETWEEN clock_timestamp()-interval '2 minutes' AND clock_timestamp()
+              AND costs_per_unit <> '{}'::jsonb) THEN
+            RAISE EXCEPTION 'DAY_BUDGET_UNVERIFIED: no current broker observation for activation';
+        END IF;
+        NEW.activated_at := clock_timestamp();
+    END IF;
+    RETURN NEW;
+END $$;
+CREATE TRIGGER record_day_budget_activation BEFORE UPDATE OF enabled ON day_budget_policy
+    FOR EACH ROW EXECUTE FUNCTION activate_account_day_budget();
+
 ALTER TABLE trading_intents ADD COLUMN day_budget_proof jsonb;
 CREATE TABLE day_budget_reservations (
     entry_key text PRIMARY KEY REFERENCES trading_intents(entry_key),
@@ -67,7 +87,7 @@ BEGIN
     current_cash := (p->>'balance')::numeric;
     equity := (p->>'equity')::numeric;
     stop_loss := (p->>'stop_loss')::numeric;
-    IF equity IS NULL OR equity <= 0 OR current_cash IS NULL OR current_cash <= 0 OR
+    IF (p->>'access_rights')::integer IS DISTINCT FROM 0 OR equity IS NULL OR equity <= 0 OR current_cash IS NULL OR current_cash <= 0 OR
        stop_loss IS NULL OR stop_loss < 0 OR NEW.risk IS NULL OR NEW.risk <= 0 OR
        NEW.volume IS NULL OR NEW.volume <= 0 OR
        jsonb_typeof(p->'gross_volume') IS DISTINCT FROM 'object' OR

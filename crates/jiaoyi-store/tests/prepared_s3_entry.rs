@@ -107,9 +107,9 @@ async fn settings_update_winning_the_row_lock_prevents_stale_prepared_intent(poo
 #[sqlx::test(migrator = "store::MIGRATOR")]
 async fn ordinary_and_prepared_share_durable_singapore_day_headroom(pool: PgPool) {
     for sql in [
-        "UPDATE day_budget_policy SET enabled=true",
         "INSERT INTO day_budget_opening SELECT account_id,(now() AT TIME ZONE 'Asia/Singapore')::date,2000,'test' FROM day_budget_policy",
         r#"INSERT INTO day_budget_observations SELECT account_id,sgt_day,now(),7,0,'{"9":1}' FROM day_budget_opening"#,
+        "UPDATE day_budget_policy SET enabled=true",
     ] {
         sqlx::query(sql).execute(&pool).await.unwrap();
     }
@@ -117,8 +117,10 @@ async fn ordinary_and_prepared_share_durable_singapore_day_headroom(pool: PgPool
     a.account_id = 43002148;
     a.risk = Some(49.);
     a.volume = Some(100);
-    a.day_budget_proof = Some(serde_json::json!({"started":Utc::now(),"balance_version":7,
-        "equity":1990,"balance":1990,"stop_loss":49,"gross_volume":{"9":100}}));
+    a.day_budget_proof = Some(
+        serde_json::json!({"started":Utc::now(),"balance_version":7,"access_rights":0,
+        "equity":1990,"balance":1990,"stop_loss":49,"gross_volume":{"9":100}}),
+    );
     let (mut b, mut order) = rows(&pool, "daily-orb").await;
     b = ts::IntentRow {
         entry_key: b.entry_key,

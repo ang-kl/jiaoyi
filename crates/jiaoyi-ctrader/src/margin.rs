@@ -796,6 +796,7 @@ pub(crate) async fn check_with_symbols(
                     .collect();
                 serde_json::json!({
                     "started": started, "balance_version": trader.balance_version,
+                    "access_rights": trader.access_rights,
                     "balance": money(trader.balance, trader.money_digits).ok(),
                     "equity": equity, "stop_loss": (equity - stress * projected / 100.0).max(0.0),
                     "gross_volume": gross_volume
