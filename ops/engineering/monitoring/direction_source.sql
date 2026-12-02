@@ -3,6 +3,11 @@ SET LOCAL statement_timeout = '4500ms';
 SET LOCAL lock_timeout = '300ms';
 SET LOCAL TIME ZONE 'UTC';
 
+\if :{?ledger}
+\else
+\set ledger false
+\endif
+
 WITH bounds AS (
     SELECT :'since'::timestamptz AS since, :'until'::timestamptz AS until
 ), scope AS (
@@ -31,7 +36,7 @@ WITH bounds AS (
     FROM decision_groups g JOIN trading_decisions d USING(id)
 ), decisions AS (
     SELECT id, at, symbol, kind, reason, occurrences, jsonb_strip_nulls(jsonb_build_object(
-        'production_policy',detail->'production_policy','prereg_hash',detail->'prereg_hash',
+        'entry_key',detail->'entry_key','production_policy',detail->'production_policy','prereg_hash',detail->'prereg_hash',
         'session',detail->'session','open_at',detail->'open_at','session_date',detail->'session_date',
         'decision_mark',detail->'decision_mark','decided_at',detail->'decided_at','at',detail->'at',
         'open',detail->'open','macro_context',detail->'macro_context','band',detail->'band',
@@ -59,7 +64,7 @@ WITH bounds AS (
 ), opens AS MATERIALIZED (
     SELECT o.account_id,o.entry_key,o.symbol,
            CASE WHEN o.side=i.side AND o.symbol_id=i.symbol_id THEN o.side END AS side,
-           o.decided_at,i.created_at,i.client_msg_id,
+           o.detail->>'production_policy' AS policy,o.decided_at,i.created_at,i.client_msg_id,
            COALESCE(o.detail#>>'{setup,session,open}',o.detail#>>'{session,open}') AS session_open,
            o.detail#>'{cost,total}' AS estimated_cost, o.detail#>'{setup,entry}' AS trigger_price_e5, o.detail#>>'{armed,armed_at}' AS armed_at
     FROM trading_intents i JOIN scope USING(account_id)
@@ -73,7 +78,7 @@ WITH bounds AS (
           AND e.received_at >= b.since AND e.received_at < b.until))
     ORDER BY o.decided_at,o.entry_key LIMIT 513
 ), order_rows AS (
-    SELECT o.entry_key,o.symbol,o.side,o.decided_at,o.session_open,o.armed_at,o.estimated_cost,o.trigger_price_e5,o.created_at AS intent_at,
+    SELECT o.entry_key,o.symbol,o.side,o.policy,o.decided_at,o.session_open,o.armed_at,o.estimated_cost,o.trigger_price_e5,o.created_at AS intent_at,
            -- The oddly named validation receipt is persisted only AFTER a successful guarded socket write.
            -- Broker acknowledgement alone bounds a submission between intent and reply. If that interval
            -- crosses the report start we cannot assign the actual send to either day.
@@ -106,8 +111,20 @@ WITH bounds AS (
                 AND e.received_at >= o.created_at AND e.received_at < b.until
         ) receipts
     ) e
+), s1_receipts AS MATERIALIZED (
+    SELECT f.entry_key,f.symbol,f.side,f.position_id,f.outcome,f.sent_at,f.answered_at
+    FROM strategy1_fills f JOIN scope USING(account_id), bounds b
+    WHERE :'ledger'::boolean AND f.label='jiaoyi-s1' AND f.kind='open'
+      AND coalesce(f.answered_at,f.sent_at)>=b.since AND coalesce(f.answered_at,f.sent_at)<b.until
+    ORDER BY f.id LIMIT 513
+), s1_decisions AS MATERIALIZED (
+    SELECT d.id,d.at,d.symbol,d.kind,d.reason,d.detail->>'entry_key' AS entry_key
+    FROM trading_decisions d JOIN scope USING(account_id), bounds b
+    WHERE :'ledger'::boolean AND d.kind IN ('signal_held','sent','refused','skip')
+      AND d.at>=b.since AND d.at<b.until AND d.symbol IS NOT NULL
+    ORDER BY d.at,d.id LIMIT 4097
 ), closes AS MATERIALIZED (
-    SELECT d.account_id,d.position_id,d.deal_status,d.money_digits,d.close_money_digits,
+    SELECT d.account_id,d.position_id,d.order_id,d.deal_id,d.executed_at,d.deal_status,d.money_digits,d.close_money_digits,
            d.close_gross_profit,d.close_swap,d.close_commission,d.close_pnl_conversion_fee
     FROM deals d JOIN scope USING(account_id),bounds b
     WHERE d.is_closing AND d.filled_volume>0 AND d.executed_at>=b.since AND d.executed_at<b.until
@@ -129,6 +146,16 @@ WITH bounds AS (
             AND i.kind='open' AND s.kind='open' AND s.label='jiaoyi-s3' AND i.entry_key LIKE 's3:%'
             AND s.symbol_id=d.broker_symbol_id AND i.symbol_id=s.symbol_id
             AND i.side=s.side AND s.side=lower(d.trade_side)
+        UNION ALL
+        SELECT DISTINCT i.entry_key,f.symbol,f.side,'s1' FROM trading_events e
+        JOIN trading_intents i USING(account_id,entry_key) JOIN strategy1_fills f USING(account_id,entry_key)
+        WHERE :'ledger'::boolean AND e.account_id=d.account_id AND e.position_id=d.position_id
+          AND e.volume>0 AND (e.order_id=d.order_id OR e.deal_id=d.deal_id)
+          AND e.kind IN ('ORDER_FILLED','ORDER_PARTIAL_FILL','RECONCILED_FILL','RECONCILED_PARTIAL_FILL')
+          AND (e.client_msg_id=i.client_msg_id OR e.kind IN ('RECONCILED_FILL','RECONCILED_PARTIAL_FILL'))
+          AND i.kind='open' AND i.entry_key LIKE 's1:%' AND i.symbol_id=d.broker_symbol_id
+          AND f.kind='open' AND f.label='jiaoyi-s1' AND f.position_id=d.position_id
+          AND f.side=i.side AND f.side=lower(d.trade_side)
     ) o ON true
     WHERE NOT d.is_closing AND d.filled_volume>0 AND d.executed_at<(SELECT until FROM bounds)
     GROUP BY p.account_id,p.position_id
@@ -138,15 +165,27 @@ WITH bounds AS (
            WHERE c.account_id=p.account_id AND c.position_id=p.position_id AND c.is_closing
              AND c.executed_at<(SELECT until FROM bounds))
 ), cash AS (
-    SELECT a.entry_key,a.symbol,a.side,a.policy,c.deal_status,c.money_digits,c.close_money_digits,
+    SELECT c.deal_id,c.order_id,c.position_id,c.executed_at,
+           coalesce(s3.detail->>'reason',s1.detail->>'reason') AS exit_reason,
+           s1.symbol AS s1_exit_symbol,
+           a.entry_key,a.symbol,a.side,a.policy,c.deal_status,c.money_digits,c.close_money_digits,
            c.close_gross_profit,c.close_swap,c.close_commission,c.close_pnl_conversion_fee
     FROM closes c LEFT JOIN attribution a USING(account_id,position_id)
+    LEFT JOIN LATERAL (SELECT f.detail FROM strategy3_fills f
+        WHERE f.account_id=c.account_id AND f.kind='broker_exit'
+        AND f.entry_key='s3-broker:'||c.account_id||':'||c.position_id||':'||c.deal_id
+        ORDER BY f.id DESC LIMIT 1) s3 ON true
+    LEFT JOIN strategy1_fills s1 ON s1.account_id=c.account_id AND s1.kind='broker_exit'
+        AND s1.entry_key='s1-broker:'||c.account_id||':'||c.position_id||':'||c.deal_id
 )
 SELECT jsonb_build_object(
     'transaction_read_only',current_setting('transaction_read_only'),
     'readiness',(SELECT d.detail FROM trading_decisions d JOIN scope USING(account_id),bounds b
         WHERE d.kind='opening_range_readiness' AND d.at>=b.since AND d.at<b.until ORDER BY d.at DESC,d.id DESC LIMIT 1),
     'verified_account',(SELECT account_id FROM scope),
+    's1_receipts',(SELECT jsonb_agg(to_jsonb(f)) FROM s1_receipts f),
+    's1_decisions',(SELECT jsonb_agg(to_jsonb(d)) FROM s1_decisions d),
+    's1_complete',(SELECT count(*)<=512 FROM s1_receipts) AND (SELECT count(*)<=4096 FROM s1_decisions),
     'closes_complete',(SELECT count(*)<=2048 FROM closes),
     'history_complete',COALESCE((SELECT range_agg(tstzrange(f.window_from,f.window_to,'[)'))
         @> tstzrange(b.since,b.until,'[)') FROM deal_fetches f JOIN scope USING(account_id),bounds b
