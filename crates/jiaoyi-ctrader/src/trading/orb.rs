@@ -10,38 +10,37 @@ pub struct PreparedOrb {
     epoch: u64,
     generation: u64,
     pub(super) revision: u64,
-    started: Instant,
+    book_completed_at: Instant,
     pub(crate) trader: pb::ProtoOaTrader,
     pub(crate) book: pb::ProtoOaReconcileRes,
     pub(crate) pnl: pb::ProtoOaGetPositionUnrealizedPnLRes,
     pub(crate) calls: pb::ProtoOaMarginCallListRes,
     pub(crate) symbols: pb::ProtoOaSymbolsListRes,
     pub(super) contracts: pb::ProtoOaSymbolByIdRes,
-    pub(crate) estimates: HashMap<i64, pb::ProtoOaExpectedMarginRes>,
+    estimates: HashMap<i64, (Instant, pb::ProtoOaExpectedMarginRes)>,
 }
 
 impl PreparedOrb {
-    pub fn expires(&self) -> Instant {
-        self.started + PREPARED_ENTRY_MAX_AGE
+    pub fn book_expires(&self) -> Instant {
+        self.book_completed_at + PREPARED_ENTRY_MAX_AGE
     }
     pub fn current(&self, session: &AccountSession<'_>, namespace: &str) -> bool {
         self.account == session.account().id()
             && namespace == self.namespace
-            && Instant::now() < self.expires()
+            && Instant::now() < self.book_expires()
             && self.generation == session.connection().entry_generation()
             && self.revision == session.connection().entry_revision(self.account)
             && self.epoch == entry_epoch(namespace, self.account, false)
     }
-    /// A receipt must stay valid through the entry deadline. Record why the
-    /// actor discarded it, so the margin reader can attribute its cold reads.
+    /// Check the book at crossing. The writer independently caps its deadline
+    /// at book expiry. Record why the actor discarded a receipt.
     pub fn usable_at_crossing(
         &self,
         session: &AccountSession<'_>,
         namespace: &str,
         id: i64,
-        deadline: Instant,
     ) -> bool {
-        let reason = if self.expires() < deadline || Instant::now() >= self.expires() {
+        let reason = if Instant::now() >= self.book_expires() {
             "receipt_expired"
         } else if self.account != session.account().id() || self.namespace != namespace {
             "receipt_identity_mismatch"
@@ -58,23 +57,50 @@ impl PreparedOrb {
     pub fn covers(&self, id: i64) -> bool {
         self.contracts.symbol.iter().any(|s| s.symbol_id == id)
     }
-    /// Advisory inputs only. A conversion of one is valid solely when the
-    /// instrument settles in the deposit asset. Other instruments still warm
-    /// held volumes and the minimum and fall back to exact reads at the crossing.
-    pub fn deposit_quoted_sizing_inputs(
+    /// Advisory sizing only. Use a fresh direct or inverse conversion if the
+    /// contract settles in a different currency. The actor sizes again at entry.
+    pub fn sizing_inputs(
         &self,
+        session: &AccountSession<'_>,
         id: i64,
     ) -> Option<(
         &pb::ProtoOaTrader,
         &pb::ProtoOaGetPositionUnrealizedPnLRes,
         VolumeLimits,
+        f64,
     )> {
         let mut assets = self.symbols.symbol.iter().filter(|s| s.symbol_id == id);
-        if assets.next()?.quote_asset_id != Some(self.trader.deposit_asset_id)
-            || assets.next().is_some()
-        {
+        let quote = assets.next()?.quote_asset_id?;
+        if assets.next().is_some() {
             return None;
         }
+        let deposit = self.trader.deposit_asset_id;
+        let fresh_mid = |base, counter| {
+            let mut pairs = self
+                .symbols
+                .symbol
+                .iter()
+                .filter(|s| s.base_asset_id == Some(base) && s.quote_asset_id == Some(counter));
+            let pair = pairs.next()?;
+            if pairs.next().is_some() {
+                return None;
+            }
+            let q = session
+                .connection()
+                .quote_snapshot(self.account, pair.symbol_id)?;
+            let (bid, bid_at) = q.bid?;
+            let (ask, ask_at) = q.ask?;
+            let now = Utc::now();
+            let fresh =
+                |at| (0..=2_000).contains(&now.signed_duration_since(at).num_milliseconds());
+            (fresh(bid_at) && fresh(ask_at) && bid > 0.0 && ask >= bid && ask.is_finite())
+                .then_some((bid + ask) * 0.5)
+        };
+        let conversion = if quote == deposit {
+            1.0
+        } else {
+            fresh_mid(quote, deposit).or_else(|| fresh_mid(deposit, quote).map(|m| 1.0 / m))?
+        };
         let mut contracts = self.contracts.symbol.iter().filter(|s| s.symbol_id == id);
         let s = contracts.next()?;
         if contracts.next().is_some() {
@@ -89,7 +115,43 @@ impl PreparedOrb {
                 step: s.step_volume?,
                 digits: s.digits,
             },
+            conversion,
         ))
+    }
+
+    pub(crate) fn estimate(&self, id: i64) -> Option<&pb::ProtoOaExpectedMarginRes> {
+        let (expires, response) = self.estimates.get(&id)?;
+        (Instant::now() < *expires).then_some(response)
+    }
+
+    fn reuse_estimates(&mut self, previous: &Self, requests: &[(i64, Vec<i64>)]) {
+        if self.account != previous.account
+            || self.namespace != previous.namespace
+            || self.generation != previous.generation
+            || self.revision != previous.revision
+            || self.epoch != previous.epoch
+            || self.trader != previous.trader
+            || self.symbols != previous.symbols
+        {
+            return;
+        }
+        for (id, volumes) in requests {
+            let same_contract = self.contracts.symbol.iter().find(|s| s.symbol_id == *id)
+                == previous
+                    .contracts
+                    .symbol
+                    .iter()
+                    .find(|s| s.symbol_id == *id);
+            if same_contract
+                && previous.estimate(*id).is_some_and(|r| {
+                    volumes
+                        .iter()
+                        .all(|v| r.margin.iter().any(|m| m.volume == *v))
+                })
+            {
+                self.estimates.insert(*id, previous.estimates[id].clone());
+            }
+        }
     }
 
     async fn prefetch(
@@ -101,14 +163,14 @@ impl PreparedOrb {
         let fetch = async |item: Option<&(i64, Vec<i64>)>| {
             let (id, volumes) = item?;
             let reply = session.expected_margin(*id, volumes.clone()).await.ok()?;
-            Some((*id, reply))
+            Some((*id, (Instant::now() + Duration::from_secs(60), reply)))
         };
         for batch in requests.chunks(width) {
             // Avoid queuing new broker reads beyond the original receipt TTL.
             if !self.current(session, &self.namespace) {
                 return Err("ORB account changed or preparation expired".into());
             }
-            let responses = tokio::time::timeout_at(self.expires(), async {
+            let responses = tokio::time::timeout_at(self.book_expires(), async {
                 tokio::join!(
                     fetch(batch.first()),
                     fetch(batch.get(1)),
@@ -219,7 +281,7 @@ fn estimate_requests(
         .map(|(id, v)| (id, v.into_iter().collect()))
         .collect();
     requests.sort_by_key(|(id, _)| (!predicted.contains(id), !occupied.contains(id), *id));
-    requests.truncate(PREFETCH_SYMBOL_BUDGET);
+
     Ok(requests)
 }
 
@@ -233,24 +295,29 @@ async fn read_inputs<L: Ledger>(
     let epoch = entry_epoch(&namespace, account, false);
     let generation = session.connection().entry_generation();
     let revision = session.connection().entry_revision(account);
-    let started = Instant::now();
+
     let ids = contracts.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-    let (trader, book, pnl, calls, symbols, calendars) = tokio::try_join!(
-        session.trader(),
-        session.margin_book(),
-        session.unrealized_pnl(),
-        session.margin_calls(),
-        session.cached_symbols_list(),
-        session.symbols_by_id(&ids)
-    )
-    .map_err(|e| e.to_string())?;
+    let (trader, book, pnl, calls, symbols, calendars) =
+        tokio::time::timeout(PREPARED_ENTRY_MAX_AGE, async {
+            tokio::try_join!(
+                session.trader(),
+                session.margin_book(),
+                session.unrealized_pnl(),
+                session.margin_calls(),
+                session.cached_symbols_list(),
+                session.symbols_by_id(&ids)
+            )
+        })
+        .await
+        .map_err(|_| "ORB book reads expired")?
+        .map_err(|e| e.to_string())?;
     let prep = PreparedOrb {
         account,
         namespace,
         epoch,
         generation,
         revision,
-        started,
+        book_completed_at: Instant::now(),
         trader,
         book,
         pnl,
@@ -285,6 +352,7 @@ pub async fn prepare_orb_with_book<L: Ledger>(
     session: &AccountSession<'_>,
     ledger: &L,
     contracts: &[(i64, i64)],
+    previous: Option<&PreparedOrb>,
     hint: impl Fn(&PreparedOrb, i64, i64) -> Option<i64>,
 ) -> Result<PreparedOrb, String> {
     let mut prep = read_inputs(session, ledger, contracts).await?;
@@ -292,7 +360,12 @@ pub async fn prepare_orb_with_book<L: Ledger>(
         .iter()
         .map(|&(id, min)| (id, min, hint(&prep, id, min)))
         .collect();
-    let requests = estimate_requests(&prep.book, &candidates)?;
+    let mut requests = estimate_requests(&prep.book, &candidates)?;
+    if let Some(previous) = previous {
+        prep.reuse_estimates(previous, &requests);
+    }
+    requests.retain(|(id, _)| !prep.estimates.contains_key(id));
+    requests.truncate(PREFETCH_SYMBOL_BUDGET);
     prep.prefetch(session, &requests, PREFETCH_WIDTH).await?;
     Ok(prep)
 }
@@ -563,14 +636,14 @@ mod margin_diagnostic_tests {
             book.position.push(position(id, 1, 20))
         }
         let plan = estimate_requests(&book, &[(99, 2, Some(6))]).unwrap();
-        assert_eq!(plan.len(), PREFETCH_SYMBOL_BUDGET);
+        assert_eq!(plan.len(), 13);
         assert_eq!(plan[0], (99, vec![8, 10, 14, 15, 18, 20, 24]));
         assert_eq!(plan[1], (1, vec![20]));
         let mut busy: Vec<_> = (200..220).map(|id| (id, 2, None)).collect();
         busy.push((400, 2, Some(8)));
         let limited = estimate_requests(&book, &busy).unwrap();
         assert_eq!(limited[0], (400, vec![2, 8]));
-        assert!(limited[1..].iter().all(|(id, _)| *id < 200));
+        assert!(limited[1..=13].iter().all(|(id, _)| *id < 200));
         book.position.push(position(99, 1, i64::MAX));
         assert!(estimate_requests(&book, &[(99, 2, None)]).is_err());
     }

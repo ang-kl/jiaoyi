@@ -2001,6 +2001,21 @@ fn prepared_fake() -> FakeBroker {
         ..fake()
     }
 }
+#[tokio::test]
+async fn orb_book_receipt_refuses_same_connection_reauthorization() {
+    let (conn, log) = prepared_fake().spawn();
+    let session = session_on(&conn).await;
+    let ledger = MemLedger::default();
+    let receipt = jiaoyi_ctrader::trading::orb::prepare_orb(&session, &ledger, &[(ETH, 1)])
+        .await
+        .unwrap();
+    let namespace = ledger.admission_namespace();
+    assert!(receipt.usable_at_crossing(&session, &namespace, ETH));
+    let renewed = session_on(&conn).await;
+    assert!(!receipt.usable_at_crossing(&renewed, &namespace, ETH));
+    assert_eq!(orders(&log), 0);
+}
+
 fn prepared_guard(
     conn: &Connection,
     p: &jiaoyi_ctrader::trading::PreparedEntry,

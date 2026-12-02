@@ -495,7 +495,7 @@ async fn demo_six_s1_minimum_cache_expires(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
-async fn demo_six_s1_exact_two_wide_expires(pool: PgPool) {
+async fn demo_six_s1_exact_two_wide_uses_unexpired_book(pool: PgPool) {
     replay_six_positions(
         pool,
         BookWarmup::Exact {
@@ -687,15 +687,30 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
             let rules = strategy3::rules(&pool, ACCOUNT, Environment::Demo)
                 .await
                 .unwrap();
-            strategy3::prepare_breakout_margin(
+            let first = strategy3::prepare_breakout_margin(
                 t.session,
                 &ledger,
                 &rules,
                 &[(GOLD, min)],
                 &HashMap::from([(GOLD, stop)]),
+                None,
             )
             .await
-            .unwrap()
+            .unwrap();
+            log.lock().unwrap().margin_requests.clear();
+            let refreshed = strategy3::prepare_breakout_margin(
+                t.session,
+                &ledger,
+                &rules,
+                &[(GOLD, min)],
+                &HashMap::from([(GOLD, stop)]),
+                Some(&first),
+            )
+            .await
+            .unwrap();
+            assert!(log.lock().unwrap().margin_requests.is_empty());
+            tokio::time::sleep(std::time::Duration::from_millis(3750)).await;
+            refreshed
         } else {
             jiaoyi_ctrader::trading::orb::prepare_orb(t.session, &ledger, &[(GOLD, seed)])
                 .await
@@ -774,7 +789,7 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
         assert_eq!(volume, EXPECTED_SIZE);
         match warmup {
             BookWarmup::Exact {
-                width: 3,
+                width: _,
                 margin_stressed: false,
             }
             | BookWarmup::Production { .. } => {
