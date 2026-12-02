@@ -1786,19 +1786,9 @@ def main():
             end = start + dt.timedelta(minutes=95)
             if end > dt.datetime.now(dt.timezone.utc):
                 p.error("the entry window is still open")
-            from monitoring.direction_report import summarize_direction_evidence
-            from monitoring.direction_source import ACCOUNTS, collect_direction_evidence
-            account = ACCOUNTS[args.account]
-            # Include an expiry receipt written on the boundary. Use an exclusive end.
-            cutoff = min(end + dt.timedelta(seconds=1), dt.datetime.now(dt.timezone.utc))
-            evidence = collect_direction_evidence(os.environ, start, cutoff, account)
-            report = summarize_direction_evidence(evidence, account)
-            rows = report["cash_session_last_observation"]
-            print(json.dumps({"account": args.account, "open": start.isoformat(),
-                              "end_exclusive": cutoff.isoformat(), "coverage": report["status"],
-                              "source_reason": evidence.get("reason"),
-                              "sessions": None if rows is None else [
-                                  r for r in rows if dt.datetime.fromisoformat(r["open"]) == start]}, indent=2))
+            from monitoring.direction_schedule import session_checkpoint
+            cutoff = min(end + dt.timedelta(minutes=1), dt.datetime.now(dt.timezone.utc))
+            print(json.dumps(session_checkpoint(os.environ, args.account, start, cutoff), indent=2))
             return
         if args.statement and not args.ledger:
             p.error("--statement requires --ledger")

@@ -10,7 +10,7 @@ From the repository root run
 
 The manifest covers 11 nominal windows on the 5 November 2026 Singapore trading day. Six lack opening feed coverage. With observed spreads only the Tokyo afternoon JPN225 retest closed (+0.8695 initial R). With wider spreads, rounded outward to instrument ticks throughout the replay, the first crossing and its direction can change. Only the Tokyo morning JPN225 first-cross trade closed (-1.7607R). Commission is assumed zero in both sensitivities. One previously examined day cannot establish expectancy, worst day, or account drawdown. Collect fresh bid/ask sessions and verified account costs.
 
-After a cash ORB entry window closes, engineering can read a timestamped account-specific checkpoint using
+Engineering records one private checkpoint per account and cash ORB window after the 95-minute window and one minute of ingestion time. After restart it catches up openings within the past day. To read a timestamped account-specific checkpoint use
 
     python3 ops/engineering/worker.py direction-report --account demo --session-open 2026-12-02T22:30:00+08:00
 

@@ -16,26 +16,31 @@ CLOCKS = (
 )
 
 
-def session_evidence(start, end, samples, decisions, orders):
-    records = {}
+def nominal_windows(start, end):
     for zone, hour, minute, symbols in CLOCKS:
         tz = ZoneInfo(zone)
         day = start.astimezone(tz).date()
         while day <= end.astimezone(tz).date():
             opened = instant(datetime.combine(day, time(hour, minute), tz))
             if day.weekday() < 5 and start <= opened < end:
-                for symbol in symbols:
-                    records[symbol, opened] = {
-                        "symbol": symbol,
-                        "open": opened.isoformat(),
-                        "stage": None,
-                        "at": None,
-                        "reason": None,
-                        "quote_sample_at": None,
-                        "bid_age_ms": None,
-                        "ask_age_ms": None,
-                    }
+                yield opened, symbols
             day += timedelta(days=1)
+
+
+def session_evidence(start, end, samples, decisions, orders):
+    records = {}
+    for opened, symbols in nominal_windows(start, end):
+        for symbol in symbols:
+            records[symbol, opened] = {
+                "symbol": symbol,
+                "open": opened.isoformat(),
+                "stage": None,
+                "at": None,
+                "reason": None,
+                "quote_sample_at": None,
+                "bid_age_ms": None,
+                "ask_age_ms": None,
+            }
 
     def record(symbol, opened, at, stage, reason=None):
         r = records.get((symbol, opened))
