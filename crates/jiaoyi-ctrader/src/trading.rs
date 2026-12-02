@@ -193,6 +193,7 @@ pub struct Policy {
 /// The intent written before the frame.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Intent {
+    pub day_budget_proof: Option<serde_json::Value>,
     pub entry_key: String,
     pub client_msg_id: String,
     pub account_id: i64,
@@ -1378,6 +1379,7 @@ async fn send_inner<L: Ledger>(
     } else {
         None
     };
+    let mut day_budget_proof = None;
     let mut take_profit = None;
     let mut coholding_guard = None;
     match &cmd {
@@ -1422,6 +1424,7 @@ async fn send_inner<L: Ledger>(
                 }
                 (&fresh.0, &fresh.1)
             };
+            day_budget_proof.clone_from(&receipt.day_budget_proof);
             let coholding = guard
                 .map(|g| g.validate_pair_occupancy(pair_book))
                 .transpose()
@@ -1558,6 +1561,7 @@ async fn send_inner<L: Ledger>(
     let conn = session.connection();
     let client_msg_id = conn.next_trading_id();
     let intent = Intent {
+        day_budget_proof,
         entry_key: entry_key.to_string(),
         client_msg_id: client_msg_id.clone(),
         account_id,

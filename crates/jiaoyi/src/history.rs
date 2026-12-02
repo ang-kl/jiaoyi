@@ -1011,7 +1011,9 @@ pub async fn maintain_account(
     // Reporting reuses this read-only session. Its requests/errors never hold
     // the deal lock, terminate history, or share a trading execution task.
     let report_samples = async {
-        if crate::telegram_report::DeliveryConfig::from_env().is_none() {
+        if !matches!(account.id(), 43002148 | 46130058)
+            && crate::telegram_report::DeliveryConfig::from_env().is_none()
+        {
             return std::future::pending::<anyhow::Result<()>>().await;
         }
         let mut timer = tokio::time::interval(Duration::from_secs(60));

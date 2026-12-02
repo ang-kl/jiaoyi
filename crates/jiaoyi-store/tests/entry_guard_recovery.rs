@@ -6,6 +6,7 @@ async fn intent(pool: &PgPool, key: &str) {
     ts::record_intent(
         pool,
         &ts::IntentRow {
+            day_budget_proof: None,
             account_id: 7,
             entry_key: key.into(),
             client_msg_id: format!("t-{key}"),

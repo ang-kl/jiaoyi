@@ -2638,6 +2638,7 @@ async fn live_s3_checks_fresh_slots_and_preserves_the_unresolved_open_margin_vet
     store::trading::record_intent(
         &pool,
         &store::trading::IntentRow {
+            day_budget_proof: None,
             account_id: DEMO,
             entry_key: format!("s1:{DEMO}:5:2026-10-24"),
             client_msg_id: "t9".into(),
@@ -4264,6 +4265,7 @@ async fn challenge_local_close_checkpoint(pool: &PgPool, case: LocalCloseCheckpo
         store::trading::record_intent(
             pool,
             &store::trading::IntentRow {
+                day_budget_proof: None,
                 account_id: DEMO,
                 entry_key: key.into(),
                 client_msg_id: "local-checkpoint".into(),

@@ -9,6 +9,8 @@ use jiaoyi_ctrader::{messages as pb, AccountSession};
 use jiaoyi_store::sqlx::{self, PgPool, Row};
 use serde_json::{json, Value};
 
+mod day_budget;
+
 const MAX_CLOSE_DELAY_MS: i64 = 90_000;
 const MAX_QUOTE_AGE_SECS: i64 = 120;
 
@@ -336,6 +338,7 @@ struct Market {
     assets: HashMap<i64, (i64, i64)>,
     /// Fresh two-sided account quotes, never another account's or a subscription.
     mid: HashMap<i64, f64>,
+    spread: HashMap<i64, f64>,
 }
 
 impl Market {
@@ -400,6 +403,9 @@ async fn cached_market(
         let bid: i64 = row.get("bid_e5");
         let ask: i64 = row.get("ask_e5");
         if ask >= bid {
+            market
+                .spread
+                .insert(row.get("broker_symbol_id"), (ask - bid) as f64 / 100_000.0);
             market.mid.insert(
                 row.get("broker_symbol_id"),
                 (bid as f64 + ask as f64) / 200_000.0,
@@ -696,6 +702,12 @@ pub async fn capture(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Res
         .as_object_mut()
         .context("snapshot object")?
         .extend(risk.as_object().context("risk object")?.clone());
+    detail["balance_version"] = json!(sample.trader.balance_version);
+    if matches!(account, 43002148 | 46130058) {
+        if let Err(error) = day_budget::observe(pool, session, &sample, &detail, &market).await {
+            tracing::warn!(account, %error, "Singapore day budget observation unavailable");
+        }
+    }
     retain(pool, account, "latest", sample.observed, &detail).await?;
     retain_close(pool, session, sample.started, sample.observed, &mut detail).await
 }
@@ -812,6 +824,7 @@ mod tests {
         let mut market = Market {
             assets: HashMap::from([(1, (2, 3)), (2, (4, 5))]),
             mid: HashMap::from([(1, 1.2)]),
+            ..Default::default()
         };
         assert_eq!(market.rate(2, 3), Some(1.2));
         assert_eq!(market.rate(3, 2), Some(1.0 / 1.2));

@@ -87,6 +87,7 @@ async fn position(
     assert!(ts::record_intent(
         pool,
         &ts::IntentRow {
+            day_budget_proof: None,
             account_id: account,
             entry_key: key.into(),
             client_msg_id: format!("c-{key}"),

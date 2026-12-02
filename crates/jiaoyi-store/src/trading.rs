@@ -17,6 +17,8 @@ pub use entry_cost::EntryCost;
 /// An intent, as the order gate writes it before the frame.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct IntentRow {
+    #[serde(skip)]
+    pub day_budget_proof: Option<Value>,
     pub account_id: i64,
     pub entry_key: String,
     pub client_msg_id: String,
@@ -38,8 +40,8 @@ pub async fn record_intent(pool: &PgPool, i: &IntentRow) -> Result<bool, sqlx::E
     let r = sqlx::query(
         "INSERT INTO trading_intents (account_id, entry_key, client_msg_id, kind, symbol_id,
             position_id, side, volume, relative_stop, stop_price, take_profit, risk, max_risk,
-            settings_version)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+            settings_version,day_budget_proof)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
          ON CONFLICT (entry_key) DO NOTHING",
     )
     .bind(i.account_id)
@@ -56,6 +58,7 @@ pub async fn record_intent(pool: &PgPool, i: &IntentRow) -> Result<bool, sqlx::E
     .bind(i.risk)
     .bind(i.max_risk)
     .bind(i.settings_version)
+    .bind(&i.day_budget_proof)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() == 1)
