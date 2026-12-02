@@ -182,6 +182,14 @@ SELECT jsonb_build_object(
     'transaction_read_only',current_setting('transaction_read_only'),
     'readiness',(SELECT d.detail FROM trading_decisions d JOIN scope USING(account_id),bounds b
         WHERE d.kind='opening_range_readiness' AND d.at>=b.since AND d.at<b.until ORDER BY d.at DESC,d.id DESC LIMIT 1),
+    'session_samples',(SELECT jsonb_agg(x.detail) FROM (
+        SELECT DISTINCT ON (j.key,j.value->>'session_open') jsonb_build_object(
+            'sampled_at',d.detail->'sampled_at','symbols',jsonb_build_object(j.key,j.value)) AS detail
+        FROM trading_decisions d JOIN scope USING(account_id)
+        CROSS JOIN LATERAL jsonb_each(d.detail->'symbols') j,bounds b
+        WHERE d.kind='opening_range_readiness' AND d.at>=b.since AND d.at<b.until
+          AND j.value->>'session_open' IS NOT NULL
+        ORDER BY j.key,j.value->>'session_open',d.at DESC,d.id DESC) x),
     'verified_account',(SELECT account_id FROM scope),
     's1_receipts',(SELECT jsonb_agg(to_jsonb(f)) FROM s1_receipts f),
     's1_decisions',(SELECT jsonb_agg(to_jsonb(d)) FROM s1_decisions d),

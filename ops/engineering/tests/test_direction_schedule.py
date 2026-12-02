@@ -56,6 +56,19 @@ class DirectionScheduleTests(unittest.TestCase):
         self.assertEqual(restarted.reporter.direction_reports.latest()["date_sgt"], "2026-11-26")
         self.assertEqual(restarted.reporter.direction_reports.latest(dt.date(2026, 11, 25))["source_status"], "ok")
 
+    def test_close_checkpoint_restarts_without_repeating_ny_window(self):
+        closed = dt.datetime(2026, 12, 3, 0, 6, tzinfo=ds.SGT)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.schedule.session_tick(closed)
+            worker.Coordinator(self.config).reporter.direction_reports.session_tick(closed)
+        with self.schedule.store.connect() as db:
+            rows = db.execute("SELECT opened,document FROM cash_session_checkpoints ORDER BY opened DESC").fetchall()
+        self.assertEqual(len(rows), 2)
+        report = json.loads(rows[0]["document"])
+        self.assertEqual(report["open"], "2026-12-02T14:30:00+00:00")
+        self.assertEqual({r["symbol"] for r in report["sessions"]},{"NAS100","XAGUSD","XAUUSD"})
+        self.assertTrue(all(r["stage"] is None for r in report["sessions"]))
+
     def test_live_day_is_claimed_and_persisted_independently(self):
         self.schedule.tick(self.now)
         live = self.coordinator.reporter.live_direction_reports
@@ -131,6 +144,7 @@ class DirectionScheduleTests(unittest.TestCase):
                 mocks.enter_context(patch.object(self.coordinator, sibling))
             mocks.enter_context(patch.object(self.coordinator.reporter.live_direction_reports, "tick"))
             mocks.enter_context(patch.object(self.schedule, "tick", side_effect=capture))
+            mocks.enter_context(patch.object(ds.DirectionReports, "session_tick"))
             self.coordinator.serve()
         self.assertEqual(self.schedule.latest()["source_status"], "ok")
         self.assertEqual(self.source.call_count, 1)

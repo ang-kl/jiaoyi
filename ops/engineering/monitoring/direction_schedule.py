@@ -7,6 +7,7 @@ import uuid
 from zoneinfo import ZoneInfo
 
 from .direction_report import summarize_direction_evidence
+from .session_evidence import nominal_windows
 from .direction_source import ACCOUNTS, collect_direction_evidence
 
 SGT = ZoneInfo("Asia/Singapore")
@@ -36,6 +37,17 @@ def read_saved_report(path, day=None, account='demo'):
     return json.loads(row[0]) if row and row[0] else None
 
 
+def session_checkpoint(env, account, opened, end):
+    account_id = ACCOUNTS[account]
+    evidence = collect_direction_evidence(env, opened, end, account_id)
+    report = summarize_direction_evidence(evidence, account_id)
+    rows = report["cash_session_last_observation"]
+    return {"account": account, "open": opened.isoformat(), "end_exclusive": end.isoformat(),
+            "coverage": report["status"], "source_reason": evidence.get("reason"),
+            "sessions": None if rows is None else [
+                row for row in rows if dt.datetime.fromisoformat(row["open"]) == opened]}
+
+
 class DirectionReports:
     def __init__(self, coordinator, account='demo'):
         self.account = account
@@ -47,6 +59,35 @@ class DirectionReports:
             db.execute(f"""CREATE TABLE IF NOT EXISTS {self.table} (
                 day TEXT PRIMARY KEY, document TEXT, attempts INTEGER NOT NULL DEFAULT 0,
                 due_at REAL, claim TEXT)""")
+
+            db.execute("""CREATE TABLE IF NOT EXISTS cash_session_checkpoints (
+                account TEXT NOT NULL, opened TEXT NOT NULL, due_at REAL, document TEXT,
+                PRIMARY KEY(account,opened))""")
+
+    def session_tick(self, now=None):
+        now = now or dt.datetime.now(UTC)
+        # Allow a minute for receipts to arrive. Recover recent windows after restart.
+        due = now - dt.timedelta(minutes=96)
+        for opened, _ in sorted(nominal_windows(now - DAY, due + dt.timedelta(microseconds=1)), reverse=True):
+            key = (self.account, opened.isoformat())
+            lease = now.timestamp() + 300
+            with self.store.connect() as db:
+                claimed = db.execute("""INSERT INTO cash_session_checkpoints(account,opened,due_at)
+                    VALUES(?,?,?) ON CONFLICT(account,opened) DO UPDATE SET due_at=excluded.due_at
+                    WHERE due_at<=?""", (*key, lease, now.timestamp())).rowcount
+            if not claimed:
+                continue
+            end = opened + dt.timedelta(minutes=96)
+            document = session_checkpoint(self.env, self.account, opened, end)
+            retry = (now.timestamp() + 900 if document["coverage"] != "available"
+                     and document["source_reason"] not in HISTORICAL_LIMITS else None)
+            with self.store.connect() as db:
+                saved = db.execute("""UPDATE cash_session_checkpoints SET document=?,due_at=?
+                    WHERE account=? AND opened=? AND due_at=?""",
+                    (json.dumps(document,allow_nan=False),retry,*key,lease)).rowcount
+            if saved:
+                print(json.dumps({"event":"cash_orb_session_close", **document}), flush=True)
+            break
 
     def latest(self, day=None):
         """Read an already saved aggregate. No data collection or external I/O."""
@@ -133,6 +174,8 @@ class DirectionReports:
                     break
                 try:
                     reports.tick()
+                    if not self.shutdown.is_set():
+                        reports.session_tick()
                 except Exception as error:
                     self.store.event("direction_report_error", detail=type(error).__name__)
             self.shutdown.wait(60)

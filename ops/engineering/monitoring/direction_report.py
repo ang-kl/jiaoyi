@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from datetime import timedelta
 from math import isfinite
 
+from .session_evidence import session_evidence
 from .breakout_report import ORB_SYMBOLS, opening_range_report, realized_report
 from .direction_source import ACCOUNT_ID
 from .projection import CORE_SYMBOLS, instant, obj
@@ -337,6 +338,8 @@ def summarize_direction_evidence(evidence, account=ACCOUNT_ID):
         "symbols": {s: _symbol([r for r in decisions[s] if r.get("kind") not in ("opening_range_crossing", "opening_range_decision")],
                                [r for r in orders[s] if not (r.get("entry_key") or "").startswith("s3:orb1:")],
                                start, end, decisions_ok, orders_ok) for s in CORE_SYMBOLS},
+        "cash_session_last_observation": session_evidence(start, end, evidence.get("session_samples") or [],
+                                                         decisions, orders) if usable else None,
         "readiness": _readiness(evidence.get("readiness"), start, end) if usable else None,
         "opening_range": opening_range_report(decisions, orders, start, end, decisions_ok, orders_ok),
         "realized": realized_report(evidence.get("closes"), evidence.get("history_complete") is True) if usable else None,
