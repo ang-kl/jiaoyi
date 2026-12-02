@@ -482,6 +482,7 @@ mod tests {
         let (projected, stressed) = validate_cached_fx(&proof, now, |_| Some(&initial)).unwrap();
         assert_eq!((projected, stressed), (260.0, 250.0));
         let mut receipt = super::super::Receipt {
+            day_budget_proof: None,
             schema_version: 1,
             state: "passed",
             floor_pct: Some(proof.floor_pct),

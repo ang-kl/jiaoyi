@@ -10,6 +10,7 @@ async fn rows(pool: &PgPool, key: &str) -> (ts::IntentRow, s3::OrderRow) {
     let at = Utc::now();
     (
         ts::IntentRow {
+            day_budget_proof: None,
             account_id: 7,
             entry_key: key.into(),
             client_msg_id: format!("t-{key}"),
@@ -101,4 +102,75 @@ async fn settings_update_winning_the_row_lock_prevents_stale_prepared_intent(poo
     assert!(!ts::intent_exists(&pool, "prepared-racing-pause")
         .await
         .unwrap());
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn ordinary_and_prepared_share_durable_singapore_day_headroom(pool: PgPool) {
+    for sql in [
+        "UPDATE day_budget_policy SET enabled=true",
+        "INSERT INTO day_budget_opening SELECT account_id,(now() AT TIME ZONE 'Asia/Singapore')::date,2000,'test' FROM day_budget_policy",
+        r#"INSERT INTO day_budget_observations SELECT account_id,sgt_day,now(),7,0,'{"9":1}' FROM day_budget_opening"#,
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let (mut a, _) = rows(&pool, "daily-s1").await;
+    a.account_id = 43002148;
+    a.risk = Some(49.);
+    a.volume = Some(100);
+    a.day_budget_proof = Some(serde_json::json!({"started":Utc::now(),"balance_version":7,
+        "equity":1990,"balance":1990,"stop_loss":49,"gross_volume":{"9":100}}));
+    let (mut b, mut order) = rows(&pool, "daily-orb").await;
+    b = ts::IntentRow {
+        entry_key: b.entry_key,
+        client_msg_id: b.client_msg_id,
+        ..a.clone()
+    };
+    order.account_id = a.account_id;
+    order.volume = b.volume;
+    let (ordinary, prepared) = tokio::join!(
+        ts::record_intent(&pool, &a),
+        s3::prepared_intent_and_order(&pool, &b, &order)
+    );
+    assert_ne!(ordinary.is_ok(), prepared.is_ok());
+    let (winner, refused) = if ordinary.is_ok() {
+        (&a, prepared.unwrap_err())
+    } else {
+        (&b, ordinary.unwrap_err())
+    };
+    assert!(refused.to_string().contains("DAY_LOSS_BUDGET"), "{refused}");
+    let restarted = PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    assert!(!ts::record_intent(&restarted, winner).await.unwrap());
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM day_budget_reservations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let mut demo = ts::IntentRow {
+        account_id: 46130058,
+        entry_key: "demo-entry".into(),
+        ..a.clone()
+    };
+    assert!(ts::record_intent(&pool, &demo)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("DAY_LOSS_BUDGET"));
+    demo.risk = Some(29.);
+    demo.day_budget_proof.as_mut().unwrap()["stop_loss"] = serde_json::json!(29);
+    assert!(ts::record_intent(&pool, &demo).await.unwrap());
+    let mut stale = ts::IntentRow {
+        entry_key: "stale".into(),
+        ..a.clone()
+    };
+    stale.day_budget_proof.as_mut().unwrap()["balance_version"] = serde_json::json!(8);
+    assert!(ts::record_intent(&pool, &stale)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("DAY_BUDGET_UNVERIFIED"));
+    stale.kind = "close".into();
+    stale.day_budget_proof = None;
+    assert!(ts::record_intent(&pool, &stale).await.unwrap());
 }

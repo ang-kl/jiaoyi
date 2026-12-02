@@ -34,8 +34,8 @@ pub async fn prepared_intent_and_order(
              SELECT version FROM settings_version FOR SHARE
          ), inserted_intent AS (
              INSERT INTO trading_intents (account_id,entry_key,client_msg_id,kind,symbol_id,
-                 position_id,side,volume,relative_stop,stop_price,take_profit,risk,max_risk,settings_version)
-             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14
+                 position_id,side,volume,relative_stop,stop_price,take_profit,risk,max_risk,settings_version,day_budget_proof)
+             SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$23
              FROM locked_settings WHERE version=$14
              ON CONFLICT (entry_key) DO NOTHING RETURNING entry_key
          ), inserted_order AS (
@@ -69,6 +69,7 @@ pub async fn prepared_intent_and_order(
     .bind(o.bid)
     .bind(o.ask)
     .bind(&o.detail)
+    .bind(&i.day_budget_proof)
     .fetch_one(pool)
     .await?;
     if version != Some(expected) {

@@ -947,6 +947,7 @@ impl Ledger for S3Ledger<'_> {
                 == Some(jiaoyi_core::opening_range::POLICY)
         {
             let row = ts::IntentRow {
+                day_budget_proof: i.day_budget_proof.clone(),
                 account_id: i.account_id,
                 entry_key: i.entry_key.clone(),
                 client_msg_id: i.client_msg_id.clone(),

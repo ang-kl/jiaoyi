@@ -798,6 +798,7 @@ async fn broker_proves_s1_fill(pool: &PgPool, f: &FakeBroker, position: i64) {
 
 fn intent(key: &str, kind: &str) -> store::trading::IntentRow {
     store::trading::IntentRow {
+        day_budget_proof: None,
         account_id: DEMO,
         entry_key: key.into(),
         client_msg_id: format!("t-{key}"),

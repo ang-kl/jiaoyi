@@ -32,6 +32,8 @@ pub(crate) fn try_lock(namespace: String, account: i64) -> Result<OwnedMutexGuar
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Receipt {
+    #[serde(skip)]
+    pub day_budget_proof: Option<serde_json::Value>,
     pub schema_version: u32,
     pub state: &'static str,
     pub floor_pct: Option<f64>,
@@ -70,6 +72,7 @@ impl Receipt {
         Self {
             schema_version: 1,
             state: "unavailable",
+            day_budget_proof: None,
             floor_pct: None,
             projected_level_pct: None,
             stressed_level_pct: None,
@@ -359,6 +362,7 @@ pub(crate) async fn check_with_symbols(
     accounted_order_id: Option<i64>,
     warm: Option<&crate::trading::orb::PreparedOrb>,
 ) -> Result<(Receipt, pb::ProtoOaSymbolsListRes), String> {
+    let started = chrono::Utc::now();
     let Command::Open {
         symbol_id,
         side,
@@ -785,6 +789,18 @@ pub(crate) async fn check_with_symbols(
         Receipt {
             schema_version: 1,
             state: "passed",
+            day_budget_proof: matches!(account, 43002148 | 46130058).then(|| {
+                let gross_volume: BTreeMap<_, _> = future
+                    .iter()
+                    .map(|(id, sides)| (id, i128::from(sides[0]) + i128::from(sides[1])))
+                    .collect();
+                serde_json::json!({
+                    "started": started, "balance_version": trader.balance_version,
+                    "balance": money(trader.balance, trader.money_digits).ok(),
+                    "equity": equity, "stop_loss": (equity - stress * projected / 100.0).max(0.0),
+                    "gross_volume": gross_volume
+                })
+            }),
             floor_pct: Some(floor),
             projected_level_pct: Some(level),
             stressed_level_pct: Some(stress),
