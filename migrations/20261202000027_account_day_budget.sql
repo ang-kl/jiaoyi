@@ -112,7 +112,7 @@ BEGIN
       WHERE i.account_id=NEW.account_id AND i.kind='open' AND i.id<>NEW.id
       AND NOT EXISTS (SELECT 1 FROM trading_events e WHERE e.account_id=i.account_id
         AND e.entry_key=i.entry_key AND e.received_at < started
-        AND (e.kind IN ('ORDER_FILLED','RECONCILED_FILL','ORDER_REJECTED','ORDER_CANCELLED','ORDER_EXPIRED','RECONCILED_ABSENT')
+        AND (e.kind IN ('ORDER_FILLED','RECONCILED_FILL','ORDER_REJECTED','ORDER_CANCELLED','ORDER_EXPIRED','ORDER_ERROR','ERROR_RES','RECONCILED_ABSENT')
           OR (e.kind='REFUSED_BEFORE_SEND' AND NOT EXISTS
               (SELECT 1 FROM trading_events other WHERE other.entry_key=i.entry_key AND other.kind<>e.kind))));
     IF outstanding IS NULL THEN RAISE EXCEPTION 'DAY_BUDGET_UNVERIFIED: unresolved prior intent'; END IF;

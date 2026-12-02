@@ -149,6 +149,28 @@ async fn ordinary_and_prepared_share_durable_singapore_day_headroom(pool: PgPool
         .await
         .unwrap();
     assert_eq!(n, 1);
+    // A definitive broker refusal predating a new account-book read releases
+    // the unsent risk, including on a fresh application connection.
+    sqlx::query(
+        "INSERT INTO trading_events(account_id,entry_key,payload_type,kind,raw,received_at)
+                 VALUES($1,$2,0,'ORDER_ERROR','',clock_timestamp())",
+    )
+    .bind(a.account_id)
+    .bind(&winner.entry_key)
+    .execute(&restarted)
+    .await
+    .unwrap();
+    let mut next = ts::IntentRow {
+        entry_key: "after-refusal".into(),
+        ..a.clone()
+    };
+    let clock: chrono::DateTime<Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&restarted)
+        .await
+        .unwrap();
+    next.day_budget_proof.as_mut().unwrap()["started"] = serde_json::json!(clock);
+    assert!(ts::record_intent(&restarted, &next).await.unwrap());
+
     let mut demo = ts::IntentRow {
         account_id: 46130058,
         entry_key: "demo-entry".into(),
