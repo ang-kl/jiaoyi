@@ -58,7 +58,7 @@ def retest(tape, index, sign, edge, end):
         if at // 60000 != bucket:
             if bucket > trigger_bar and touched and sign * (last - edge) > 0:
                 # The new quote makes the prior minute's close knowable.
-                return i - 1, at
+                return i
             bucket, touched = at // 60000, False
         previous, last = at, bid if sign == 1 else ask
         touched |= sign * (last - edge) <= 0
@@ -68,8 +68,8 @@ def retest(tape, index, sign, edge, end):
 def execute(tape, signal, sign, edge, width, tick, end, close, fee, slip, delay):
     if isinstance(signal, str):
         return {"status": signal}
-    i, decision = signal
-    _, bid, ask, oldest = tape[i]
+    i = signal
+    decision, bid, ask, oldest = tape[i]
     bound = ask if sign == 1 else bid
     risk = ((abs(bound - edge) + (width + 3) // 4 + tick - 1) // tick) * tick
     target = ((3 * (risk // tick) + 1) // 2) * tick
@@ -140,7 +140,7 @@ def compare(tape, start, close, digits, fee, slip, delay):
     i, high, low, sign = cross
     edge = high if sign == 1 else low
     signals = {
-        "first_cross": (i, tape[i][0]),
+        "first_cross": i,
         "retest": retest(tape, i, sign, edge, end),
     }
     return {
