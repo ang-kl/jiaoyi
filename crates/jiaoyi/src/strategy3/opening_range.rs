@@ -23,6 +23,10 @@ pub(super) fn is_breakout(open_key: Option<&str>) -> bool {
     open_key.is_some_and(|k| k.starts_with("s3:orb1:"))
 }
 
+fn orb_entry_key(account: i64, id: i64, open: DateTime<Utc>) -> String {
+    format!("s3:orb1:{account}:{id}:{}", open.timestamp())
+}
+
 pub(super) fn profile_hash(open_key: Option<&str>, fallback: &str) -> String {
     if is_breakout(open_key) {
         format!("{:x}", Sha256::digest(orb::POLICY.as_bytes()))
@@ -72,10 +76,22 @@ impl Trader<'_, '_> {
         tracing::info!(account=self.account_id(),%since, ?side_age_ms, counters=?self.breakout_activity,"fast breakout activity");
     }
 
-    async fn orb_note(&self, name: &str, reason: &str, detail: Value) -> anyhow::Result<()> {
+    async fn orb_note(
+        &self,
+        event: &FeedEvent,
+        reason: &str,
+        mut detail: Value,
+    ) -> anyhow::Result<()> {
+        let name = event.name.as_str();
+        let signal_id = event.signal_id(self.account_id());
+        if let Some(id) = &signal_id {
+            detail["signal_id"] = json!(id);
+        }
         tracing::info!(
             account = self.account_id(),
             symbol = name,
+            signal_id = signal_id.as_deref(),
+            broker_outcome = detail["outcome"]["outcome"].as_str(),
             reason,
             policy = orb::POLICY,
             "opening range decision"
@@ -132,7 +148,7 @@ impl Trader<'_, '_> {
     pub(super) async fn handle_orb_event(&mut self, event: FeedEvent) -> anyhow::Result<()> {
         let FeedEvent {
             id,
-            name,
+            ref name,
             session,
             signal,
             received,
@@ -146,7 +162,7 @@ impl Trader<'_, '_> {
             Err(reason) => {
                 return self
                     .orb_note(
-                        &name,
+                        &event,
                         reason,
                         json!({"session_open":session.open,"trigger_at":trigger_at,"side":side,"stage":"detector"}),
                     )
@@ -157,12 +173,12 @@ impl Trader<'_, '_> {
         let Some(mut sym) = self
             .syms
             .get(&id)
-            .filter(|s| s.name == name && s.limits.is_some())
+            .filter(|s| &s.name == name && s.limits.is_some())
             .cloned()
         else {
             return self
                 .orb_note(
-                    &name,
+                    &event,
                     "symbol_metadata_changed",
                     json!({"setup":setup,"trigger_at":trigger_at,"stage":"admission"}),
                 )
@@ -186,7 +202,7 @@ impl Trader<'_, '_> {
         } else {
             gate::orb::timed(
                 self.account_id(),
-                &name,
+                name,
                 detected,
                 received,
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
@@ -204,16 +220,17 @@ impl Trader<'_, '_> {
         match result {
             Ok(outcome) => {
                 self.orb_note(
-                    &name,
+                    &event,
                     "sent",
-                    json!({"setup":setup,"trigger_at":trigger_at,"outcome":outcome}),
+                    json!({"setup":setup,"trigger_at":trigger_at,"outcome":outcome,
+                        "entry_key":orb_entry_key(self.account_id(), id, session.open)}),
                 )
                 .await
             }
             Err(why) => {
                 self.breakout_activity.admission_refusals += 1;
                 self.orb_note(
-                    &name,
+                    &event,
                     &why,
                     json!({"setup":setup,"trigger_at":trigger_at,"stage":"admission"}),
                 )
@@ -354,7 +371,7 @@ impl Trader<'_, '_> {
         if tokio::time::Instant::now() >= deadline {
             return Ok(Err("trigger_expired_during_admission".into()));
         }
-        let key = format!("s3:orb1:{account}:{id}:{}", setup.session.open.timestamp());
+        let key = orb_entry_key(account, id, setup.session.open);
         let side = dir_side(setup.side);
         let ledger = S3Ledger {
             inner: PgLedger {
