@@ -54,6 +54,19 @@ async fn opening_range_live_protected_manual_silver_gold_fill_and_time_exit(pool
         let row: (String,String,i64) = sqlx::query_as("SELECT o.entry_key,o.prereg_hash,i.relative_stop FROM strategy3_orders o JOIN trading_intents i USING(entry_key) WHERE o.kind='open'")
             .fetch_one(&pool).await.unwrap();
         assert!(row.0.starts_with("s3:orb1:"));
+        let decision:serde_json::Value = sqlx::query_scalar(
+            "SELECT detail FROM trading_decisions WHERE kind='opening_range_decision' AND reason='sent'"
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(
+            decision["signal_id"],
+            format!(
+                "orb:{DEMO}:{GOLD}:{}:{}",
+                open.timestamp(),
+                (open + Duration::minutes(5)).timestamp_millis()
+            )
+        );
+        assert_eq!(decision["entry_key"], row.0);
+        assert_eq!(decision["outcome"]["outcome"], "filled");
         let timing: serde_json::Value = sqlx::query_scalar("SELECT detail->'execution_timing' FROM strategy3_fills WHERE kind='open' AND entry_key=$1")
             .bind(&row.0).fetch_one(&pool).await.unwrap();
         assert_eq!(timing["origin"], "detection");
@@ -143,6 +156,18 @@ async fn same_symbol_manual(pool: PgPool, env: Environment, hedged: bool) {
             );
         } else {
             assert!(why.iter().any(|s| s.contains("NETTED")), "{why:?}");
+            let detail:serde_json::Value = sqlx::query_scalar(
+                "SELECT detail FROM trading_decisions WHERE kind='opening_range_decision' AND reason LIKE '%NETTED%'"
+            ).fetch_one(&pool).await.unwrap();
+            assert_eq!(
+                detail["signal_id"],
+                format!(
+                    "orb:{DEMO}:{GOLD}:{}:{}",
+                    open.timestamp(),
+                    (open + Duration::minutes(5)).timestamp_millis()
+                )
+            );
+            assert!(detail.get("entry_key").is_none());
         }
         assert!(f.positions.lock().unwrap().iter().any(|p| p == &manual));
     });

@@ -1,3 +1,4 @@
+mod markouts;
 use super::*;
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -25,6 +26,19 @@ pub(in crate::strategy3) struct FeedEvent {
     pub(super) signal: Result<(Setup, Quote, Instant), &'static str>,
 }
 
+impl FeedEvent {
+    // Only directional crossings have a signal. The session key alone could
+    // conflate a refusal with a subsequent crossing after a reconnect.
+    pub(super) fn signal_id(&self, account: i64) -> Option<String> {
+        let ms = self.trigger_at?.timestamp_millis();
+        Some(format!(
+            "orb:{account}:{}:{}:{ms}",
+            self.id,
+            self.session.open.timestamp()
+        ))
+    }
+}
+
 /// Bounded diagnostics have their own writer. A full diagnostics channel must
 /// never hold up a quote or an admission.
 pub(in crate::strategy3) struct Evidence {
@@ -36,8 +50,16 @@ pub(in crate::strategy3) struct Evidence {
 
 impl Evidence {
     fn publish(self, tx: &mpsc::Sender<Self>, account: i64) {
-        if tx.try_send(self).is_err() {
-            tracing::warn!(account, "opening range evidence channel unavailable");
+        if let Err(err) = tx.try_send(self) {
+            let sample = err.into_inner();
+            tracing::warn!(
+                account,
+                kind = sample.kind,
+                symbol = sample.symbol.as_deref(),
+                signal_id = sample.detail["signal_id"].as_str(),
+                horizon_s = sample.detail["horizon_s"].as_i64(),
+                "opening range evidence channel unavailable"
+            );
         }
     }
 
@@ -47,11 +69,17 @@ impl Evidence {
         mut rx: mpsc::Receiver<Self>,
     ) {
         while let Some(sample) = rx.recv().await {
+            if let Some(symbol) = &sample.symbol {
+                tracing::info!(account, symbol, kind=sample.kind, detail=%sample.detail,
+                    "opening range quote evidence");
+            }
             // Use observation time so a delayed insert cannot move a crossing to the next SGT day.
-            if let Err(error) = sqlx::query("INSERT INTO trading_decisions (account_id,symbol,kind,reason,at,detail) VALUES ($1,$2,$3,'observed',$4,$5)")
-                .bind(account).bind(sample.symbol).bind(sample.kind).bind(sample.at).bind(sample.detail)
+            let reason = sample.detail["status"].as_str().unwrap_or("observed");
+            if let Err(error) = sqlx::query("INSERT INTO trading_decisions (account_id,symbol,kind,reason,at,detail) VALUES ($1,$2,$3,$4,$5,$6)")
+                .bind(account).bind(sample.symbol).bind(sample.kind).bind(reason).bind(sample.at).bind(&sample.detail)
                 .execute(pool).await {
-                tracing::warn!(account, kind=sample.kind, %error, "opening range evidence write failed");
+                tracing::warn!(account, kind=sample.kind, signal_id=sample.detail["signal_id"].as_str(),
+                    horizon_s=sample.detail["horizon_s"].as_i64(), %error, "opening range evidence write failed");
             }
         }
     }
@@ -265,6 +293,7 @@ pub(in crate::strategy3) async fn run_feed(
 ) -> anyhow::Result<()> {
     let mut detector = Detector::default();
     let mut quotes = HashMap::<i64, Quote>::new();
+    let mut markouts = markouts::Markouts::new(account, &evidence);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sample = tokio::time::interval_at(
@@ -310,27 +339,26 @@ pub(in crate::strategy3) async fn run_feed(
                     q.ask = i64::try_from(a).unwrap_or(0);
                     q.ask_ms = ms;
                 }
+                markouts.observe(ev.symbol_id, name, *q, now);
                 let Some(mut event) =
                     detector.observe(ev.symbol_id, name, *digits, *q, now, crypto)
                 else {
                     continue;
                 };
-                if let (Some(side), Some(at)) = (event.side, event.trigger_at) {
-                    Evidence {at,symbol:Some(name.clone()),kind:"opening_range_crossing",
-                        detail:json!({"side":side,"session_open":event.session.open,"trigger_at":at,
-                                      "has_setup":event.signal.is_ok()})}.publish(&evidence, account);
-                }
                 event.received = Some(receipt.received_instant);
                 event.revision = Some(revision());
+                markouts.start(&event, *q);
                 vec![event]
             }
             Some(Err(broadcast::error::RecvError::Closed)) => anyhow::bail!("ORB spot feed closed"),
             Some(Err(broadcast::error::RecvError::Lagged(_))) => {
+                markouts.advance(now, Some("quote_stream_lagged"));
                 quotes.clear();
                 stops.send_replace(HashMap::new());
                 detector.finish(&symbols.borrow(), now.timestamp_millis(), true)
             }
             None => {
+                markouts.advance(now, None);
                 // Do this on the existing one-second timer, never per quote.
                 let symbols = symbols.borrow();
                 let previews = symbols
@@ -361,6 +389,116 @@ mod tests {
     use super::*;
     use jiaoyi_ctrader::{messages::ProtoOaSpotEvent, ReceivedSpot};
     use std::sync::atomic::{AtomicI64, Ordering};
+
+    #[tokio::test]
+    async fn markouts_follow_both_sides_of_a_detector_veto_while_actor_waits() {
+        let open: DateTime<Utc> = "2026-11-05T14:30:00Z".parse().unwrap();
+        let clock = AtomicI64::new(open.timestamp_millis());
+        let (spots, reader) = broadcast::channel(16);
+        let (_, symbols) = watch::channel(HashMap::from([
+            (1, ("XAUUSD".to_owned(), 2, 1)),
+            (2, ("XAGUSD".to_owned(), 3, 1)),
+        ]));
+        let (sender, mut events) = mpsc::channel(2);
+        let (tx, mut evidence) = mpsc::channel(8);
+        let reader = run_feed(
+            || 42,
+            reader,
+            9,
+            symbols,
+            watch::channel(HashMap::new()).0,
+            sender,
+            tx,
+            false,
+            chrono::Duration::zero(),
+            || DateTime::from_timestamp_millis(clock.load(Ordering::SeqCst)).unwrap(),
+        );
+        let exercise = async {
+            let inject = async |ms, account, symbol, bid, ask| {
+                let at = open + chrono::Duration::milliseconds(ms);
+                clock.store(at.timestamp_millis(), Ordering::SeqCst);
+                spots
+                    .send(ReceivedSpot {
+                        received_instant: Instant::now(),
+                        received_at: at,
+                        event: ProtoOaSpotEvent {
+                            ctid_trader_account_id: account,
+                            symbol_id: symbol,
+                            bid,
+                            ask,
+                            ..Default::default()
+                        },
+                    })
+                    .unwrap();
+                while !spots.is_empty() {
+                    tokio::task::yield_now().await
+                }
+            };
+            for ms in (0..300_000).step_by(10_000).chain([299_000]) {
+                let bid = if ms == 0 { 100_000_000 } else { 101_000_000 };
+                for id in [1, 2] {
+                    inject(ms, 9, id, Some(bid), Some(bid + 1_000)).await;
+                }
+            }
+            inject(300_000, 9, 1, Some(101_002_000), Some(101_003_000)).await;
+            inject(300_000, 9, 2, Some(99_800_000), Some(99_999_000)).await;
+            // Entry queue is now full. Neither the actor nor the evidence writer is polled.
+            inject(304_999, 9, 1, Some(90_000_000), Some(91_000_000)).await;
+            inject(305_000, 8, 1, Some(70_000_000), Some(71_000_000)).await;
+            inject(305_000, 9, 2, Some(99_000_000), None).await; // stale ask
+            inject(305_100, 9, 1, Some(102_000_000), Some(102_001_000)).await;
+            inject(305_200, 9, 2, None, Some(99_100_000)).await;
+            for ms in [330_000, 360_000] {
+                inject(ms, 9, 1, Some(101_002_000), Some(101_003_000)).await;
+                inject(ms, 9, 2, Some(99_800_000), Some(99_999_000)).await;
+            }
+            let buy = events.try_recv().unwrap();
+            let sell = events.try_recv().unwrap();
+            assert!(buy.signal.is_ok());
+            assert_eq!(sell.signal.unwrap_err(), "spread_over_quarter_r");
+            assert_eq!(buy.revision, Some(42));
+            for event in [&buy, &sell] {
+                let x = evidence.try_recv().unwrap();
+                assert_eq!(x.kind, "opening_range_crossing");
+                assert_eq!(x.detail["signal_id"], event.signal_id(9).unwrap());
+                assert_eq!(x.detail["has_setup"], event.signal.is_ok());
+            }
+            for h in [5, 30, 60] {
+                for event in [&buy, &sell] {
+                    let row = evidence.try_recv().unwrap();
+                    assert_eq!(row.kind, "opening_range_markout");
+                    let d = row.detail;
+                    assert_eq!(d["signal_id"], event.signal_id(9).unwrap());
+                    assert_eq!(d["horizon_s"], h);
+                    if h == 5 {
+                        let (entry, exit, sign) = if event.id == 1 {
+                            assert_eq!(d["delay_ms"], 100);
+                            (101_003_000., 102_000_000., 1.)
+                        } else {
+                            assert_eq!(d["quote"]["bid_age_ms"], 200);
+                            (99_800_000., 99_100_000., -1.)
+                        };
+                        assert!(
+                            (d["executable_move_bps"].as_f64().unwrap()
+                                - sign * 10_000. * (exit - entry) / entry)
+                                .abs()
+                                < 1e-9
+                        );
+                        assert!(d["signed_mid_move_bps"].as_f64().unwrap() > 0.);
+                    } else {
+                        assert_eq!(d["signed_mid_move_bps"], 0.);
+                        assert!(d["executable_move_bps"].as_f64().unwrap() < 0.);
+                    }
+                }
+            }
+            assert!(events.try_recv().is_err());
+            assert!(evidence.try_recv().is_err());
+        };
+        tokio::select! {
+            res = reader => panic!("reader exited: {res:?}"),
+            res = tokio::time::timeout(Duration::from_secs(3),exercise) => res.unwrap(),
+        }
+    }
 
     #[test]
     fn readiness_distinguishes_quote_freshness_and_rolling_evaluation() {
