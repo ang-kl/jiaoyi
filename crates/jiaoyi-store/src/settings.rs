@@ -98,6 +98,11 @@ pub async fn change(
     if reason.trim().is_empty() {
         return Err(ChangeError::NoReason);
     }
+    if account_id.is_none() && key.starts_with("trading.s1_tp") {
+        return Err(ChangeError::Invalid(
+            "S1 targets require an explicit account".into(),
+        ));
+    }
     let def = definitions(pool)
         .await?
         .into_iter()

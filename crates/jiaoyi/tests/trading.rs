@@ -2433,3 +2433,6 @@ async fn s3_data_only_core_resolution_does_not_expand_s1_entries(pool: PgPool) {
     assert!(log.lock().unwrap().orders.is_empty());
     assert!(decisions(&pool).await.iter().any(|(k, _)| k == "reconcile"));
 }
+
+#[path = "trading/targets.rs"]
+mod targets;
