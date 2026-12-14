@@ -143,8 +143,16 @@ pub struct ReceivedSpot {
 }
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
+struct DemoWatch {
+    side: crate::trading::Side,
+    sl: i64,
+    tp1: i64,
+    touched: bool,
+}
+
 #[derive(Default)]
 struct EntryState {
+    demo_watches: HashMap<(i64, i64), DemoWatch>,
     generation: u64,
     quotes: HashMap<(i64, i64), Quote>,
     broker_dated_quotes: HashMap<(i64, i64), Quote>,
@@ -164,7 +172,23 @@ impl EntryState {
                 "after_writer_lock",
             ));
         }
-        let quote = self.quotes.get(&(guard.account_id, guard.symbol_id));
+        let key = (guard.account_id, guard.symbol_id);
+        let quote =
+            if let crate::entry_guard::Signal::DemoPending { sl, tp1, .. } = &guard.signal {
+                if !self.demo_watches.get(&key).is_some_and(|w| {
+                    !w.touched && w.side == guard.side && (w.sl, w.tp1) == (*sl, *tp1)
+                }) {
+                    return Err(self.refusal(
+                        guard,
+                        "DEMO_LEVEL_INVALIDATED",
+                        "stop or first target touched, or quote monitoring unavailable",
+                        "after_writer_lock",
+                    ));
+                }
+                self.broker_dated_quotes.get(&key)
+            } else {
+                self.quotes.get(&key)
+            };
         let revision = self.revisions.get(&guard.account_id).copied().unwrap_or(0);
         let now = Utc::now();
         let monotonic_now = Instant::now();
@@ -194,7 +218,8 @@ impl EntryState {
         | crate::entry_guard::Signal::PullbackConfirmed {
             margin: Some(proof),
             ..
-        } = &guard.signal
+        }
+        | crate::entry_guard::Signal::DemoPending { margin: proof, .. } = &guard.signal
         {
             if proof.account_id != guard.account_id {
                 return Err(self.refusal(
@@ -247,6 +272,8 @@ impl EntryState {
     }
 
     fn invalidate(&mut self, accounts: &[i64]) {
+        self.demo_watches
+            .retain(|(id, _), _| !accounts.is_empty() && !accounts.contains(id));
         self.quotes
             .retain(|(id, _), _| !accounts.is_empty() && !accounts.contains(id));
         self.broker_dated_quotes
@@ -991,6 +1018,18 @@ fn route(
             {
                 let mut state = entry_state.lock().unwrap();
                 let key = (event.ctid_trader_account_id, event.symbol_id);
+                if !state.demo_watches.is_empty() {
+                    if let Some(w) = state.demo_watches.get_mut(&key) {
+                        let exit = match w.side {
+                            crate::trading::Side::Buy => event.bid,
+                            crate::trading::Side::Sell => event.ask,
+                        };
+                        if let Some(price) = exit {
+                            w.touched |=
+                                price <= w.sl.min(w.tp1) as u64 || price >= w.sl.max(w.tp1) as u64;
+                        }
+                    }
+                }
                 // Only subscribed symbols should arrive. Bound unexpected input.
                 if state.quotes.len() < 4096 || state.quotes.contains_key(&key) {
                     let quote = state.quotes.entry(key).or_default();
@@ -1831,6 +1870,25 @@ impl AccountSession<'_> {
         out.sort_by_key(|d| (d.execution_timestamp, d.deal_id));
         out.dedup_by_key(|d| d.deal_id);
         Ok(out)
+    }
+
+    /// Register before subscribing. Preserve any intervening SL or TP1 touch
+    /// while reading historical ticks, checking margin and sending both legs.
+    pub fn watch_demo_levels(&self, id: i64, side: crate::trading::Side, sl: i64, tp1: i64) {
+        if self.account.id() == 46_130_058 && id > 0 && sl > 0 && tp1 > 0 {
+            self.conn
+                .entry_state
+                .lock()
+                .unwrap()
+                .demo_watches
+                .entry((self.account.id(), id))
+                .or_insert(DemoWatch {
+                    side,
+                    sl,
+                    tp1,
+                    touched: false,
+                });
+        }
     }
 
     pub async fn subscribe_spots(&self, symbol_ids: &[i64]) -> Result<(), ClientError> {

@@ -114,6 +114,17 @@ async fn main() -> anyhow::Result<()> {
         strategy3_loops,
         stop.clone(),
     )));
+    if let Some(raw) = std::env::var_os("JIAOYI_DEMO_BATCH") {
+        match raw.into_string() {
+            Ok(raw) => tasks.push(tokio::spawn(jiaoyi::demo_batch::run(
+                raw,
+                pool.clone(),
+                cfg.clone(),
+                stop.clone(),
+            ))),
+            Err(_) => tracing::error!("invalid encoding for demo batch"),
+        }
+    }
     tasks.push(tokio::spawn(service::run_loop(
         pool,
         cfg.clone(),

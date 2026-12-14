@@ -33,6 +33,8 @@
 //!
 //! Every order goes through `jiaoyi_ctrader::trading::send`, the one gate.
 
+mod demo;
+pub(crate) use demo::refresh as reconcile_demo_book;
 mod pending_metal;
 pub(crate) use pending_metal::accounted_pending_order;
 
@@ -1493,6 +1495,7 @@ async fn reconcile(
     let grace = book.grace;
     let account_id = session.account().id();
     let revision = session.connection().entry_revision(account_id);
+    let book_requested_at = Utc::now();
     let res = session.reconcile().await?;
     if ctx.env == Environment::Live && revision == session.connection().entry_revision(account_id) {
         // S1's ownership admission uses positions. Only a current broker book can clear the block.
@@ -1554,11 +1557,13 @@ async fn reconcile(
         })
     };
     // Strategy 1's own unresolved opens (Strategy 3 reconciles its own).
-    let unresolved: Vec<ts::UnresolvedIntent> = ts::open_intents_unresolved(pool, account_id)
-        .await?
+    let unresolved = ts::open_intents_unresolved(pool, account_id).await?;
+    if ctx.env == Environment::Demo && account_id == demo::ACCOUNT {
+        demo::reconcile(pool, &res, &unresolved, book_requested_at, grace).await?;
+    }
+    let unresolved = unresolved
         .into_iter()
-        .filter(|u| u.entry_key.starts_with("s1:"))
-        .collect();
+        .filter(|u| u.entry_key.starts_with("s1:"));
     book.authority_pending = 0;
     for p in &res.position {
         // Claude · № 17,020 25-Oct (Strategy 3 v2: each strategy manages only its own label)

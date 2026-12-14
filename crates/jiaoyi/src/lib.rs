@@ -9,6 +9,7 @@ pub mod admission;
 pub mod authority;
 mod breakout_shadow;
 pub mod config;
+pub mod demo_batch;
 pub mod edge;
 pub mod fast_monitor;
 pub mod fills;

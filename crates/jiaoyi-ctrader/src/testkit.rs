@@ -134,6 +134,10 @@ pub struct FakeBroker {
     /// The account's open positions, shared by clones (spans connections).
     /// A filled order adds one; a close removes it; reconcile reads them.
     pub positions: Arc<Mutex<Vec<pb::ProtoOaPosition>>>,
+    /// When configured, accept LIMIT/STOP entries into a cancellable broker book.
+    pub pending_entries: Option<Arc<Mutex<Vec<pb::ProtoOaOrder>>>>,
+    /// Reject this client order ID while exercising the pending book.
+    pub reject_pending_key: Option<String>,
     /// The (bid, ask) a market order fills at, per symbol id.
     pub fill_quotes: HashMap<i64, (f64, f64)>,
     /// Reject every new order with this error code (ORDER_REJECTED).
@@ -201,6 +205,7 @@ pub struct FakeLog {
     pub account_auths: Vec<i64>,
     pub orders: Vec<pb::ProtoOaNewOrderReq>,
     pub last_new_order_received_at: Option<std::time::Instant>,
+    pub cancelled: Vec<i64>,
     pub amends: Vec<pb::ProtoOaAmendPositionSltpReq>,
     pub closes: Vec<pb::ProtoOaClosePositionReq>,
 }
@@ -221,6 +226,25 @@ fn execution(
             execution_type: kind as i32,
             position,
             deal,
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )
+}
+
+fn pending_event(
+    id: Option<String>,
+    account: i64,
+    kind: pb::ProtoOaExecutionType,
+    order: pb::ProtoOaOrder,
+) -> ProtoMessage {
+    reply(
+        id,
+        Oa::ProtoOaExecutionEvent as i32,
+        pb::ProtoOaExecutionEvent {
+            ctid_trader_account_id: account,
+            execution_type: kind as i32,
+            order: Some(order),
             ..Default::default()
         }
         .encode_to_vec(),
@@ -650,6 +674,10 @@ impl FakeBroker {
                                         symbol_id: *sid,
                                         bid,
                                         ask,
+                                        timestamp: self
+                                            .pending_entries
+                                            .as_ref()
+                                            .map(|_| chrono::Utc::now().timestamp_millis()),
                                         ..Default::default()
                                     }
                                     .encode_to_vec(),
@@ -895,7 +923,46 @@ impl FakeBroker {
                         let req =
                             pb::ProtoOaNewOrderReq::decode(body.as_slice()).unwrap_or_default();
                         log2.lock().unwrap().orders.push(req.clone());
-                        if !self.fill_parts.is_empty() {
+                        if let Some(book) = self
+                            .pending_entries
+                            .as_ref()
+                            .filter(|_| matches!(req.order_type, 2 | 3))
+                        {
+                            let reject = self.reject_pending_key.is_some()
+                                && self.reject_pending_key == req.client_order_id;
+                            let order = pb::ProtoOaOrder {
+                                order_id: 1001 + self.next_position_id.fetch_add(1, SeqCst),
+                                trade_data: pb::ProtoOaTradeData {
+                                    symbol_id: req.symbol_id,
+                                    trade_side: req.trade_side,
+                                    volume: req.volume,
+                                    label: req.label,
+                                    ..Default::default()
+                                },
+                                order_type: req.order_type,
+                                executed_volume: Some(0),
+                                order_status: if reject {
+                                    pb::ProtoOaOrderStatus::OrderStatusRejected
+                                } else {
+                                    pb::ProtoOaOrderStatus::OrderStatusAccepted
+                                } as i32,
+                                client_order_id: req.client_order_id,
+                                stop_price: req.stop_price,
+                                limit_price: req.limit_price,
+                                time_in_force: req.time_in_force,
+                                expiration_timestamp: req.expiration_timestamp,
+                                stop_loss: req.stop_loss,
+                                take_profit: req.take_profit,
+                                ..Default::default()
+                            };
+                            let kind = if reject {
+                                pb::ProtoOaExecutionType::OrderRejected
+                            } else {
+                                book.lock().unwrap().push(order.clone());
+                                pb::ProtoOaExecutionType::OrderAccepted
+                            };
+                            out.push(pending_event(id, self.account_id, kind, order));
+                        } else if !self.fill_parts.is_empty() {
                             out.push(execution(
                                 id.clone(),
                                 self.account_id,
@@ -1344,6 +1411,28 @@ impl FakeBroker {
                             }
                             .encode_to_vec(),
                         ));
+                    } else if pt == Oa::ProtoOaCancelOrderReq as i32
+                        && self.pending_entries.is_some()
+                    {
+                        let req = pb::ProtoOaCancelOrderReq::decode(body.as_slice()).unwrap();
+                        let mut book = self.pending_entries.as_ref().unwrap().lock().unwrap();
+                        if let Some(index) = book.iter().position(|o| {
+                            o.order_id == req.order_id
+                                && req.ctid_trader_account_id == self.account_id
+                        }) {
+                            let mut order = book.remove(index);
+                            order.order_status =
+                                pb::ProtoOaOrderStatus::OrderStatusCancelled as i32;
+                            log2.lock().unwrap().cancelled.push(order.order_id);
+                            out.push(pending_event(
+                                id,
+                                self.account_id,
+                                pb::ProtoOaExecutionType::OrderCancelled,
+                                order,
+                            ));
+                        } else {
+                            out.push(oa_error(id, "ORDER_NOT_FOUND"));
+                        }
                     } else if pt == Oa::ProtoOaReconcileReq as i32 {
                         let positions = self.positions.lock().unwrap().clone();
                         out.push(reply(
@@ -1357,7 +1446,11 @@ impl FakeBroker {
                                     payload_type: None,
                                     ctid_trader_account_id: self.account_id,
                                     position: positions,
-                                    order: vec![],
+                                    order: self
+                                        .pending_entries
+                                        .as_ref()
+                                        .map(|book| book.lock().unwrap().clone())
+                                        .unwrap_or_default(),
                                 })
                                 .encode_to_vec(),
                         ));
