@@ -1,0 +1,405 @@
+//! Optional Strategy 1 exits. The entry intent fixes the entire plan before
+//! dispatch. Later settings, trailing stops and restarts cannot move targets.
+use super::*;
+use jiaoyi_core::settings::{Scope, Snapshot};
+use jiaoyi_ctrader::entry_guard::{EntryGuard, Signal, MAX_QUOTE_AGE};
+use jiaoyi_store::sqlx;
+
+const FIRST: &str = "trading.s1_tp1_pct_r";
+const LAST: &str = "trading.s1_tp2_pct_r";
+const SPLIT: &str = "trading.s1_tp1_close_pct";
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct Targets {
+    first: i64,
+    last: i64,
+    split: i64,
+}
+
+pub(super) fn configured(s: &Snapshot, account: i64) -> Result<Option<Targets>, String> {
+    let scoped = |key| s.scope_of(key) == Some(Scope::Account(account));
+    if !scoped(SPLIT) || s.integer(SPLIT)? == 0 {
+        return Ok(None);
+    }
+    if !scoped(FIRST) || !scoped(LAST) {
+        return Err("S1 targets require both R distances for this account".into());
+    }
+    let (first, last, split) = (s.integer(FIRST)?, s.integer(LAST)?, s.integer(SPLIT)?);
+    if first <= 0 || first >= last || !(1..100).contains(&split) {
+        return Err("S1 targets require 0 < TP1 < TP2 and a 1-99% partial close".into());
+    }
+    Ok(Some(Targets { first, last, split }))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize)]
+pub(super) struct Plan {
+    pub(super) first_e5: i64,
+    pub(super) broker_e5: i64,
+    volume: i64,
+    partial: Option<i64>,
+    digits: i32,
+}
+
+impl Targets {
+    pub(super) fn plan(
+        &self,
+        stop: i64,
+        volume: i64,
+        l: VolumeLimits,
+        side: Side,
+        price: Option<f64>,
+    ) -> Result<Plan, &'static str> {
+        if !(0..=5).contains(&l.digits)
+            || stop <= 0
+            || l.min <= 0
+            || l.step <= 0
+            || volume < l.min
+            || volume % l.step != 0
+            || l.max.is_some_and(|m| volume > m)
+        {
+            return Err("invalid S1 target price or volume grid");
+        }
+        let tick = 10_i64.pow((5 - l.digits) as u32);
+        // Round distances outward, directly in integer broker ticks.
+        let distance = |pct: i64| {
+            let scaled = i128::from(stop) * i128::from(pct);
+            let unit = i128::from(tick) * 100;
+            i64::try_from((scaled + unit - 1) / unit * i128::from(tick))
+                .map_err(|_| "S1 target distance overflow")
+        };
+        let first_e5 = distance(self.first)?;
+        let steps = volume / l.step;
+        let min_steps = (l.min - 1) / l.step + 1;
+        let (partial, broker_e5) = if steps / 2 < min_steps {
+            // Exactly one broker TP. Never increase size to manufacture a split.
+            (None, first_e5)
+        } else {
+            let target = distance(self.last)?;
+            if target <= first_e5 {
+                return Err("S1 targets coincide at broker precision");
+            }
+            let n = (i128::from(steps) * i128::from(self.split) / 100) as i64;
+            let close = n.min(steps - min_steps);
+            if close < min_steps {
+                return Err("S1 requested TP1 portion falls below broker minimum");
+            }
+            (Some(close * l.step), target)
+        };
+        let plan = Plan {
+            first_e5,
+            broker_e5,
+            volume,
+            partial,
+            digits: l.digits,
+        };
+        plan.prices(side, price)
+            .ok_or("S1 target outside positive price range")?;
+        Ok(plan)
+    }
+}
+
+impl Plan {
+    fn prices(&self, side: Side, fill: Option<f64>) -> Option<(f64, f64)> {
+        if !(0..=5).contains(&self.digits) || self.first_e5 <= 0 || self.broker_e5 < self.first_e5 {
+            return None;
+        }
+        let fill = fill.filter(|v| v.is_finite() && *v > 0.0)?;
+        let scale = 10_f64.powi(self.digits);
+        let at = |d: i64| {
+            let delta = d as f64 / 100_000.0;
+            let raw = match side {
+                Side::Buy => fill + delta,
+                Side::Sell => fill - delta,
+            };
+            (raw * scale).round() / scale
+        };
+        let (first, terminal) = (at(self.first_e5), at(self.broker_e5));
+        let favourable = match side {
+            Side::Buy => first > fill,
+            Side::Sell => first < fill,
+        };
+        (favourable && terminal > 0.0 && terminal.is_finite()).then_some((first, terminal))
+    }
+}
+
+pub(super) struct Audit {
+    pub symbol: Option<String>,
+    pub reason: String,
+    pub detail: Value,
+}
+
+// One bounded read per nonempty reconciliation. A durable close intent includes
+// uncertain and partial results, even if the process lost the reply.
+pub(super) async fn audit(
+    pool: &PgPool,
+    account: i64,
+    book: &mut Book,
+    syms: &HashMap<i64, Sym>,
+) -> anyhow::Result<Vec<Audit>> {
+    if book.own.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys: Vec<_> = book.own.values().map(|o| o.entry_key.clone()).collect();
+    let rows = sqlx::query("SELECT i.entry_key, i.s1_take_profit,
+        EXISTS (SELECT FROM trading_intents c WHERE c.entry_key='s1-tp1:' || i.entry_key) AS attempted
+        FROM trading_intents i WHERE i.account_id=$1 AND i.kind='open'
+            AND i.entry_key=ANY($2) AND i.s1_take_profit IS NOT NULL")
+        .bind(account).bind(&keys).fetch_all(pool).await?;
+    let plans: HashMap<String, _> = rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get("entry_key"),
+                (
+                    r.get::<Value, _>("s1_take_profit"),
+                    r.get::<bool, _>("attempted"),
+                ),
+            )
+        })
+        .collect();
+    let mut reports = Vec::new();
+    for o in book.own.values_mut() {
+        o.tp1 = None;
+        let sym = syms.get(&o.symbol_id);
+        let plan = plans.get(&o.entry_key);
+        let mut detail = json!({"position_id":o.position_id,"open_entry_key":o.entry_key,
+            "side":o.side,"volume":o.volume,"entry":o.entry,"stop_loss":o.stop,
+            "broker_tp":o.broker_tp,"plan":plan.map(|x| &x.0)});
+        let state = match plan {
+            None if o.broker_tp.is_some() => "existing_broker_target",
+            None => "trailing_only_no_target_plan",
+            Some((raw, attempted)) => match serde_json::from_value::<Plan>(raw.clone()) {
+                Ok(plan) => evaluate(o, sym.and_then(|s| s.limits), plan, *attempted, &mut detail),
+                Err(_) => "unreadable_target_plan",
+            },
+        };
+        let sl = if o.stop.is_some_and(|p| p.is_finite() && p > 0.0) {
+            "present"
+        } else {
+            "missing"
+        };
+        detail["target_status"] = json!(state);
+        reports.push(Audit {
+            symbol: sym.map(|s| s.name.clone()),
+            reason: format!("position {} SL={sl} TP={state}", o.position_id),
+            detail,
+        });
+    }
+    Ok(reports)
+}
+
+fn evaluate(
+    o: &mut Own,
+    limits: Option<VolumeLimits>,
+    plan: Plan,
+    attempted: bool,
+    detail: &mut Value,
+) -> &'static str {
+    let Some(entry) = o.entry else {
+        return "missing_entry_price";
+    };
+    let Some((first, terminal)) = plan.prices(o.side, Some(entry)) else {
+        return "invalid_fill_or_target";
+    };
+    detail["tp1"] = json!(first);
+    detail["expected_broker_tp"] = json!(terminal);
+    let Some(actual) = o.broker_tp.filter(|t| t.is_finite() && *t > 0.0) else {
+        return "broker_target_missing";
+    };
+    if (actual - terminal).abs() > 1e-8 {
+        return "broker_target_mismatch";
+    }
+    let Some(volume) = plan.partial else {
+        return "single_tp1_verified";
+    };
+    if attempted {
+        return "tp2_verified_tp1_intent_recorded";
+    }
+    if o.volume != plan.volume {
+        return "tp2_verified_volume_changed";
+    }
+    let Some(limits) = limits.filter(|l| l.digits == plan.digits) else {
+        return "symbol_grid_changed";
+    };
+    if !o.stop.is_some_and(|p| p.is_finite() && p > 0.0) {
+        return "tp2_verified_tp1_held";
+    }
+    o.tp1 = Some(gate::S1Partial {
+        open_key: o.entry_key.clone(),
+        position_id: o.position_id,
+        entry,
+        total: o.volume,
+        volume,
+        limits,
+        first,
+        terminal: actual,
+    });
+    "tp2_verified_tp1_armed"
+}
+
+/// Only a fresh executable quote can trigger TP1. The gate verifies the
+/// latest broker position and rechecks the quote after taking the writer lock.
+pub(super) async fn manage(
+    ctx: &Ctx<'_, '_>,
+    d: &mut Decisions<'_>,
+    sym: &Sym,
+    book: &mut Book,
+) -> anyhow::Result<bool> {
+    let Some(o) = book
+        .own
+        .values_mut()
+        .find(|o| o.symbol_id == sym.id && o.tp1.is_some())
+    else {
+        return Ok(false);
+    };
+    let account = ctx.session.account().id();
+    let conn = ctx.session.connection();
+    let Some(part) = &o.tp1 else { return Ok(false) };
+    // The common path is a quote outside the TP1 band. Avoid constructing
+    // a full refusal receipt for every such tick.
+    let quote = conn.quote_snapshot(account, sym.id);
+    let bid = quote.as_ref().and_then(|q| q.bid.map(|x| x.0));
+    let ask = quote.as_ref().and_then(|q| q.ask.map(|x| x.0));
+    if !bid
+        .zip(ask)
+        .is_some_and(|(b, a)| part.in_range(o.side, b, a))
+    {
+        return Ok(false);
+    }
+    let guard = EntryGuard {
+        account_id: account,
+        symbol_id: sym.id,
+        side: o.side,
+        connection_generation: conn.entry_generation(),
+        account_revision: conn.entry_revision(account),
+        signal: Signal::S1Partial(part.clone()),
+        cost: None,
+        expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
+    };
+    if guard
+        .validate(
+            quote.as_ref(),
+            guard.account_revision,
+            Utc::now(),
+            tokio::time::Instant::now(),
+        )
+        .is_err()
+    {
+        return Ok(false);
+    }
+    let key = part.key();
+    let detail = json!({"entry_key":key,"open_entry_key":o.entry_key,"position_id":o.position_id,
+        "tp1":part.first,"tp2":part.terminal,"volume":part.volume,"bid":bid,"ask":ask});
+    let r = rules(ctx.pool, account, ctx.env).await?;
+    let policy = Policy {
+        edge: edge_gate(ctx.pool, &r).await?,
+        max_risk: f64::INFINITY,
+    };
+    let ledger = TimedLedger::new(ctx.pool, Some(r.version));
+    let name = Some(sym.name.as_str());
+    match gate::send_s1_partial(
+        ctx.session,
+        ctx.allowlist,
+        &ledger,
+        &policy,
+        &guard,
+        Duration::from_secs(r.order_wait_secs),
+    )
+    .await
+    {
+        Ok(sent) => {
+            book.sent.insert(sent.client_msg_id.clone(), key.clone());
+            d.note(
+                name,
+                "tp1",
+                &format!(
+                    "position {} partial close {}: {:?}",
+                    o.position_id, part.volume, sent.outcome
+                ),
+                detail.clone(),
+            )
+            .await;
+            let fill = FillOf {
+                account_id: account,
+                key: &key,
+                kind: "tp1",
+                symbol: &sym.name,
+                side: o.side,
+                position_id: Some(o.position_id),
+                decision_price: match o.side {
+                    Side::Buy => bid,
+                    Side::Sell => ask,
+                },
+                bid,
+                ask,
+                volume: part.volume,
+                detail,
+            };
+            record_fill(ctx.pool, fill, ledger.sent_at(), &sent).await?;
+            Ok(true)
+        }
+        Err(SendError::Refused(e)) => {
+            d.note(name, "tp1_refused", &e.reason, detail).await;
+            // Re-arm only after the next broker reconciliation finds no
+            // durable intent. A refusal must never silence the trailing stop.
+            o.tp1 = None;
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LOT: VolumeLimits = VolumeLimits {
+        min: 100_000,
+        step: 100_000,
+        max: None,
+        digits: 3,
+    };
+    const EXAMPLE: Targets = Targets {
+        first: 50,
+        last: 100,
+        split: 50,
+    };
+
+    #[test]
+    fn staged_prices_round_outward_and_size_rounds_down_on_both_sides() {
+        let short = EXAMPLE
+            .plan(10_100, 500_000, LOT, Side::Sell, Some(160.))
+            .unwrap();
+        assert_eq!(short.partial, Some(200_000));
+        assert_eq!((short.first_e5, short.broker_e5), (5100, 10100));
+        assert_eq!(
+            short.prices(Side::Sell, Some(160.)),
+            Some((159.949, 159.899))
+        );
+        // Fill was different from the decision price.
+        assert_eq!(
+            short.prices(Side::Buy, Some(161.)),
+            Some((161.051, 161.101))
+        );
+        assert_eq!(short.prices(Side::Sell, Some(0.101)), None);
+        assert_eq!(short.prices(Side::Buy, None), None);
+    }
+
+    #[test]
+    fn unrepresentable_or_oversized_targets_never_get_a_two_leg_plan() {
+        let plan = |stop, size| EXAMPLE.plan(stop, size, LOT, Side::Buy, Some(100.));
+        assert!(plan(100, 200_000).is_err());
+        assert!(plan(10_000, 150_000).is_err());
+        assert!(plan(i64::MAX, 200_000).is_err());
+        let single = plan(10_000, 100_000).unwrap();
+        assert_eq!(single.partial, None);
+        assert_eq!(single.broker_e5, single.first_e5);
+        let small = Targets {
+            split: 10,
+            ..EXAMPLE
+        };
+        assert!(small
+            .plan(10_000, 200_000, LOT, Side::Buy, Some(100.))
+            .is_err());
+    }
+}

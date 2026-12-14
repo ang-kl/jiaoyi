@@ -37,11 +37,19 @@ pub struct IntentRow {
 
 /// Write an intent. `false`: its entry key is already recorded (never sent again).
 pub async fn record_intent(pool: &PgPool, i: &IntentRow) -> Result<bool, sqlx::Error> {
+    record_intent_with_s1_plan(pool, i, None).await
+}
+
+pub async fn record_intent_with_s1_plan(
+    pool: &PgPool,
+    i: &IntentRow,
+    plan: Option<&Value>,
+) -> Result<bool, sqlx::Error> {
     let r = sqlx::query(
         "INSERT INTO trading_intents (account_id, entry_key, client_msg_id, kind, symbol_id,
             position_id, side, volume, relative_stop, stop_price, take_profit, risk, max_risk,
-            settings_version,day_budget_proof)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+            settings_version,day_budget_proof,s1_take_profit)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
          ON CONFLICT (entry_key) DO NOTHING",
     )
     .bind(i.account_id)
@@ -59,6 +67,7 @@ pub async fn record_intent(pool: &PgPool, i: &IntentRow) -> Result<bool, sqlx::E
     .bind(i.max_risk)
     .bind(i.settings_version)
     .bind(&i.day_budget_proof)
+    .bind(plan)
     .execute(pool)
     .await?;
     Ok(r.rows_affected() == 1)

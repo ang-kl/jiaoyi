@@ -147,7 +147,7 @@ pub struct VolumeLimits {
 pub enum Command {
     /// A MARKET order with a stop `relative_stop` (1/100000 of a price) from
     /// the fill, and a take-profit `relative_take_profit` from the fill when
-    /// given (Strategy 3's broker target; Strategy 1 has none).
+    /// given (Strategy 3 or a configured Strategy 1 exit).
     Open {
         symbol_id: i64,
         side: Side,
@@ -1231,7 +1231,101 @@ pub async fn send<L: Ledger>(
     .await
 }
 
-/// Production entries supply a frozen decision guard. Exits keep using `send`.
+/// A TP1 request is bound to a single opening and cannot increase exposure.
+#[derive(Debug, Clone, Serialize)]
+pub struct S1Partial {
+    pub open_key: String,
+    pub position_id: i64,
+    pub entry: f64,
+    pub total: i64,
+    pub volume: i64,
+    pub limits: VolumeLimits,
+    pub first: f64,
+    pub terminal: f64,
+}
+
+impl S1Partial {
+    pub fn key(&self) -> String {
+        format!("s1-tp1:{}", self.open_key)
+    }
+
+    /// The broker owns the terminal target. Do not request a partial
+    /// close when a gap has taken the executable side straight through it.
+    pub fn in_range(&self, side: Side, bid: f64, ask: f64) -> bool {
+        match side {
+            Side::Buy => bid >= self.first && bid < self.terminal,
+            Side::Sell => ask <= self.first && ask > self.terminal,
+        }
+    }
+
+    fn matches(
+        &self,
+        guard: &EntryGuard,
+        a: &ManagementAuthority,
+        p: &pb::ProtoOaPosition,
+    ) -> bool {
+        let l = self.limits;
+        let valid = |v: i64| {
+            v >= l.min && l.min > 0 && l.step > 0 && v % l.step == 0 && l.max.is_none_or(|m| v <= m)
+        };
+        self.open_key.starts_with("s1:")
+            && a.entry_key == self.open_key
+            && a.side == guard.side
+            && a.symbol_id == guard.symbol_id
+            && p.trade_data.label.as_deref() == Some("jiaoyi-s1")
+            && p.position_id == self.position_id
+            && p.price == Some(self.entry)
+            && a.remaining_volume == self.total
+            && valid(self.volume)
+            && self.volume < self.total
+            && valid(self.total - self.volume)
+            && p.stop_loss.is_some_and(|s| s.is_finite() && s > 0.0)
+            && p.take_profit == Some(self.terminal)
+            && [self.entry, self.first, self.terminal]
+                .iter()
+                .all(|x| x.is_finite() && *x > 0.0)
+            && match a.side {
+                Side::Buy => self.entry < self.first && self.first < self.terminal,
+                Side::Sell => self.entry > self.first && self.first > self.terminal,
+            }
+    }
+}
+
+/// Use the same authority, durable intent and writer as any other close.
+pub async fn send_s1_partial<L: Ledger>(
+    session: &AccountSession<'_>,
+    allowlist: &Allowlist,
+    ledger: &L,
+    policy: &Policy,
+    guard: &EntryGuard,
+    wait: Duration,
+) -> Result<Sent, SendError> {
+    let crate::entry_guard::Signal::S1Partial(part) = &guard.signal else {
+        return refuse("missing S1 TP1 guard").map_err(Into::into);
+    };
+    if guard.account_id != session.account().id() {
+        return refuse("S1 TP1 account mismatch").map_err(Into::into);
+    }
+    let cmd = Command::Close {
+        position_id: part.position_id,
+        volume: part.volume,
+    };
+    send_inner(
+        session,
+        allowlist,
+        ledger,
+        policy,
+        cmd,
+        &part.key(),
+        wait,
+        Some(guard),
+        None,
+        None,
+    )
+    .await
+}
+
+/// Production entries supply a frozen decision guard.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_entry<L: Ledger>(
     session: &AccountSession<'_>,
@@ -1261,6 +1355,9 @@ pub async fn send_entry_with_orb_inputs<L: Ledger>(
     guard: &EntryGuard,
     warm: Option<&orb::PreparedOrb>,
 ) -> Result<Sent, SendError> {
+    if matches!(guard.signal, crate::entry_guard::Signal::S1Partial(_)) {
+        return refuse("a partial exit cannot authorize an entry").map_err(Into::into);
+    }
     if let Some(warm) = warm {
         if !matches!(
             guard.signal,
@@ -1557,6 +1654,27 @@ async fn send_inner<L: Ledger>(
                 }
                 .into());
             }
+            if let Some(guard) = guard {
+                let crate::entry_guard::Signal::S1Partial(part) = &guard.signal else {
+                    return refuse("unexpected exit guard").map_err(Into::into);
+                };
+                if rec.ctid_trader_account_id != account_id
+                    || !part.matches(guard, &authority, p)
+                    || rec.order.iter().any(|o| {
+                        o.position_id == Some(*position_id)
+                            && o.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
+                    })
+                {
+                    return refuse("S1 TP1 ownership, size, protection or closing order changed")
+                        .map_err(Into::into);
+                }
+                session
+                    .connection()
+                    .validate_entry_guard(guard)
+                    .map_err(|e| Refused {
+                        reason: e.to_string(),
+                    })?;
+            }
         }
     }
     let guard = coholding_guard.as_ref().or(guard);
@@ -1668,7 +1786,12 @@ async fn send_inner<L: Ledger>(
             client_msg_id: Some(client_msg_id.clone()),
             entry_key: Some(entry_key.to_string()),
             payload_type: 0,
-            kind: "ENTRY_VALIDATED_BEFORE_SEND".into(),
+            kind: if matches!(cmd, Command::Close { .. }) {
+                "TP1_VALIDATED_BEFORE_SEND"
+            } else {
+                "ENTRY_VALIDATED_BEFORE_SEND"
+            }
+            .into(),
             position_id: None,
             order_id: None,
             order_status: None,
@@ -1680,10 +1803,11 @@ async fn send_inner<L: Ledger>(
             stop_loss: None,
             label: None,
             error_code: None,
-            description: Some(
+            description: Some(if matches!(cmd, Command::Close { .. }) {
+                "TP1 validation passed. A separate broker receipt is required to confirm a fill."
+            } else {
                 "final entry validation passed; this receipt does not establish a fill or edge"
-                    .into(),
-            ),
+            }.into()),
             is_server_event: Some(false),
             raw: serde_json::to_vec(&receipt).map_err(|e| SendError::Evidence(e.to_string()))?,
             received_at: Utc::now(),

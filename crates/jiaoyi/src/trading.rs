@@ -16,7 +16,8 @@
 //! stop is 3 × ATR(20) (Wilder, completed days) from the fill, sent as the
 //! order's relative stop; it trails 3 × ATR behind the best bid (ask for
 //! shorts) since the fill and only ever moves in the trade's favour, at
-//! most one amend per `trading.trail_amend_secs`; no take-profit.
+//! most one amend per `trading.trail_amend_secs`. The default has no fixed
+//! target. An explicit per-account plan adds staged exits to new entries.
 //!
 //! Size: `trading.risk_pct` of fresh equity (the broker's balance plus its
 //! unrealized P&L), floored to the step; below the broker minimum it is
@@ -36,6 +37,7 @@
 mod demo;
 pub(crate) use demo::refresh as reconcile_demo_book;
 mod pending_metal;
+mod targets;
 pub(crate) use pending_metal::accounted_pending_order;
 
 use std::collections::{HashMap, HashSet};
@@ -147,6 +149,8 @@ pub struct Rules {
     /// The owner's pause of Strategy 1 on this account (`trading.s1_paused`):
     /// no new entry; open positions keep their exits. Only the owner sets it.
     pub paused: bool,
+    // Invalid targets may refuse a new order but must never disable protection.
+    targets: Result<Option<targets::Targets>, String>,
 }
 
 pub async fn rules(pool: &PgPool, account_id: i64, env: Environment) -> anyhow::Result<Rules> {
@@ -170,6 +174,7 @@ pub async fn rules(pool: &PgPool, account_id: i64, env: Environment) -> anyhow::
         order_wait_secs: i("trading.order_wait_secs")?.max(1) as u64,
         retry_secs: i("trading.retry_secs")?.max(1) as u64,
         paused: i(crate::limits::S1.pause_key)? == 1,
+        targets: targets::configured(&s, account_id),
     })
 }
 
@@ -498,6 +503,33 @@ pub fn event_row(e: &EventRecord) -> ts::EventRow {
     }
 }
 
+impl PgLedger<'_> {
+    async fn persist(&self, i: &Intent, plan: Option<&Value>) -> Result<IntentWrite, String> {
+        let row = ts::IntentRow {
+            day_budget_proof: i.day_budget_proof.clone(),
+            account_id: i.account_id,
+            entry_key: i.entry_key.clone(),
+            client_msg_id: i.client_msg_id.clone(),
+            kind: i.kind.to_string(),
+            symbol_id: i.symbol_id,
+            position_id: i.position_id,
+            side: side_str(i.side),
+            volume: i.volume,
+            relative_stop: i.relative_stop,
+            stop_price: i.stop_price,
+            take_profit: i.take_profit,
+            risk: i.risk,
+            max_risk: i.max_risk,
+            settings_version: self.settings_version,
+        };
+        match ts::record_intent_with_s1_plan(self.pool, &row, plan).await {
+            Ok(true) => Ok(IntentWrite::Recorded),
+            Ok(false) => Ok(IntentWrite::AlreadyRecorded),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
 impl Ledger for PgLedger<'_> {
     fn admission_namespace(&self) -> String {
         self.pool
@@ -558,28 +590,7 @@ impl Ledger for PgLedger<'_> {
     }
 
     async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
-        let row = ts::IntentRow {
-            day_budget_proof: i.day_budget_proof.clone(),
-            account_id: i.account_id,
-            entry_key: i.entry_key.clone(),
-            client_msg_id: i.client_msg_id.clone(),
-            kind: i.kind.to_string(),
-            symbol_id: i.symbol_id,
-            position_id: i.position_id,
-            side: side_str(i.side),
-            volume: i.volume,
-            relative_stop: i.relative_stop,
-            stop_price: i.stop_price,
-            take_profit: i.take_profit,
-            risk: i.risk,
-            max_risk: i.max_risk,
-            settings_version: self.settings_version,
-        };
-        match ts::record_intent(self.pool, &row).await {
-            Ok(true) => Ok(IntentWrite::Recorded),
-            Ok(false) => Ok(IntentWrite::AlreadyRecorded),
-            Err(e) => Err(e.to_string()),
-        }
+        self.persist(i, None).await
     }
     async fn record_event(&self, e: &EventRecord) -> Result<(), String> {
         ts::record_event(self.pool, &event_row(e))
@@ -623,6 +634,7 @@ impl Ledger for PgLedger<'_> {
 pub struct TimedLedger<'a> {
     pub inner: PgLedger<'a>,
     pub recorded_at: Mutex<Option<DateTime<Utc>>>,
+    plan: Option<Value>,
 }
 
 impl<'a> TimedLedger<'a> {
@@ -633,6 +645,7 @@ impl<'a> TimedLedger<'a> {
                 settings_version,
             },
             recorded_at: Mutex::new(None),
+            plan: None,
         }
     }
 
@@ -674,7 +687,7 @@ impl Ledger for TimedLedger<'_> {
     }
 
     async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
-        let w = self.inner.record_intent(i).await?;
+        let w = self.inner.persist(i, self.plan.as_ref()).await?;
         if w == IntentWrite::Recorded {
             *self.recorded_at.lock().unwrap() = Some(Utc::now());
         }
@@ -868,14 +881,15 @@ pub(crate) async fn historical_strategy_position(
 struct FillOf<'s> {
     account_id: i64,
     key: &'s str,
-    /// `open` or `trail`.
+    /// `open`, `tp1` or `trail`.
     kind: &'s str,
     symbol: &'s str,
-    /// The order's side; an amend's, its position's.
+    /// Held direction for exits and amendments, order side for entries.
     side: Side,
     position_id: Option<i64>,
     /// The price the order was meant at: an open's quote at the decision
-    /// (the ask for a buy, the bid for a sell), an amend's new stop.
+    /// (the ask for a buy, the bid for a sell), a partial close's executable
+    /// side or an amend's new stop.
     decision_price: Option<f64>,
     bid: Option<f64>,
     ask: Option<f64>,
@@ -896,7 +910,7 @@ async fn record_fill(
 ) -> Result<bool, jiaoyi_store::sqlx::Error> {
     let s = crate::fills::summarize(sent, f.position_id, f.volume);
     // An open's latency runs to its fill; an amend's to its answer.
-    let answered_at = if f.kind == "open" {
+    let answered_at = if matches!(f.kind, "open" | "tp1") {
         s.filled_at
     } else {
         s.answered_at
@@ -921,12 +935,20 @@ async fn record_fill(
             latency_ms: answered_at.map(|a| (a - sent_at).num_milliseconds()),
             decision_price: f.decision_price,
             fill_price: s.price,
-            slippage: crate::fills::slippage(f.side, s.price, f.decision_price),
+            slippage: crate::fills::slippage(
+                if f.kind == "tp1" {
+                    crate::fills::exit_side(f.side)
+                } else {
+                    f.side
+                },
+                s.price,
+                f.decision_price,
+            ),
             spread: match (f.bid, f.ask) {
                 (Some(b), Some(a)) => Some(a - b),
                 _ => None,
             },
-            volume: s.volume.filter(|_| f.kind == "open"),
+            volume: s.volume.filter(|_| f.kind != "trail"),
             detail,
         },
     )
@@ -966,7 +988,11 @@ async fn broker_exit(
         return Ok(false);
     };
     let stop = deal.stop_loss.or(own.and_then(|o| o.stop));
-    let (reason, level) = crate::fills::exit_level(&deal, stop, deal.take_profit);
+    let (reason, level) = crate::fills::exit_level(
+        &deal,
+        stop,
+        deal.take_profit.or_else(|| own.and_then(|o| o.broker_tp)),
+    );
     let sym = syms.get(&deal.symbol_id);
     let (bid, ask) = (sym.and_then(|s| s.bid), sym.and_then(|s| s.ask));
     let key = format!(
@@ -1197,6 +1223,8 @@ struct Own {
     /// The broker's VWAP entry price.
     entry: Option<f64>,
     stop: Option<f64>,
+    broker_tp: Option<f64>,
+    tp1: Option<gate::S1Partial>,
     best: Option<f64>,
     last_amend: Option<tokio::time::Instant>,
 }
@@ -1479,6 +1507,7 @@ struct Reconciled {
     /// Unresolved opens released (neither filled nor pending at the broker
     /// after their grace).
     released: Vec<String>,
+    protection: Vec<targets::Audit>,
 }
 
 /// Adopt only a positively correlated, continuous owned lifecycle. A label
@@ -1627,11 +1656,14 @@ async fn reconcile(
             volume: p.trade_data.volume,
             entry: p.price,
             stop: p.stop_loss,
+            broker_tp: p.take_profit,
+            tp1: None,
             best: None,
             last_amend: None,
         });
         // The broker wins.
         e.stop = p.stop_loss;
+        e.broker_tp = p.take_profit;
         e.volume = p.trade_data.volume;
         if p.price.is_some() {
             e.entry = p.price;
@@ -1697,6 +1729,7 @@ async fn reconcile(
         released.push(u.entry_key);
     }
     Ok(Reconciled {
+        protection: targets::audit(pool, account_id, book, syms).await?,
         own: book.own.len(),
         pending: book.pending.len(),
         external,
@@ -1707,6 +1740,15 @@ async fn reconcile(
 /// The reconcile decision: own positions, unresolved opens and external
 /// positions (symbol, side, volume; never money), recorded when they change.
 async fn note_reconcile(d: &mut Decisions<'_>, r: Reconciled) {
+    for audit in r.protection {
+        d.note(
+            audit.symbol.as_deref(),
+            "s1_protection",
+            &audit.reason,
+            audit.detail,
+        )
+        .await;
+    }
     for key in &r.released {
         d.note(
             None,
@@ -2003,7 +2045,7 @@ pub async fn run_session_with_policy(
                     let ids: HashSet<i64> = book.own.values().map(|o|o.symbol_id).collect();
                     for id in ids {
                         if let Some(sym) = syms.get(&id) {
-                            manage_positions(&ctx,d,sym,&mut book,trail_amend_secs,true,Utc::now()).await?;
+                            manage_positions(&ctx,d,&syms,sym,&mut book,trail_amend_secs,true,Utc::now()).await?;
                         }
                     }
                 }
@@ -2012,7 +2054,7 @@ pub async fn run_session_with_policy(
                         let ids:HashSet<i64>=book.own.values().map(|p|p.symbol_id).collect();
                         for id in ids {
                             if let Some(sym)=syms.get(&id) {
-                                manage_positions(&ctx,d,sym,&mut book,trail_amend_secs,true,Utc::now()).await?;
+                                manage_positions(&ctx,d,&syms,sym,&mut book,trail_amend_secs,true,Utc::now()).await?;
                             }
                         }
                         fast_monitor::exit_check_completed(live,account_id,book.own.len(),book.pending.len());
@@ -2201,6 +2243,7 @@ async fn server_event(
 async fn manage_positions(
     ctx: &Ctx<'_, '_>,
     d: &mut Decisions<'_>,
+    syms: &HashMap<i64, Sym>,
     sym: &Sym,
     book: &mut Book,
     trail_amend_secs: u64,
@@ -2215,6 +2258,13 @@ async fn manage_positions(
         && fast_monitor::quote_is_fresh(sym.ask_at, now)
         && sym.bid.zip(sym.ask).is_some_and(|(b, a)| b > a)
     {
+        return Ok(());
+    }
+    if targets::manage(ctx, d, sym, book).await? {
+        let rec = reconcile(ctx, syms, book).await?;
+        note_reconcile(d, rec).await;
+        // Resume trailing on the next observation, without reusing the
+        // pre-close quote after waiting for a broker reply.
         return Ok(());
     }
     // Trail Strategy 1's positions on this symbol.
@@ -2348,14 +2398,13 @@ async fn on_quote(
     let (pool, allowlist, session) = (ctx.pool, ctx.allowlist, ctx.session);
     let account_id = session.account().id();
     let name = sym.name.as_str();
-    manage_positions(ctx, d, sym, book, trail_amend_secs, false, Utc::now()).await?;
+    if book.own.values().any(|o| o.symbol_id == sym.id) {
+        return manage_positions(ctx, d, syms, sym, book, trail_amend_secs, false, Utc::now())
+            .await;
+    }
     // Previously the whole loop waited for refreshed levels. Keep that
     // restriction for new entries, while existing positions retain exits.
     if !entries_ready || !sym.entry_enabled {
-        return Ok(());
-    }
-    // An entry, when the symbol has no Strategy 1 position.
-    if book.own.values().any(|o| o.symbol_id == sym.id) {
         return Ok(());
     }
     let l = match &sym.levels {
@@ -2531,13 +2580,41 @@ async fn on_quote(
         edge,
         max_risk: sized.max_risk,
     };
-    let ledger = TimedLedger::new(pool, Some(r.version));
+    let plan = match &r.targets {
+        Ok(Some(targets)) => targets
+            .plan(
+                rel,
+                sized.volume,
+                limits,
+                side,
+                match side {
+                    Side::Buy => sym.ask,
+                    Side::Sell => sym.bid,
+                },
+            )
+            .map(Some),
+        Ok(None) => Ok(None),
+        Err(reason) => Err(reason.as_str()),
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(reason) => {
+            d.note(Some(name), "s1_target_refused", reason, detail)
+                .await;
+            tried.remove(&key);
+            book.entry_retry_at
+                .insert(sym.id, Utc::now() + chrono::Duration::seconds(60));
+            return Ok(());
+        }
+    };
+    let mut ledger = TimedLedger::new(pool, Some(r.version));
+    ledger.plan = plan.map(|p| json!(p));
     let cmd = Command::Open {
         symbol_id: sym.id,
         side,
         volume: sized.volume,
         relative_stop: rel,
-        relative_take_profit: None,
+        relative_take_profit: plan.map(|p| p.broker_e5),
         limits,
         quote_to_deposit: Some(rate),
         label: LABEL.into(),
@@ -2586,6 +2663,10 @@ async fn on_quote(
             let mut sent_detail = detail.clone();
             sent_detail["entry_key"] = json!(key);
             sent_detail["relative_stop"] = json!(rel);
+            if let Some(plan) = plan {
+                sent_detail["relative_take_profit"] = json!(plan.broker_e5);
+                sent_detail["s1_take_profit"] = json!(plan);
+            }
             sent_detail["sizing"] = json!(sized.mode);
             d.note(
                 Some(name),
@@ -2618,7 +2699,7 @@ async fn on_quote(
                 ask: sym.ask,
                 volume: sized.volume,
                 detail: json!({"strategy": STRATEGY, "quote_to_deposit": rate,
-                    "sizing": sized.mode}),
+                    "sizing": sized.mode, "s1_take_profit": plan}),
             };
             record_fill(pool, fill, ledger.sent_at(), &sent).await?;
         }
@@ -2765,6 +2846,7 @@ mod tests {
             order_wait_secs: 20,
             retry_secs: 60,
             paused: false,
+            targets: Ok(None),
         }
     }
 

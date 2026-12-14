@@ -1,4 +1,4 @@
-//! Entry-only validation at the final controlled point before a frame write.
+//! Entry and S1 partial-exit validation immediately before a frame write.
 //! Quotes are supplied by the socket reader, independently of strategy work.
 
 use std::time::Duration;
@@ -21,6 +21,8 @@ pub struct Quote {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // Keep the bounded proof together on the rare entry path.
 pub enum Signal {
+    /// Close only. The side is the held position's direction.
+    S1Partial(crate::trading::S1Partial),
     /// Broker-native pending ticket for the designated demo account. Prices
     /// are fixed at approval, in units of 1/100000 of the quoted price.
     DemoPending {
@@ -194,6 +196,9 @@ impl EntryGuard {
                 _ => None,
             },
         });
+        if let Signal::S1Partial(plan) = &self.signal {
+            snapshot["s1_partial"] = serde_json::json!(plan);
+        }
         if let Signal::DemoPending {
             entry,
             sl,
@@ -374,6 +379,7 @@ impl EntryGuard {
             }
         }
         let side = match &self.signal {
+            Signal::S1Partial(p) => p.in_range(self.side, bid, ask).then_some(self.side),
             Signal::DemoPending {
                 entry,
                 sl,
@@ -755,6 +761,50 @@ mod tests {
             expires: Instant::now() + Duration::from_secs(5),
             account_revision: 0,
         }
+    }
+
+    #[test]
+    fn s1_partial_requires_fresh_executable_side_and_yields_at_terminal_target() {
+        use crate::trading::{S1Partial, VolumeLimits};
+        let now = Utc::now();
+        let at = Instant::now();
+        let test = |side, bid, ask, age, rev| {
+            let mut g = guard();
+            g.side = side;
+            let (first, terminal) = match side {
+                Side::Buy => (101., 102.),
+                Side::Sell => (99., 98.),
+            };
+            g.signal = Signal::S1Partial(S1Partial {
+                open_key: "s1:example".into(),
+                position_id: 1,
+                entry: 100.,
+                total: 2,
+                volume: 1,
+                limits: VolumeLimits {
+                    min: 1,
+                    step: 1,
+                    max: None,
+                    digits: 2,
+                },
+                first,
+                terminal,
+            });
+            let q = Quote {
+                bid: Some((bid, now)),
+                ask: Some((ask, now - chrono::Duration::seconds(age))),
+            };
+            g.validate(Some(&q), rev, now, at).is_ok()
+        };
+        assert!(test(Side::Buy, 101., 101.1, 0, 0));
+        assert!(test(Side::Sell, 98.9, 99., 0, 0));
+        assert!(!test(Side::Buy, 100.9, 101., 0, 0));
+        assert!(!test(Side::Sell, 99., 99.1, 0, 0));
+        assert!(!test(Side::Buy, 102., 102.1, 0, 0));
+        assert!(!test(Side::Sell, 97.9, 98., 0, 0));
+        assert!(!test(Side::Buy, 101., 101.1, 7, 0));
+        assert!(!test(Side::Buy, 101., 101.1, 0, 1));
+        assert!(!test(Side::Buy, 101., 100.9, 0, 0));
     }
 
     #[tokio::test]
