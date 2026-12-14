@@ -37,6 +37,8 @@
 //!    the wait ends (then `Unconfirmed`: the trader's reconcile decides, the
 //!    order is never resent).
 
+pub mod demo;
+mod demo_wire;
 pub mod orb;
 mod pair;
 use pair::metals_peer_id;

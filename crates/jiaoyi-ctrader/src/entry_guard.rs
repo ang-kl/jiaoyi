@@ -21,6 +21,16 @@ pub struct Quote {
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)] // Keep the bounded proof together on the rare entry path.
 pub enum Signal {
+    /// Broker-native pending ticket for the designated demo account. Prices
+    /// are fixed at approval, in units of 1/100000 of the quoted price.
+    DemoPending {
+        entry: i64,
+        sl: i64,
+        tp1: i64,
+        is_stop: bool,
+        calendar: crate::market_hours::ContractCalendar,
+        margin: crate::margin::CachedGuard,
+    },
     OpeningRange {
         setup: jiaoyi_core::opening_range::Setup,
         peer_id: Option<i64>,
@@ -103,6 +113,42 @@ pub struct GuardRefusal {
     pub evidence: serde_json::Value,
 }
 
+fn validate_pending_prices(
+    side: Side,
+    is_stop: bool,
+    entry: i64,
+    sl: i64,
+    tp1: i64,
+    quote: (i64, i64),
+) -> Result<(), &'static str> {
+    let (bid, ask) = quote;
+    if sl <= 0 || tp1 <= 0 || entry <= 0 || bid <= 0 || bid > ask {
+        return Err("invalid pending price geometry");
+    }
+    let (bracket_valid, protections_clear, trigger_clear) = match side {
+        Side::Buy => (
+            sl < entry && entry < tp1,
+            sl < bid && bid < tp1,
+            if is_stop { ask < entry } else { ask > entry },
+        ),
+        Side::Sell => (
+            tp1 < entry && entry < sl,
+            tp1 < ask && ask < sl,
+            if is_stop { bid > entry } else { bid < entry },
+        ),
+    };
+    if !bracket_valid {
+        return Err("pending stop or first target is on the wrong side of entry");
+    }
+    if !protections_clear {
+        return Err("current exit quote reached the stop or first target");
+    }
+    if !trigger_clear {
+        return Err("current entry quote reached or crossed the pending price");
+    }
+    Ok(())
+}
+
 impl EntryGuard {
     pub(crate) fn snapshot(
         &self,
@@ -129,7 +175,7 @@ impl EntryGuard {
             "remaining_dispatch_ms": self.expires.saturating_duration_since(monotonic_now).as_millis(),
             "max_quote_age_ms": MAX_QUOTE_AGE.as_millis(),
             "broker_calendar_symbol_id": match &self.signal {
-                Signal::PullbackBounded { calendar, .. } => Some(calendar.symbol_id),
+                Signal::PullbackBounded { calendar, .. } | Signal::DemoPending { calendar, .. } => Some(calendar.symbol_id),
                 Signal::PullbackConfirmed { calendar, .. } | Signal::OpeningRange { calendar, .. } => calendar.as_ref().map(|c|c.symbol_id),
                 _ => None,
             },
@@ -148,6 +194,18 @@ impl EntryGuard {
                 _ => None,
             },
         });
+        if let Signal::DemoPending {
+            entry,
+            sl,
+            tp1,
+            is_stop,
+            ..
+        } = &self.signal
+        {
+            snapshot["demo_pending"] = serde_json::json!({
+                "entry_ticks": entry, "stop_ticks": sl, "tp1_ticks": tp1, "is_stop": is_stop
+            });
+        }
         if matches!(self.signal, Signal::OpeningRange { .. }) {
             snapshot["orb_crossing_to_check_ms"] =
                 crate::trading::orb::elapsed_ms_at(monotonic_now).into();
@@ -195,7 +253,8 @@ impl EntryGuard {
                 calendar: Some(calendar),
                 ..
             }
-            | Signal::PullbackBounded { calendar, .. } => Some(calendar),
+            | Signal::PullbackBounded { calendar, .. }
+            | Signal::DemoPending { calendar, .. } => Some(calendar),
             Signal::PullbackConfirmed {
                 calendar: Some(calendar),
                 ..
@@ -315,6 +374,28 @@ impl EntryGuard {
             }
         }
         let side = match &self.signal {
+            Signal::DemoPending {
+                entry,
+                sl,
+                tp1,
+                is_stop,
+                margin,
+                ..
+            } => {
+                if self.account_id != 46_130_058 || margin.account_id != self.account_id {
+                    return Err(fail(
+                        "ENTRY_DEMO_ACCOUNT_MISMATCH",
+                        "pending ticket requires its designated demo account",
+                    ));
+                }
+                let native = |price| jiaoyi_core::strategy3::targets::price_ticks(price, 5);
+                let quote = native(bid).zip(native(ask)).ok_or_else(|| {
+                    fail("ENTRY_QUOTE_UNKNOWN", "invalid pending execution quote")
+                })?;
+                validate_pending_prices(self.side, *is_stop, *entry, *sl, *tp1, quote)
+                    .map_err(|reason| fail("ENTRY_DEMO_PENDING_INVALID", reason))?;
+                Some(self.side)
+            }
             Signal::OpeningRange { setup, margin, .. } => {
                 let fresh = quote.is_some_and(|q| {
                     [q.bid, q.ask].iter().all(|leg| {
@@ -606,6 +687,45 @@ impl EntryGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_pending_uses_entry_side_and_rejects_touch_or_crossing() {
+        let cases = [
+            // Ask executes buys and bid executes sells, including with entry inside the spread.
+            (Side::Buy, false, (99, 101), (99, 100), (98, 99)),
+            (Side::Buy, true, (98, 99), (98, 100), (99, 101)),
+            (Side::Sell, false, (99, 101), (100, 101), (101, 102)),
+            (Side::Sell, true, (101, 102), (100, 101), (99, 101)),
+        ];
+        for (side, stop, clear, touch, crossed) in cases {
+            let (sl, tp1) = if side == Side::Buy {
+                (90, 110)
+            } else {
+                (110, 90)
+            };
+            let check = |q| validate_pending_prices(side, stop, 100, sl, tp1, q);
+            assert!(check(clear).is_ok());
+            assert!(check(touch).is_err());
+            assert!(check(crossed).is_err());
+        }
+    }
+
+    #[test]
+    fn demo_pending_checks_stop_and_first_target_on_exit_side() {
+        for (side, stop, sl, tp1, quote) in [
+            (Side::Buy, true, 90, 110, (90, 91)),
+            (Side::Buy, false, 90, 110, (110, 111)),
+            (Side::Sell, true, 110, 90, (109, 110)),
+            (Side::Sell, false, 110, 90, (89, 90)),
+        ] {
+            assert_eq!(
+                validate_pending_prices(side, stop, 100, sl, tp1, quote),
+                Err("current exit quote reached the stop or first target")
+            );
+        }
+        assert!(validate_pending_prices(Side::Buy, true, 100, 105, 110, (95, 96)).is_err());
+        assert!(validate_pending_prices(Side::Sell, true, 100, 110, 99, (103, 102)).is_err());
+    }
 
     fn calendar_symbol() -> crate::messages::ProtoOaSymbol {
         crate::messages::ProtoOaSymbol {

@@ -10,7 +10,7 @@
 //! 2. **Runtime.** The frame writer calls [`check_sendable`] on every outgoing
 //!    payload type, so even a frame built by hand is refused unless listed.
 //!
-//! Only read requests are listed here. The three trading requests are on a
+//! Only read requests are listed here. The trading requests are on a
 //! separate list, [`TRADING`], which only the trading gate
 //! (`crate::trading::send`) writes through: it checks [`check_tradable`], never
 //! [`check_sendable`], and nothing else in the program can send them (owner,
@@ -106,7 +106,11 @@ pub const SENDABLE: &[(i32, &str)] = &[
 pub const TRADING: &[(i32, &str)] = &[
     (
         Oa::ProtoOaNewOrderReq as i32,
-        "open a position (MARKET, with a relative stop)",
+        "protected market entry or paired demo pending entry",
+    ),
+    (
+        Oa::ProtoOaCancelOrderReq as i32,
+        "roll back a verified unfilled leg from the demo pair",
     ),
     (
         Oa::ProtoOaAmendPositionSltpReq as i32,
@@ -278,7 +282,7 @@ mod tests {
     ];
 
     #[test]
-    fn only_the_three_trading_requests_are_tradable() {
+    fn only_the_gated_trading_requests_are_tradable() {
         let mut tradable = vec![];
         for t in 0..=3000u32 {
             if check_tradable(t).is_ok() {
@@ -294,6 +298,7 @@ mod tests {
             tradable,
             vec![
                 Oa::ProtoOaNewOrderReq as u32,
+                Oa::ProtoOaCancelOrderReq as u32,
                 Oa::ProtoOaClosePositionReq as u32,
                 Oa::ProtoOaAmendPositionSltpReq as u32,
             ]
