@@ -42,6 +42,13 @@ function mock(rows = [], start = "2026-12-16T01:00:00Z") {
     [prefix + "google_drive_get_spreadsheet_range"]: async (a) => {
       assert.equal(a.spreadsheet_id, spreadsheetId);
       assert.equal(a.sheet_name, "Journal");
+      const restrictionRange = a.range.match(/^G(\d+):H$/);
+      if (restrictionRange) {
+        const values = log.slice(Number(restrictionRange[1]) - 1).map((row) => row.slice(6, 8));
+        return {
+          structuredContent: { values: values.length ? values : null, modified_time: log.length },
+        };
+      }
       const m = a.range.match(/A(\d+):L(\d+)/);
       return {
         structuredContent: {
@@ -396,22 +403,18 @@ test("same ledger covers calendar, research, and manual work across restarts", a
   });
   assert.match(
     (
-      await t
-        .api()
-        .call({ session: "NY", key: "other-session" }, "tv_get_news", {
-          symbol: "PEPPERSTONE:EURUSD",
-        })
+      await t.api().call({ session: "NY", key: "other-session" }, "tv_get_news", {
+        symbol: "PEPPERSTONE:EURUSD",
+      })
     ).skip,
     /retry after/,
   );
   assert.equal(t.sent.length, 7);
   t.add(600000);
   await ok(
-    t
-      .api()
-      .call({ session: "NY", key: "other-session" }, "tv_get_news", {
-        symbol: "PEPPERSTONE:EURUSD",
-      }),
+    t.api().call({ session: "NY", key: "other-session" }, "tv_get_news", {
+      symbol: "PEPPERSTONE:EURUSD",
+    }),
   );
 });
 test("each market week has one set of slots across DST changes", () => {
@@ -516,4 +519,65 @@ test("Pine needs a Pepperstone anchor and inspectable secondary sources", async 
     }),
   );
   assert.equal(t.sent.length, 2);
+});
+
+test("retry skips completed batches across restart and reaches untouched symbols", async () => {
+  const ids = Array.from({ length: 103 }, (_, i) => "PEPPERSTONE:Q" + String(i).padStart(3, "0"));
+  for (const restart of [false, true]) {
+    const t = mock(),
+      first = t.api();
+    t.replies.push({ structuredContent: { success: true } }, error(1));
+    const interrupted = await first.quotes(context, ids, ["close"]);
+    assert.equal(interrupted.length, 2);
+    assert.equal(interrupted[1].status, "cooldown");
+    t.add(600000);
+    const next = restart ? t.api() : first;
+    const resumed = await next.quotes(context, ids, ["close"], { retry: true });
+    assert.equal(resumed.length, 3);
+    assert.equal(resumed[1].status, "ok");
+    assert.equal(resumed[2].status, "ok");
+    assert.deepEqual(
+      t.sent.map(([, a]) => a.symbols[0]),
+      [ids[0], ids[50], ids[50], ids[100]],
+    );
+    assert.equal((await next.report()).retries, 1);
+  }
+});
+test("provider deadlines survive old receipt pagination and expire independently", async () => {
+  const daily = "2026-12-18T02:00:00.000Z",
+    retry = "2026-12-18T03:00:00.000Z";
+  const history = Array.from({ length: 239 }, (_, i) => [
+    "2026-12-16T10:00:00Z",
+    "NY",
+    "old",
+    "analysis",
+    "index",
+    0,
+    "",
+    "",
+    String(i),
+    "file",
+    "idx",
+  ]);
+  history.push([
+    "2026-12-16T05:00:00Z",
+    "NY",
+    "old",
+    "scan",
+    "daily",
+    1,
+    daily,
+    retry,
+    "old-ticket",
+  ]);
+  const t = mock(history, "2026-12-18T01:30:00Z");
+  const state = await t.api().report();
+  assert.equal(state.providerBlock, daily);
+  assert.equal(state.attempts, 0);
+  assert.match((await use(t.api())).skip, /provider daily/);
+  t.go(daily);
+  assert.match((await use(t.api())).skip, /provider retry/);
+  t.go(retry);
+  await ok(use(t.api()));
+  assert.equal(t.sent.length, 1);
 });

@@ -102,7 +102,27 @@ module.exports = function createController(
       if (items.some((r) => !ttl(r[0]) || !r[8] || !Number.isInteger(r[5])))
         throw Error("Malformed ledger row");
       rows.push(...items);
-      if (p.values.length < 240 || ttl(items.at(-1)[0]) < low) break;
+      if (p.values.length < 240) break;
+      if (ttl(items.at(-1)[0]) < low) {
+        // Usage expires before some provider holds. Read just the older
+        // deadline columns from the same sheet revision, without recharging
+        // yesterday's calls or replaying stale claims and cache entries.
+        const tail = await drive("get_spreadsheet_range", {
+          sheet_name: "Journal",
+          range: "G" + (start + 240) + ":H",
+          value_render_option: "UNFORMATTED_VALUE",
+        });
+        if (!stamp || stamp !== tail?.modified_time)
+          throw Error("Ledger changed during paging. Reread");
+        if (tail.values !== null && !Array.isArray(tail.values))
+          throw Error("Provider deadlines unavailable");
+        const now = clock();
+        for (const [reset, retry] of tail.values ?? []) {
+          if (ttl(reset) > now || ttl(retry) > now)
+            rows.push(["", "", "", "", "restriction", 0, reset, retry]);
+        }
+        break;
+      }
     }
     return rows.reverse();
   }
@@ -442,10 +462,10 @@ module.exports = function createController(
       rows = await read(),
       before = snapshot(rows),
       prior = before.keys.get(cacheKey);
-    if (prior === "ok" && memory.has(cacheKey) && !opt.retry)
+    if (prior === "ok" && memory.has(cacheKey))
       return { cached: true, result: memory.get(cacheKey) };
     if (prior && !(opt.retry && ["error", "rate", "cooldown", "daily", "partial"].includes(prior)))
-      return { skip: "already recorded " + prior };
+      return { skip: "already recorded " + prior, completed: prior === "ok" };
     if (
       opt.retry &&
       rows.some((r) => r[2] === ctx.key && r[9] === "retry" && r[10] === key && r[4] === "pending")
@@ -464,7 +484,7 @@ module.exports = function createController(
         "",
         "",
         id,
-        opt.retry ? "retry" : "initial",
+        opt.retry && prior ? "retry" : "initial",
         key,
       ];
     await write(entry);
@@ -541,7 +561,7 @@ module.exports = function createController(
     for (const ids of batches(symbols.filter(pepperstone))) {
       const response = await call(ctx, "tv_get_symbol_data_batch", { symbols: ids, columns }, opt);
       out.push({ ids, ...response });
-      if (response.waitUntil || response.skip) break;
+      if (response.waitUntil || (response.skip && !response.completed)) break;
     }
     return out;
   }
