@@ -682,8 +682,19 @@ impl Connection {
         let mut paths: Vec<_> = state.conversion_paths.iter().filter(|((id, _, _), _)| *id == account)
             .map(|((_, from, to), path)| {
                 let rate = crate::margin::conversion_bounds(path, *from, *to, now, |id| state.quotes.get(&(account, id)));
+                // Keep changing ages out of the stable refusal and transition keys.
+                let observations: Vec<_> = path.iter().map(|leg| {
+                    let key = (account, leg.symbol_id);
+                    let quote = state.quotes.get(&key);
+                    serde_json::json!({
+                        "symbol_id":leg.symbol_id, "subscribed":state.spot_subscriptions.contains(&key),
+                        "bid_age_ms":quote.and_then(|q| q.bid).map(|(_,t)| (now-t).num_milliseconds()),
+                        "ask_age_ms":quote.and_then(|q| q.ask).map(|(_,t)| (now-t).num_milliseconds())
+                    })
+                }).collect();
                 serde_json::json!({"from_asset":from,"deposit_asset":to,"legs":path,"subscribed":path.iter().all(|leg|state.spot_subscriptions.contains(&(account,leg.symbol_id))),
-                    "state":if rate.is_ok(){"fresh"}else{"unavailable"},"bounds":rate.as_ref().ok(),"reason":rate.err(),"max_quote_age_ms":5000})
+                    "state":if rate.is_ok(){"fresh"}else{"unavailable"},"bounds":rate.as_ref().ok(),"reason":rate.err(),
+                    "max_quote_age_ms":crate::margin::MAX_FX_AGE_MS, "quote_observations":observations})
             }).collect();
         paths.sort_by_key(|p| (p["from_asset"].as_i64(), p["deposit_asset"].as_i64()));
         serde_json::json!({"account_id":account,"generation":state.generation,"observed_at":now,"paths":paths})

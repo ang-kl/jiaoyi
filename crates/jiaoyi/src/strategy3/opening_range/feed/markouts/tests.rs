@@ -33,7 +33,7 @@ fn no_signal_does_not_create_a_hypothetical_trade() {
     event.trigger_at = None;
     event.side = None;
     event.signal = Err("incomplete_opening_range");
-    recorder.start(&event, q);
+    recorder.start(&event, q, 3, None);
     assert!(rx.try_recv().is_err());
     assert!(recorder.pending.is_empty());
 }
@@ -44,7 +44,7 @@ fn late_quote_cannot_backfill_and_a_lost_feed_finishes_the_rest() {
     let mut recorder = Markouts::new(11, &tx);
     let (event, q) = crossing();
     let at = event.trigger_at.unwrap();
-    recorder.start(&event, q);
+    recorder.start(&event, q, 3, None);
     let trigger = rx.try_recv().unwrap();
     assert_eq!(trigger.detail["quote"]["ask_age_ms"], 100);
     assert_eq!(trigger.detail["quote"]["spread_e5"], 3_000);
@@ -56,12 +56,12 @@ fn late_quote_cannot_backfill_and_a_lost_feed_finishes_the_rest() {
         ask: q.bid - 1,
         ..q
     };
-    recorder.observe(42, "XAGUSD", book, at + chrono::Duration::seconds(7));
+    recorder.observe(42, "XAGUSD", 3, book, at + chrono::Duration::seconds(7));
     assert!(rx.try_recv().is_err());
     book.ask = q.ask;
     book.ask_ms = q.at() + 32_000;
     book.bid_ms = q.at() + 30_000;
-    recorder.observe(42, "XAGUSD", book, at + chrono::Duration::seconds(32));
+    recorder.observe(42, "XAGUSD", 3, book, at + chrono::Duration::seconds(32));
     let late = rx.try_recv().unwrap().detail;
     assert_eq!(late["status"], "no_fresh_quote");
     assert_eq!(late["horizon_s"], 5);
@@ -86,12 +86,12 @@ fn saturated_and_closed_evidence_queues_do_not_keep_or_retry_samples() {
     let (tx, rx) = mpsc::channel(1);
     let mut recorder = Markouts::new(11, &tx);
     let (event, q) = crossing();
-    recorder.start(&event, q);
+    recorder.start(&event, q, 3, None);
     recorder.advance(event.session.close, None);
     assert!(recorder.pending.is_empty());
     assert_eq!(rx.len(), 1);
     drop(rx);
-    recorder.start(&event, q);
+    recorder.start(&event, q, 3, None);
     recorder.advance(event.session.close, None);
     assert!(recorder.pending.is_empty());
 }
@@ -107,10 +107,11 @@ async fn report_joins_out_of_order_receipts_and_preserves_missing_samples(pool: 
     let at = event.trigger_at.unwrap();
     {
         let mut recorder = Markouts::new(11, &tx);
-        recorder.start(&event, q);
+        recorder.start(&event, q, 3, None);
         recorder.observe(
             42,
             "XAGUSD",
+            3,
             Quote {
                 bid_ms: q.at() + 5000,
                 ask_ms: q.at() + 5000,
@@ -197,5 +198,38 @@ async fn report_joins_out_of_order_receipts_and_preserves_missing_samples(pool: 
     for row in ambiguous {
         assert!(row.get::<bool, _>("conflicting_receipts"));
         assert!(row.get::<Option<String>, _>("decision").is_none());
+    }
+}
+
+#[test]
+fn recross_cannot_jump_gaps_or_retry_a_second_wide_spread() {
+    let (event, t) = crossing();
+    let at = t.at();
+    let quote = |ms, bid, ask| Quote {
+        bid,
+        ask,
+        bid_ms: at + ms,
+        ask_ms: at + ms,
+    };
+    for (delay, expected) in [
+        (2201, "incomplete_evidence"),
+        (200, "spread_over_quarter_r"),
+    ] {
+        let mut probe = Recross {
+            session: event.session,
+            bounds: (100_000, 101_000),
+            digits: 5,
+            previous: at,
+            inside: None,
+            outcome: None,
+        };
+        for q in [
+            quote(100, 100_001, 100_002),
+            quote(delay, 101_002, 102_500),
+            quote(delay + 10, 101_002, 101_003),
+        ] {
+            probe.observe(Dir::Buy, at, q, q.at(), 5);
+        }
+        assert_eq!(probe.outcome.unwrap()["status"], expected);
     }
 }

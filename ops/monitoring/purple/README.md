@@ -68,3 +68,56 @@ node --test ops/monitoring/purple/controller.test.cjs
 
 The suite uses an in-memory sheet, synthetic provider responses and a controlled
 clock. It needs no network, external packages, credentials or real market data.
+
+## Decision evidence, policy 18786-v1
+
+The single Purple session schedule keeps the existing Pepperstone roster checks,
+shared quota, SAP definition and delivery cadence. Count original members,
+verified identities, fresh quotes, complete bars and evaluated setups separately.
+Track one symbol, session, side and confirmed range once. Record the eligibility,
+discovery and review times, first failure and later confirmation separately.
+A chart signal alone supplies no fill evidence.
+
+- GREY means required evidence is missing. Report the exact gap.
+- AMBER names the outstanding condition and expiry.
+- RED requires an evaluated failure. Separate invalidation, cost and risk.
+  Count closed sessions and expired ideas separately.
+- BLUE requires the existing setup, executable evidence and net 2R to TP1.
+- GREEN is a separate research observation. Never add it to BLUE counts.
+
+Collect five eligible days of data quality observations before evaluating any
+timing change. Run the following from the repository root on offline inputs.
+
+    python3 ops/research/purple_confirmation.py < opportunities.jsonl
+    python3 ops/research/orb_reserve_windows.py < terminal-receipts.json
+
+The confirmation script compares a single verified opportunity at a time.
+Upstream evidence must establish the Pepperstone identity, aligned trend and
+opposite confirmed 4H pivots with two closed bars on each side. Supply -1 for
+down, 1 for up, 0 for verified mixed and null for unknown direction. Use UTC
+seconds, integer ticks and continuous completed 15-minute bars, each with the
+actual exchange hour-end flag. Freeze the nearest two confirmed opposing
+targets when the first test closes. The stop is one tick beyond its extreme.
+Mark a quote intact only with continuous evidence of validity from the signal.
+Use the first verified executable ask or bid and costs including slippage.
+Exclude spread already paid through executable prices. Discovery after the
+opportunity remains a miss even if the historical signal qualified.
+
+A uses the hourly close and B the first 15-minute close. D holds the hourly
+rule fixed when the daily trend is mixed and 12H and 4H agree. Keep D and
+SAP outside A/B. Examples are in the matching Python tests. Treat incomplete
+coverage as unknown. The comparisons are eligibility diagnostics. They do
+not simulate exits or establish realized profit. For outcomes require at
+least 50 matched opportunities over 20 days, including 20 differences.
+Require positive net R, at least +0.10R mean improvement per opportunity
+and no worse drawdown, then independent replication with 20 new differences.
+Include costs, worst day, missed winners and avoided losses in that review.
+
+The ORB query in ../orb_markouts.sql reports the first fresh same-side
+recross during the existing 60-second observation after a detector spread
+veto. Require a return inside, continuous fresh quotes and matched receipts.
+The same observation can appear at several horizons. Deduplicate by account
+and signal ID. Geometry alone establishes neither admission nor execution.
+The reserve comparison uses verified, fully priced broker entries available
+before cutoff and compares 90 versus 180 days offline. Keep a later validation
+period separate. Neither study changes live admission or causes another order.

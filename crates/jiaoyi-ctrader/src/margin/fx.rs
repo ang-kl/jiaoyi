@@ -168,7 +168,9 @@ pub fn conversion_path(
 
 /// Conservative conversion interval: liability uses upper, profit uses lower.
 fn live_prices(q: Option<&Quote>, now: DateTime<Utc>, id: i64) -> Result<(f64, f64), String> {
-    let q = q.ok_or_else(|| format!("conversion quote missing for broker symbol {id}"))?;
+    let q = q.ok_or_else(|| {
+        format!("conversion quote missing for broker symbol {id} (bid=missing ask=missing)")
+    })?;
     let valid = |side: Option<(f64, DateTime<Utc>)>| {
         side.filter(|(p, at)| {
             p.is_finite()
@@ -179,9 +181,17 @@ fn live_prices(q: Option<&Quote>, now: DateTime<Utc>, id: i64) -> Result<(f64, f
     };
     match (valid(q.bid), valid(q.ask)) {
         (Some(b), Some(a)) if b <= a => Ok((b, a)),
-        _ => Err(format!(
-            "conversion quote stale/incomplete/crossed for broker symbol {id}"
-        )),
+        _ => {
+            let describe = |side: Option<(f64, DateTime<Utc>)>| match side {
+                None => "missing",
+                Some((p, _)) if !p.is_finite() || p <= 0.0 => "invalid",
+                Some((_, at)) if at > now => "future",
+                Some((_, at)) if (now - at).num_milliseconds() > MAX_FX_AGE_MS => "stale",
+                Some(_) => "fresh",
+            };
+            let crossed = q.bid.zip(q.ask).is_some_and(|(b, a)| b.0 > a.0);
+            Err(format!("conversion quote stale/incomplete/crossed for broker symbol {id} (bid={} ask={} crossed={crossed} max_age={MAX_FX_AGE_MS}ms)", describe(q.bid), describe(q.ask)))
+        }
     }
 }
 fn chain_bounds(
@@ -254,7 +264,7 @@ pub struct CachedGuard {
     pub base_loss_reserve: f64,
     pub floor_pct: f64,
     pub warning_pct: f64,
-    /// Present only when an S3 entry relies on the metals co-holding exception.
+    /// Present on ORB entries and the metals co-holding exception.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) metals_coholding_floor_pct: Option<f64>,
     pub foreign_exposures: Vec<FxExposure>,
@@ -328,6 +338,7 @@ pub fn existing_book_reserve<'a>(
                     .validate(now, crate::trading::Side::Buy)
                     .map_err(|e| e.to_string())?;
                 live_prices(quote(id), now, id)
+                    .map_err(|e| format!("{e} (existing book, calendar open)"))
             }
         })?;
         if closed {
@@ -363,7 +374,8 @@ pub fn validate_cached_fx<'a>(
             .map_err(|e| format!("candidate FX market unavailable: {e}"))?;
     }
     let candidate_risk =
-        foreign_reserve(std::slice::from_ref(&proof.candidate_exposure), now, &quote)?;
+        foreign_reserve(std::slice::from_ref(&proof.candidate_exposure), now, &quote)
+            .map_err(|e| format!("{e} (candidate, calendars validated)"))?;
     if let Some(limit) = proof.candidate_max_risk {
         if !limit.is_finite() || limit <= 0.0 {
             return Err("prepared candidate cash-risk limit invalid".into());
@@ -440,6 +452,10 @@ mod tests {
     fn every_conversion_leg_requires_fresh_nonfuture_uncrossed_quotes() {
         let now = Utc::now();
         let path = conversion_path(&[symbol(2, 1, 2)], 2, 1).unwrap();
+        let mut one_sided = quote(150.0, 151.0, now - chrono::Duration::milliseconds(5001));
+        one_sided.ask = None;
+        let reason = conversion_bounds(&path, 2, 1, now, |_| Some(&one_sided)).unwrap_err();
+        assert!(reason.contains("bid=stale ask=missing"));
         for q in [
             quote(150.0, 151.0, now - chrono::Duration::milliseconds(5001)),
             quote(150.0, 151.0, now + chrono::Duration::milliseconds(1)),

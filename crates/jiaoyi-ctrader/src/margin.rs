@@ -12,7 +12,7 @@ mod fx;
 pub use fx::{
     closed_book_quotes, conversion_bounds, conversion_path, existing_book_reserve, foreign_reserve,
     install_closed_book_quote, validate_cached_fx, CachedGuard, ClosedBookQuote, ConversionLeg,
-    FxExposure, CLOSED_BOOK_POLICY,
+    FxExposure, CLOSED_BOOK_POLICY, MAX_FX_AGE_MS,
 };
 
 type Locks = Mutex<HashMap<(String, i64), Arc<AsyncMutex<()>>>>;
@@ -47,19 +47,16 @@ pub struct Receipt {
     pub fx_guard: Option<CachedGuard>,
 }
 impl Receipt {
-    /// Bind the stricter metals co-holding floor to the same margin evidence
+    /// Bind the ORB and metals co-holding floor to the same margin evidence
     /// that admitted the order, including the FX check in the socket writer.
     pub(crate) fn metals_coholding_guard(&self) -> Result<CachedGuard, String> {
-        let proof = self
-            .fx_guard
-            .as_ref()
-            .ok_or("missing metals margin proof")?;
+        let proof = self.fx_guard.as_ref().ok_or("missing S3 margin proof")?;
         let (projected, stressed) = self
             .projected_level_pct
             .zip(self.stressed_level_pct)
-            .ok_or("missing metals margin levels")?;
+            .ok_or("missing S3 margin levels")?;
         if self.state != "passed" || !proof.floor_pct.is_finite() || proof.floor_pct <= 0.0 {
-            return Err("invalid metals margin admission".into());
+            return Err("invalid S3 margin admission".into());
         }
         let floor = proof.floor_pct.max(250.0);
         check_metals_coholding_levels(projected, stressed, floor)?;
@@ -91,7 +88,7 @@ fn check_metals_coholding_levels(projected: f64, stressed: f64, floor: f64) -> R
     if projected.is_finite() && stressed.is_finite() && projected >= floor && stressed >= floor {
         Ok(())
     } else {
-        Err(format!("metals co-holding requires projected and stressed margin >= {floor:.2}% (projected {projected:.2}%, stressed {stressed:.2}%)"))
+        Err(format!("S3 admission requires projected and stressed margin >= {floor:.2}% (projected {projected:.2}%, stressed {stressed:.2}%)"))
     }
 }
 fn money(value: i64, digits: Option<u32>) -> Result<f64, String> {
@@ -309,6 +306,17 @@ pub async fn warm_account_conversions(
     trader: &pb::ProtoOaTrader,
     book: &pb::ProtoOaReconcileRes,
 ) -> Result<(), String> {
+    warm_account_and_candidate_conversions(session, trader, book, &[]).await
+}
+
+/// Prepare held and eligible ORB quote currencies before the first crossing.
+/// Only broker identities and subscriptions are cached. No synthetic FX rates.
+pub async fn warm_account_and_candidate_conversions(
+    session: &AccountSession<'_>,
+    trader: &pb::ProtoOaTrader,
+    book: &pb::ProtoOaReconcileRes,
+    candidates: &[i64],
+) -> Result<(), String> {
     if trader.ctid_trader_account_id != session.account().id()
         || book.ctid_trader_account_id != session.account().id()
     {
@@ -318,24 +326,43 @@ pub async fn warm_account_conversions(
         .cached_symbols_list()
         .await
         .map_err(|e| format!("conversion symbol identities unreadable: {e}"))?;
-    let assets: BTreeSet<_> = book
+    let ids = book
         .position
         .iter()
-        .map(|p| quote_asset(&symbols, p.trade_data.symbol_id))
+        .map(|p| p.trade_data.symbol_id)
         .chain(
             book.order
                 .iter()
                 .filter(|o| o.closing_order != Some(true) && o.order_type != 4)
-                .map(|o| quote_asset(&symbols, o.trade_data.symbol_id)),
+                .map(|o| o.trade_data.symbol_id),
         )
-        .collect::<Result<_, _>>()?;
+        .chain(candidates.iter().copied());
+    // An unresolved instrument must not starve unrelated conversion paths.
+    let mut errors = BTreeSet::new();
+    let mut assets = BTreeSet::new();
+    for id in ids {
+        match quote_asset(&symbols, id) {
+            Ok(asset) => {
+                assets.insert(asset);
+            }
+            Err(e) => {
+                errors.insert(format!("symbol {id}: {e}"));
+            }
+        }
+    }
     for asset in assets.into_iter().filter(|a| *a != trader.deposit_asset_id) {
-        session
+        if let Err(e) = session
             .exposure_conversion_path(asset, trader.deposit_asset_id)
             .await
-            .map_err(|e| format!("conversion warm-up refused: {e}"))?;
+        {
+            errors.insert(format!("conversion warm-up refused for asset {asset}: {e}"));
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.into_iter().collect::<Vec<_>>().join(", "))
+    }
 }
 
 /// Uses fresh broker state, account-specific warnings and exact-volume estimates.

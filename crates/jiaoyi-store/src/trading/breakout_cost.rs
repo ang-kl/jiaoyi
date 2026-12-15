@@ -58,13 +58,23 @@ impl Groups {
     }
 }
 
+/// Preserve sample coverage even when a cohort cannot set a reserve.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct EntrySlippage {
+    pub sample_days_utc: usize,
+    pub priced_fills: usize,
+    pub measured_bps: Option<f64>,
+}
+
+pub type EntryProfiles = BTreeMap<(String, &'static str), EntrySlippage>;
+
 /// Only fully priced, terminal orders contribute. Decision-to-fill includes
 /// the movement during admission. Raw protective-exit estimates are proxies
 /// and are kept out of this entry-side reserve.
-pub async fn breakout_entry_reserves(
+pub async fn breakout_entry_profiles(
     pool: &sqlx::PgPool,
     account: i64,
-) -> Result<BTreeMap<(String, &'static str), f64>, sqlx::Error> {
+) -> Result<EntryProfiles, sqlx::Error> {
     use sqlx::Row;
     let rows = sqlx::query("SELECT o.symbol, o.detail #>> '{setup,session,open}' AS opened,
                o.side, f.decision_price, fills.vwap, f.sent_at
@@ -113,14 +123,33 @@ pub async fn breakout_entry_reserves(
     }
     Ok(samples
         .into_iter()
-        .filter_map(|(key, mut s)| {
-            if s.days.len() < 30 {
-                return None;
-            }
-            s.values.sort_by(f64::total_cmp);
-            let p95 = s.values[(s.values.len() * 95).div_ceil(100) - 1];
-            Some((key, p95.max(0.)))
+        .map(|(key, mut s)| {
+            let sample_days_utc = s.days.len();
+            let priced_fills = s.values.len();
+            let measured_bps = (sample_days_utc >= 30).then(|| {
+                s.values.sort_by(f64::total_cmp);
+                s.values[(priced_fills * 95).div_ceil(100) - 1].max(0.)
+            });
+            (
+                key,
+                EntrySlippage {
+                    sample_days_utc,
+                    priced_fills,
+                    measured_bps,
+                },
+            )
         })
+        .collect())
+}
+
+pub async fn breakout_entry_reserves(
+    pool: &sqlx::PgPool,
+    account: i64,
+) -> Result<BTreeMap<(String, &'static str), f64>, sqlx::Error> {
+    Ok(breakout_entry_profiles(pool, account)
+        .await?
+        .into_iter()
+        .filter_map(|(key, sample)| sample.measured_bps.map(|v| (key, v)))
         .collect())
 }
 

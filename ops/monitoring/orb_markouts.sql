@@ -33,7 +33,13 @@ SELECT $1 AS account_id, s.symbol, s.signal_id, s.trigger_at, s.side, s.conflict
        h.seconds AS horizon_s, m.detail->>'status' AS observation,
        (m.detail->>'delay_ms')::bigint AS delay_ms, m.detail->'quote' AS horizon_quote,
        (m.detail->>'signed_mid_move_bps')::float8 AS signed_mid_move_bps,
-       (m.detail->>'executable_move_bps')::float8 AS executable_move_bps
+       (m.detail->>'executable_move_bps')::float8 AS executable_move_bps,
+       d.detail->'slippage' AS slippage,
+       -- Same signal across horizons. Require a matching pre-send detector rejection.
+       CASE WHEN NOT s.conflicting_receipts AND d.reason='spread_over_quarter_r'
+                 AND d.detail->>'stage'='detector' AND c.detail->>'has_setup'='false'
+                 AND d.detail->>'entry_key' IS NULL AND d.detail->'outcome' IS NULL
+            THEN m.detail->'shadow_recross' END AS shadow_recross
 FROM signals s
 CROSS JOIN (VALUES (5), (30), (60)) h(seconds)
 LEFT JOIN rows_in_scope c ON (c.symbol,c.signal_id) = (s.symbol,s.signal_id)

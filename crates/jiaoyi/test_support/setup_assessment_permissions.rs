@@ -69,11 +69,12 @@ async fn reads_actual_pause_cost_and_session_gates_without_assigning_manual_orde
     .await
     .unwrap();
     let input = observed("s3");
-    let before = collect(&pool, &input).await;
+    let at = "2026-12-15T06:00:00Z".parse().unwrap();
+    let before = collect_at(&pool, &input, at).await;
     assert_eq!(before["s3"].owner_paused, Some(false));
     assert_eq!(before["s3"].cost_veto_by_symbol.get(&9), Some(&false));
     assert_eq!(before["s3"].entry_recorded_by_symbol.get(&9), Some(&false));
-    assert_eq!(before["s3"].live_single_position_blocked, Some(false));
+    assert_eq!(before["s3"].capacity, Some(Capacity::Uncapped));
     assert_eq!(before["s3"].book_revision, 12);
     store::settings::change(
         &pool,
@@ -85,12 +86,12 @@ async fn reads_actual_pause_cost_and_session_gates_without_assigning_manual_orde
     )
     .await
     .unwrap();
-    let at = Utc::now();
-    let rule = sessions::rule_for("BTCUSD", AssetClass::Crypto).unwrap();
-    let date = sessions::session_at(&rule, at).unwrap().date;
+    let rule = prod::rule_for("BTCUSD", AssetClass::Crypto).unwrap();
+    let session = sessions::session_at(&rule, at).unwrap();
+    let date = session.date;
     let hash = crate::strategy3::prereg_hash();
     store::trading::record_decision(&pool, 7, Some("BTCUSD"), "s3_skip", "registered cost veto",
-        &json!({"label":"jiaoyi-s3","prereg_hash":hash,"session_date":date,"skip_code":"cost_ge_r"}), None).await.unwrap();
+        &json!({"label":"jiaoyi-s3","prereg_hash":hash,"session":session,"session_date":date,"skip_code":"cost_ge_r"}), None).await.unwrap();
     store::strategy3::record_order(
         &pool,
         &store::strategy3::OrderRow {
@@ -108,15 +109,18 @@ async fn reads_actual_pause_cost_and_session_gates_without_assigning_manual_orde
             bid: Some(100.0),
             ask: Some(101.0),
             volume: Some(10),
-            detail: json!({}),
+            detail: json!({"session":session}),
         },
     )
     .await
     .unwrap();
-    let after = collect(&pool, &input).await;
+    let after = collect_at(&pool, &input, at).await;
     assert_eq!(after["s3"].owner_paused, Some(true));
     assert_eq!(after["s3"].cost_veto_by_symbol.get(&9), Some(&true));
     assert_eq!(after["s3"].entry_recorded_by_symbol.get(&9), Some(&true));
+    let next = collect_at(&pool, &input, at + chrono::Duration::hours(4)).await;
+    assert_eq!(next["s3"].cost_veto_by_symbol.get(&9), Some(&false));
+    assert_eq!(next["s3"].entry_recorded_by_symbol.get(&9), Some(&false));
     let mut manual = input.clone();
     manual.strategy.clear();
     assert!(collect(&pool, &manual).await.is_empty());
@@ -160,16 +164,102 @@ async fn s1_uses_actual_edge_gate_and_live_capacity_keeps_known_blocks_on_read_f
     assert_eq!(read["s1"].owner_paused, Some(false));
     pool.close().await;
     assert_eq!(
-        live_capacity(&pool, &input, Some(Environment::Live)).await,
-        Some(true)
+        capacity("s1", &input, Some(Environment::Live), None),
+        Some(Capacity::MinimumOnly { occupied: true })
     );
     input.positions.clear();
+    assert_eq!(capacity("s1", &input, Some(Environment::Live), None), None);
     assert_eq!(
-        live_capacity(&pool, &input, Some(Environment::Live)).await,
-        None
+        capacity("s1", &input, Some(Environment::Demo), None),
+        Some(Capacity::Uncapped)
+    );
+}
+
+#[test]
+fn capacity_matches_account_and_entry_path() {
+    let i = observed("s3");
+    let live = Some(Environment::Live);
+    let demo = Some(Environment::Demo);
+    let one = Some(Capacity::Slots {
+        used: 1,
+        pending: false,
+    });
+    assert_eq!(capacity("orb", &i, demo, Some(&[])), one);
+    assert_eq!(capacity("s3", &i, live, Some(&[])), one);
+    assert_eq!(
+        capacity("s3", &i, demo, Some(&[])),
+        Some(Capacity::Uncapped)
     );
     assert_eq!(
-        live_capacity(&pool, &input, Some(Environment::Demo)).await,
-        Some(false)
+        capacity("s1", &i, live, Some(&[])),
+        Some(Capacity::MinimumOnly { occupied: true })
     );
+    assert_eq!(capacity("s3", &i, live, None), None);
+    let mut i = observed("s1");
+    let trade_data = i.positions[0].trade_data.clone();
+    i.positions.clear();
+    i.orders.push(pb::ProtoOaOrder {
+        trade_data,
+        order_status: 1,
+        order_type: 4, // STOP_LOSS_TAKE_PROFIT
+        ..Default::default()
+    });
+    assert_eq!(
+        capacity("s1", &i, live, Some(&[])),
+        Some(Capacity::MinimumOnly { occupied: false })
+    );
+    i.orders[0].order_type = 2; // LIMIT
+    assert_eq!(
+        capacity("s1", &i, live, Some(&[])),
+        Some(Capacity::MinimumOnly { occupied: true })
+    );
+    assert_eq!(
+        capacity("s3", &i, live, Some(&[])),
+        Some(Capacity::Slots {
+            used: 0,
+            pending: false
+        })
+    );
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn orb_uses_tokyo_open_identity_and_keeps_rolling_state_unknown(pool: PgPool) {
+    store::upsert_account(&pool, 7, Environment::Demo)
+        .await
+        .unwrap();
+    let run = store::start_run(&pool, 7).await.unwrap();
+    for (id, name, class) in [
+        (9, "JPN225", AssetClass::EquityIndex),
+        (12, "BTCUSD", AssetClass::Crypto),
+    ] {
+        store::record_resolution(
+            &pool,
+            run,
+            7,
+            name,
+            class,
+            &Resolution::Resolved { symbol_id: id },
+        )
+        .await
+        .unwrap();
+    }
+    let mut input = observed("s3");
+    let am: DateTime<Utc> = "2026-12-15T00:00:00Z".parse().unwrap();
+    let key = orb::orb_entry_key(7, 9, am);
+    input.strategy.get_mut(&10).unwrap().entry_key = key.clone();
+    store::sqlx::query("INSERT INTO trading_intents (account_id,entry_key,client_msg_id,kind,symbol_id,max_risk) VALUES (7,$1,'am','open',9,1)")
+        .bind(key).execute(&pool).await.unwrap();
+    for (minute, expected) in [(5, true), (215, false)] {
+        let data = collect_at(&pool, &input, am + chrono::Duration::minutes(minute)).await;
+        assert_eq!(
+            data["orb"].entry_recorded_by_symbol.get(&9),
+            Some(&expected)
+        );
+        assert!(data["orb"].cost_veto_by_symbol.is_empty());
+    }
+    input.positions[0].trade_data.symbol_id = 12;
+    input.strategy.get_mut(&10).unwrap().entry_key = orb::orb_entry_key(7, 12, am);
+    let data = collect_at(&pool, &input, am).await;
+    assert!(data["orb"].rolling_symbols.contains(&12));
+    assert!(data["orb"].entry_recorded_by_symbol.is_empty());
 }

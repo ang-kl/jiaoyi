@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 
 mod breakout_cost;
-pub use breakout_cost::breakout_entry_reserves;
+pub use breakout_cost::{breakout_entry_profiles, breakout_entry_reserves, EntryProfiles};
 mod entry_cost;
 pub use entry_cost::EntryCost;
 
