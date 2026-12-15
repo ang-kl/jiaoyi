@@ -94,6 +94,9 @@ async fn foreign_manual_position_warms_broker_chain_once_and_margin_check_accept
     let status = conn.conversion_status(ACCOUNT);
     assert_eq!(status["paths"][0]["state"], "fresh");
     assert_eq!(status["paths"][0]["subscribed"], true);
+    let observation = &status["paths"][0]["quote_observations"][0];
+    assert_eq!(observation["symbol_id"], 30);
+    assert!(observation["bid_age_ms"].is_i64() && observation["ask_age_ms"].is_i64());
     assert_eq!(status["paths"][0]["legs"][0]["inverse"], true);
     assert_eq!(
         conn.conversion_status(ACCOUNT + 1)["paths"]

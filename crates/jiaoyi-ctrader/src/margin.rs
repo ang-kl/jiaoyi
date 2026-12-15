@@ -12,7 +12,7 @@ mod fx;
 pub use fx::{
     closed_book_quotes, conversion_bounds, conversion_path, existing_book_reserve, foreign_reserve,
     install_closed_book_quote, validate_cached_fx, CachedGuard, ClosedBookQuote, ConversionLeg,
-    FxExposure, CLOSED_BOOK_POLICY,
+    FxExposure, CLOSED_BOOK_POLICY, MAX_FX_AGE_MS,
 };
 
 type Locks = Mutex<HashMap<(String, i64), Arc<AsyncMutex<()>>>>;

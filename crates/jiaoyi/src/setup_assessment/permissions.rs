@@ -39,24 +39,6 @@ fn capacity(
     if !live && key != "orb" {
         return Some(Capacity::Uncapped);
     }
-    if key == "s1" {
-        let ours = |label: &Option<String>| {
-            label
-                .as_deref()
-                .is_some_and(|l| PROGRAM_LABELS.contains(&l))
-        };
-        let occupied = input
-            .positions
-            .iter()
-            .any(|p| p.position_status == 1 && ours(&p.trade_data.label))
-            // live_minimum includes all outstanding program orders.
-            || input.orders.iter().any(|o| o.order_status == 1 && ours(&o.trade_data.label))
-            || unresolved?
-                .iter()
-                .any(|r| crate::admission::program_intent(&r.entry_key));
-        return Some(Capacity::MinimumOnly { occupied });
-    }
-    // Count a partly filled S3 intent and its position once, exactly as in admission.
     let book = jiaoyi_ctrader::messages::ProtoOaReconcileRes {
         position: input
             .positions
@@ -64,9 +46,32 @@ fn capacity(
             .filter(|p| p.position_status == 1)
             .cloned()
             .collect(),
-        order: input.orders.clone(),
+        order: input
+            .orders
+            .iter()
+            .filter(|o| o.order_status == 1)
+            .cloned()
+            .collect(),
         ..Default::default()
     };
+    if key == "s1" {
+        let ours = |label: &Option<String>| {
+            label
+                .as_deref()
+                .is_some_and(|l| PROGRAM_LABELS.contains(&l))
+        };
+        let occupied = book
+            .position
+            .iter()
+            .any(|p| ours(&p.trade_data.label))
+            // This read includes protective children omitted by live_minimum's reconcile.
+            || jiaoyi_ctrader::trading::pending_entry_orders(&book).any(|o| ours(&o.trade_data.label))
+            || unresolved?
+                .iter()
+                .any(|r| crate::admission::program_intent(&r.entry_key));
+        return Some(Capacity::MinimumOnly { occupied });
+    }
+    // Count a partly filled S3 intent and its position once, exactly as in admission.
     let snapshot = crate::admission::check_s3_concurrency(book, unresolved?.to_vec(), None).ok()?;
     Some(Capacity::Slots {
         used: snapshot.slots,

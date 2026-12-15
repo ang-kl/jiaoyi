@@ -195,7 +195,24 @@ fn capacity_matches_account_and_entry_path() {
         Some(Capacity::MinimumOnly { occupied: true })
     );
     assert_eq!(capacity("s3", &i, live, None), None);
-    let i = observed("s1");
+    let mut i = observed("s1");
+    let trade_data = i.positions[0].trade_data.clone();
+    i.positions.clear();
+    i.orders.push(pb::ProtoOaOrder {
+        trade_data,
+        order_status: 1,
+        order_type: 4, // STOP_LOSS_TAKE_PROFIT
+        ..Default::default()
+    });
+    assert_eq!(
+        capacity("s1", &i, live, Some(&[])),
+        Some(Capacity::MinimumOnly { occupied: false })
+    );
+    i.orders[0].order_type = 2; // LIMIT
+    assert_eq!(
+        capacity("s1", &i, live, Some(&[])),
+        Some(Capacity::MinimumOnly { occupied: true })
+    );
     assert_eq!(
         capacity("s3", &i, live, Some(&[])),
         Some(Capacity::Slots {

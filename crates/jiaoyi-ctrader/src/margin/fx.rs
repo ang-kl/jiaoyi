@@ -183,9 +183,11 @@ fn live_prices(q: Option<&Quote>, now: DateTime<Utc>, id: i64) -> Result<(f64, f
         (Some(b), Some(a)) if b <= a => Ok((b, a)),
         _ => {
             let describe = |side: Option<(f64, DateTime<Utc>)>| match side {
-                None => "missing".to_string(),
-                Some((p, _)) if !p.is_finite() || p <= 0.0 => "invalid".to_string(),
-                Some((_, at)) => format!("{}ms", (now - at).num_milliseconds()),
+                None => "missing",
+                Some((p, _)) if !p.is_finite() || p <= 0.0 => "invalid",
+                Some((_, at)) if at > now => "future",
+                Some((_, at)) if (now - at).num_milliseconds() > MAX_FX_AGE_MS => "stale",
+                Some(_) => "fresh",
             };
             let crossed = q.bid.zip(q.ask).is_some_and(|(b, a)| b.0 > a.0);
             Err(format!("conversion quote stale/incomplete/crossed for broker symbol {id} (bid={} ask={} crossed={crossed} max_age={MAX_FX_AGE_MS}ms)", describe(q.bid), describe(q.ask)))
@@ -453,7 +455,7 @@ mod tests {
         let mut one_sided = quote(150.0, 151.0, now - chrono::Duration::milliseconds(5001));
         one_sided.ask = None;
         let reason = conversion_bounds(&path, 2, 1, now, |_| Some(&one_sided)).unwrap_err();
-        assert!(reason.contains("bid=5001ms ask=missing"));
+        assert!(reason.contains("bid=stale ask=missing"));
         for q in [
             quote(150.0, 151.0, now - chrono::Duration::milliseconds(5001)),
             quote(150.0, 151.0, now + chrono::Duration::milliseconds(1)),
