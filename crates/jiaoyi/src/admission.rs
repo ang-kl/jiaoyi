@@ -117,7 +117,7 @@ pub(crate) async fn s3_exposure(
     check_s3_concurrency(book, unresolved, live_slot_cap)
 }
 
-fn check_s3_concurrency(
+pub(crate) fn check_s3_concurrency(
     book: ProtoOaReconcileRes,
     mut unresolved: Vec<ts::UnresolvedIntent>,
     live_slot_cap: Option<usize>,
@@ -143,7 +143,7 @@ fn check_s3_concurrency(
     let active_s3 = open_positions.len() + unresolved_opens;
     if let Some(max_s3_positions) = live_slot_cap.filter(|cap| active_s3 >= *cap) {
         return Err(format!(
-            "live: at most {max_s3_positions} Strategy 3 minimum trades at a time, and {active_s3} Strategy 3 position(s)/unresolved open(s) are active on the account"
+            "S3 slot limit: at most {max_s3_positions} Strategy 3 trades at a time, and {active_s3} Strategy 3 position(s)/unresolved open(s) are active on the account"
         ));
     }
     Ok(S3Exposure {

@@ -9,7 +9,7 @@
 mod exposure_fx;
 mod fast_entry;
 mod fast_observations;
-mod opening_range;
+pub(crate) mod opening_range;
 pub use opening_range::prepare_breakout_margin;
 pub mod preopen;
 mod session_end;
@@ -1374,7 +1374,7 @@ pub struct Trader<'a, 'c> {
     entry_policy: crate::config::EntryPolicy,
     fast_cache: fast_entry::Cache,
     fast_observations: Option<fast_observations::Worker>,
-    breakout_entry_bps: std::collections::BTreeMap<(String, &'static str), f64>,
+    breakout_profiles: Option<ts::EntryProfiles>,
     breakout_activity: opening_range::Activity,
     orb_detector: opening_range::Detector,
     orb_events: Option<tokio::sync::mpsc::Receiver<opening_range::FeedEvent>>,
@@ -1760,7 +1760,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             orb_prepared: None,
             orb_symbols: None,
             breakout_activity: Default::default(),
-            breakout_entry_bps: Default::default(),
+            breakout_profiles: Default::default(),
             breakout_shadow: None,
             human_locks: Default::default(),
             other_program_symbols: Default::default(),
@@ -1956,7 +1956,7 @@ impl<'a, 'c> Trader<'a, 'c> {
 
     fn apply_costs(&mut self, snapshot: opening_range::Costs) {
         self.commission = snapshot.commission;
-        self.breakout_entry_bps = snapshot.reserves;
+        self.breakout_profiles = snapshot.profiles;
         self.commission_read = Some(snapshot.at);
     }
 
@@ -4983,7 +4983,7 @@ pub async fn run_session_with_policy(
         || conn.entry_revision(account_id),
         conn.spot_events(),
         account_id,
-        orb_metadata,
+        orb_metadata.clone(),
         stop_tx,
         orb_tx,
         evidence_tx,
@@ -5047,7 +5047,12 @@ pub async fn run_session_with_policy(
         shutdown.clone(),
     );
     tokio::pin!(fast_preparation);
-    let fx_preparation = exposure_fx::run(pool, session, shutdown.clone());
+    let fx_preparation = exposure_fx::run(
+        pool,
+        session,
+        enabled.then_some((orb_metadata, crypto)),
+        shutdown.clone(),
+    );
     tokio::pin!(fx_preparation);
     initializing.complete();
     // Allocate the long-lived quote and admission state machine once per account.

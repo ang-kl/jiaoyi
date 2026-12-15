@@ -51,6 +51,16 @@ async fn entry_reserve_requires_thirty_dates_and_matching_broker_deals(pool: PgP
         .execute(&pool)
         .await
         .unwrap();
+    let sample =
+        trading::breakout_entry_profiles(&pool, 17).await.unwrap()[&("JPN225".into(), "tokyo_pm")];
+    assert_eq!(
+        (
+            sample.sample_days_utc,
+            sample.priced_fills,
+            sample.measured_bps
+        ),
+        (29, 29, None)
+    );
     assert!(trading::breakout_entry_reserves(&pool, 17)
         .await
         .unwrap()

@@ -12,6 +12,62 @@ struct Signal {
     side: Dir,
     trigger: Quote,
     next: usize,
+    recross: Option<Recross>,
+}
+
+// Quote diagnostic only, bounded by the existing 60s follow-up. No event
+// sender, rearm, new request or extra write. A geometry pass is not a fill.
+struct Recross {
+    session: Session,
+    bounds: (i64, i64),
+    digits: i32,
+    previous: i64,
+    inside: Option<i64>,
+    outcome: Option<Value>,
+}
+
+impl Recross {
+    fn observe(&mut self, side: Dir, trigger: i64, q: Quote, now: i64, digits: i32) {
+        if self.outcome.is_some() {
+            return;
+        }
+        let (low, high) = self.bounds;
+        if now
+            >= self
+                .session
+                .close
+                .timestamp_millis()
+                .min(self.session.open.timestamp_millis() + 95 * 60_000)
+            || now > trigger + 60_000
+        {
+            self.outcome = Some(json!({"status":"window_ended"}));
+        } else if !q.valid(now) || digits != self.digits || q.at() - self.previous > orb::MAX_AGE_MS
+        {
+            self.outcome = Some(json!({"status":"incomplete_evidence"}));
+        } else if q.at() > self.previous {
+            self.previous = q.at();
+            if q.bid >= low && q.ask <= high && q.ask_ms.min(q.bid_ms) > trigger {
+                self.inside.get_or_insert(q.at());
+            } else if match side {
+                Dir::Buy => q.ask < low,
+                Dir::Sell => q.bid > high,
+            } {
+                self.outcome = Some(json!({"status":"opposite_break"}));
+            } else if self.inside.is_some()
+                && match side {
+                    Dir::Buy => q.bid > high,
+                    Dir::Sell => q.ask < low,
+                }
+            {
+                let setup = orb::breakout_setup(side, low, high, q, digits, self.session);
+                self.outcome = Some(
+                    json!({"status":setup.as_ref().err().copied().unwrap_or("geometry_pass"),
+                    "delay_ms":q.at()-trigger,"inside_ms":self.inside,"quote":snapshot(q),
+                    "low_e5":low,"high_e5":high,"entry_e5":setup.ok().map(|s|s.entry)}),
+                );
+            }
+        }
+    }
 }
 
 pub(super) struct Markouts<'a> {
@@ -39,7 +95,13 @@ impl<'a> Markouts<'a> {
         }
     }
 
-    pub(super) fn start(&mut self, event: &FeedEvent, trigger: Quote) {
+    pub(super) fn start(
+        &mut self,
+        event: &FeedEvent,
+        trigger: Quote,
+        digits: i32,
+        bounds: Option<(i64, i64)>,
+    ) {
         let (Some(side), Some(at), Some(id)) =
             (event.side, event.trigger_at, event.signal_id(self.account))
         else {
@@ -61,17 +123,46 @@ impl<'a> Markouts<'a> {
             side,
             trigger,
             next: 0,
+            recross: bounds
+                .filter(|_| {
+                    matches!(event.signal, Err("spread_over_quarter_r"))
+                        && !matches!(event.name.as_str(), "BTCUSD" | "ETHUSD")
+                })
+                .map(|bounds| Recross {
+                    session: event.session,
+                    bounds,
+                    digits,
+                    previous: trigger.at(),
+                    inside: None,
+                    outcome: None,
+                }),
         };
         if let Some(mut old) = self.pending.insert(event.id, signal) {
             old.take_due(at, None, Some("superseded"), self.evidence, self.account);
         }
     }
 
-    pub(super) fn observe(&mut self, id: i64, name: &str, q: Quote, now: DateTime<Utc>) {
+    pub(super) fn observe(
+        &mut self,
+        id: i64,
+        name: &str,
+        digits: i32,
+        q: Quote,
+        now: DateTime<Utc>,
+    ) {
         let Some(pending) = self.pending.get_mut(&id) else {
             return;
         };
         let lost = (pending.name != name).then_some("symbol_changed");
+        if let (None, Some(probe)) = (lost, &mut pending.recross) {
+            probe.observe(
+                pending.side,
+                pending.trigger.at(),
+                q,
+                now.timestamp_millis(),
+                digits,
+            );
+        }
         if pending.take_due(now, Some(q), lost, self.evidence, self.account) {
             self.pending.remove(&id);
         }
@@ -115,13 +206,25 @@ impl Signal {
                 lost.unwrap_or("no_fresh_quote")
             };
             let moves = q.map(|p| self.moves_bps(p));
+            let recross = self.recross.as_ref().map(|probe| {
+                probe.outcome.clone().unwrap_or_else(|| {
+                    let status = if lost.is_some() || q.is_none() {
+                        "incomplete_evidence"
+                    } else if probe.inside.is_some() {
+                        "returned_inside"
+                    } else {
+                        "no_return_observed"
+                    };
+                    json!({"status":status})
+                })
+            });
             Evidence {
                 at,
                 symbol: Some(self.name.clone()),
                 kind: "opening_range_markout",
                 detail: json!({"signal_id":self.id, "trigger_ms":self.trigger.at(),"side":self.side,
                     "horizon_s":horizon_s,"due_ms":due,"delay_ms":q.map(|p| p.at()-due),
-                    "status":status,"quote":q.map(snapshot),
+                    "status":status,"quote":q.map(snapshot),"shadow_recross":recross,
                     "signed_mid_move_bps":moves.map(|m|m.0),
                     "executable_move_bps":moves.map(|m|m.1)}),
             }

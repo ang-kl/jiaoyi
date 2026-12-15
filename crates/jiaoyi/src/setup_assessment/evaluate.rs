@@ -1,5 +1,5 @@
 //! Pure whole-book checks. A pass is a named check, never a profitability claim.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use jiaoyi_ctrader::messages as pb;
@@ -45,6 +45,13 @@ pub struct PendingMargin {
     pub by_order: HashMap<i64, f64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Capacity {
+    MinimumOnly { occupied: bool },
+    Slots { used: usize, pending: bool },
+    Uncapped,
+}
+
 #[derive(Debug, Clone)]
 pub struct PermissionEvidence {
     pub observed_at: DateTime<Utc>,
@@ -52,7 +59,9 @@ pub struct PermissionEvidence {
     pub owner_paused: Option<bool>,
     pub cost_veto_by_symbol: HashMap<i64, bool>,
     pub entry_recorded_by_symbol: HashMap<i64, bool>,
-    pub live_single_position_blocked: Option<bool>,
+    pub capacity: Option<Capacity>,
+    pub rolling_symbols: HashSet<i64>,
+    pub window_ends: HashMap<i64, DateTime<Utc>>,
     pub s1_edge_passed: Option<bool>,
 }
 
@@ -238,9 +247,24 @@ fn strategy_check(e: Option<&StrategyEvidence>, side: &str, quote: Option<(f64, 
         );
     };
     let d = &e.detail;
-    let supports = if matches!(e.strategy.as_str(), "s3" | "strategy3" | "jiaoyi-s3")
-        || e.strategy == crate::strategy3::STRATEGY
-    {
+    let strategy = super::permissions::strategy_key(e);
+    let supports = if strategy == Some("orb") {
+        // Same executable side as the detector. A held trade is not a new order,
+        // so the original entry price bound is irrelevant here.
+        let setup = &d["setup"];
+        match (
+            setup["low"].as_i64(),
+            setup["high"].as_i64(),
+            setup["side"].as_str(),
+        ) {
+            (Some(lo), Some(hi), Some(dir)) if lo > 0 && hi > lo && dir == side => match side {
+                "buy" => Some(bid > hi as f64 / 100_000.0),
+                "sell" => Some(ask < lo as f64 / 100_000.0),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else if strategy == Some("s3") {
         let lower = positive(d["band"]["lower"].as_f64());
         let upper = positive(d["band"]["upper"].as_f64());
         match (lower, upper) {
@@ -252,9 +276,7 @@ fn strategy_check(e: Option<&StrategyEvidence>, side: &str, quote: Option<(f64, 
             (Some(lo), Some(hi)) if hi > lo => Some(false),
             _ => None,
         }
-    } else if matches!(e.strategy.as_str(), "s1" | "strategy1" | "jiaoyi-s1")
-        || e.strategy == crate::trading::STRATEGY
-    {
+    } else if strategy == Some("s1") {
         match (
             positive(d["level"].as_f64()),
             positive(d["ema_fast"].as_f64()),
@@ -282,19 +304,7 @@ fn permission_checks(
     strategy: Option<&StrategyEvidence>,
     symbol: i64,
 ) -> Vec<Check> {
-    let key = strategy.and_then(|e| {
-        if matches!(e.strategy.as_str(), "s1" | "strategy1" | "jiaoyi-s1")
-            || e.strategy == crate::trading::STRATEGY
-        {
-            Some("s1")
-        } else if matches!(e.strategy.as_str(), "s3" | "strategy3" | "jiaoyi-s3")
-            || e.strategy == crate::strategy3::STRATEGY
-        {
-            Some("s3")
-        } else {
-            None
-        }
-    });
+    let key = strategy.and_then(super::permissions::strategy_key);
     let Some(key) = key else {
         return vec![check(
             "entry_permission",
@@ -327,17 +337,68 @@ fn permission_checks(
         verdict("owner_pause_new_entry", source.and_then(|p| p.owner_paused),
             "owner pause blocks new entries only; existing position exits continue",
             "owner pause does not block new entries; all other entry gates still apply"),
-        verdict("live_capacity_new_entry", source.and_then(|p| p.live_single_position_blocked),
-            "whole-account live single-position gate blocks another entry; existing exits continue",
-            "live single-position gate does not block this account snapshot; other capacity checks still apply"),
     ];
-    if key == "s3" {
-        out.push(verdict("durable_cost_veto_new_entry", source.and_then(|p| p.cost_veto_by_symbol.get(&symbol).copied()),
-            "registered durable session cost veto blocks a new entry; it is not an exit instruction",
-            "no durable cost veto recorded for the applicable symbol/session; current entry cost checks still apply"));
-        out.push(verdict("session_entry_new_entry", source.and_then(|p| p.entry_recorded_by_symbol.get(&symbol).copied()),
-            "a recorded entry already consumed this symbol/session; repeat entry is blocked while existing exits continue",
-            "no prior entry recorded for the applicable symbol/session; other entry rules still apply"));
+    let limit = crate::strategy3::LIVE_MAX_S3_POSITIONS;
+    let capacity = source.and_then(|p| p.capacity);
+    out.push(match capacity {
+        Some(Capacity::MinimumOnly { occupied }) => verdict(
+            "s1_minimum_fallback_only", Some(occupied),
+            "The S1 broker-minimum fallback is occupied. Risk-sized entries use their own budget.",
+            "No occupied S1 minimum fallback. Check equity, size and budget separately.",
+        ),
+        Some(Capacity::Slots { used, .. }) => check(
+            "s3_capacity_new_entry", if used >= limit { "blocked" } else { "pass" },
+            &format!("S3 slots used {used}/{limit}, including unmatched opening intents. Other checks apply."),
+            Some(used as f64),
+        ),
+        Some(Capacity::Uncapped) => check(
+            "demo_capacity_new_entry", "pass",
+            "This Demo path has no Live slot limit. Risk and occupancy checks apply.", None,
+        ),
+        None => check("entry_capacity", "unknown", "No current account capacity evidence.", None),
+    });
+    let window = source.filter(|p| {
+        p.window_ends
+            .get(&symbol)
+            .is_some_and(|end| input.now < *end)
+    });
+    if key == "orb" {
+        out.push(verdict(
+            "orb_pending_new_entry",
+            capacity.and_then(|c| match c {
+                Capacity::Slots { pending, .. } => Some(pending),
+                _ => None,
+            }),
+            "An outstanding entry or unresolved intent blocks ORB.",
+            "No ORB book conflict observed.",
+        ));
+        if source.is_some_and(|p| p.rolling_symbols.contains(&symbol)) {
+            out.push(check(
+                "orb_rolling_rearm",
+                "unknown",
+                "The rolling rearm timer is local to the feed. Cash-window checks do not apply.",
+                None,
+            ));
+        } else {
+            out.push(verdict(
+                "orb_cash_intent", window.and_then(|p| p.entry_recorded_by_symbol.get(&symbol).copied()),
+                "A cash ORB intent exists for this account, instrument and open.",
+                "No recorded cash intent in this window. A detector refusal may still have consumed the attempt.",
+            ));
+        }
+    } else if key == "s3" {
+        out.push(verdict(
+            "durable_cost_veto_new_entry",
+            window.and_then(|p| p.cost_veto_by_symbol.get(&symbol).copied()),
+            "A registered cost veto covers this macro window. Existing exits continue.",
+            "No durable cost veto in the current macro window. Current costs still apply.",
+        ));
+        out.push(verdict(
+            "session_entry_new_entry",
+            window.and_then(|p| p.entry_recorded_by_symbol.get(&symbol).copied()),
+            "A recorded entry consumed this macro window. Existing exits continue.",
+            "No prior entry for this macro window and policy. Other entry checks apply.",
+        ));
     } else {
         out.push(verdict(
             "s1_edge_new_entry",
@@ -503,7 +564,20 @@ fn assess_object(
             None,
         ),
     });
-    checks.push(strategy_check(evidence, side, quote));
+    // Keep the generic six-second valuation clock for protection checks.
+    // ORB direction itself requires both sides inside the shorter entry clock.
+    let direction_quote = quote.filter(|_| {
+        evidence.and_then(super::permissions::strategy_key) != Some("orb")
+            || q.is_some_and(|q| {
+                [q.bid_at, q.ask_at].into_iter().all(|at| {
+                    at.is_some_and(|at| {
+                        (input.now - at).num_milliseconds()
+                            <= jiaoyi_core::opening_range::MAX_AGE_MS
+                    })
+                })
+            })
+    });
+    checks.push(strategy_check(evidence, side, direction_quote));
     checks.extend(permission_checks(input, evidence, trade.symbol_id));
     if let Some(e) = evidence {
         checks.push(check("plan_quantity", if e.original_volume == trade.volume { "pass" } else { "unknown" },
@@ -1291,7 +1365,12 @@ mod tests {
                 owner_paused: Some(true),
                 cost_veto_by_symbol: HashMap::from([(7, true)]),
                 entry_recorded_by_symbol: HashMap::from([(7, true)]),
-                live_single_position_blocked: Some(true),
+                capacity: Some(Capacity::Slots {
+                    used: 2,
+                    pending: false,
+                }),
+                rolling_symbols: HashSet::new(),
+                window_ends: HashMap::from([(7, i.now + Duration::minutes(15))]),
                 s1_edge_passed: None,
             },
         );
@@ -1308,7 +1387,7 @@ mod tests {
         for name in [
             "strategy_symbol_exposure_new_entry",
             "owner_pause_new_entry",
-            "live_capacity_new_entry",
+            "s3_capacity_new_entry",
             "durable_cost_veto_new_entry",
             "session_entry_new_entry",
         ] {
@@ -1320,13 +1399,61 @@ mod tests {
     }
 
     #[test]
+    fn orb_uses_executable_side_and_its_own_checks() {
+        let mut i = with_permission_evidence();
+        let mut p = i.permissions.remove("s3").unwrap();
+        p.capacity = Some(Capacity::Slots {
+            used: 1,
+            pending: false,
+        });
+        p.owner_paused = Some(false);
+        i.permissions.insert("orb".into(), p);
+        for (side, bid, ask, expected) in [
+            ("buy", 105.01, 105.02, "pass"),
+            ("buy", 105.0, 105.02, "breach"),
+            ("sell", 99.95, 99.99, "pass"),
+            ("sell", 99.95, 100.0, "breach"),
+        ] {
+            let e = i.strategy.get_mut(&10).unwrap();
+            e.entry_key = "s3:orb1:1:7:123".into();
+            e.side = side.to_owned();
+            e.detail = json!({"setup":{"high":10500000,"low":10000000,"side":side}});
+            assert_eq!(
+                strategy_check(Some(e), side, Some((bid, ask))).state,
+                expected
+            );
+        }
+        let e = i.strategy.get_mut(&10).unwrap();
+        e.side = "buy".into();
+        e.detail["setup"]["side"] = json!("buy");
+        i.quotes.get_mut(&7).unwrap().ask_at = Some(i.now - Duration::milliseconds(2001));
+        let o = &evaluate(&i).objects[0];
+        assert_eq!(verdict(o, "direction"), "unknown");
+        assert_eq!(verdict(o, "s3_capacity_new_entry"), "pass");
+        assert_eq!(verdict(o, "orb_cash_intent"), "blocked");
+        assert!(!o
+            .checks
+            .iter()
+            .any(|c| c.name == "durable_cost_veto_new_entry"));
+        i.permissions
+            .get_mut("orb")
+            .unwrap()
+            .window_ends
+            .insert(7, i.now);
+        assert_eq!(
+            verdict(&evaluate(&i).objects[0], "orb_cash_intent"),
+            "unknown"
+        );
+    }
+
+    #[test]
     fn demo_owned_position_still_blocks_repeat_entry_after_session_rollover() {
         let mut i = with_permission_evidence();
         let p = i.permissions.get_mut("s3").unwrap();
         p.owner_paused = Some(false);
         p.cost_veto_by_symbol.insert(7, false);
         p.entry_recorded_by_symbol.insert(7, false);
-        p.live_single_position_blocked = Some(false);
+        p.capacity = Some(Capacity::Uncapped);
         let r = evaluate(&i);
         assert_eq!(
             verdict(&r.objects[0], "strategy_symbol_exposure_new_entry"),

@@ -124,9 +124,7 @@ impl Detector {
                 sample["observed_minute_bars"] = json!(bars);
                 sample["last_valid_evaluation_ms"] = json!(last);
             } else {
-                let window = fast_observations::cash_window(name, now)
-                    .map(|(_, s)| s)
-                    .or_else(|| orb::window(name, now, RangeLength::Five));
+                let window = cash_session(name, now);
                 let r = self
                     .cash
                     .get(id)
@@ -174,9 +172,7 @@ impl Detector {
                 orb::breakout_setup(side, low, high, q, digits, session),
             )
         } else {
-            let session = fast_observations::cash_window(name, at)
-                .map(|(_, s)| s)
-                .or_else(|| orb::window(name, at, RangeLength::Five))?;
+            let session = cash_session(name, at)?;
             let r = self
                 .cash
                 .entry(id)
@@ -339,7 +335,13 @@ pub(in crate::strategy3) async fn run_feed(
                     q.ask = i64::try_from(a).unwrap_or(0);
                     q.ask_ms = ms;
                 }
-                markouts.observe(ev.symbol_id, name, *q, now);
+                markouts.observe(ev.symbol_id, name, *digits, *q, now);
+                // The detector consumes its only attempt before returning a spread
+                // veto. Keep the prior range for quote-only follow-up.
+                let bounds = detector
+                    .cash
+                    .get(&ev.symbol_id)
+                    .and_then(OpeningRange::observed_bounds);
                 let Some(mut event) =
                     detector.observe(ev.symbol_id, name, *digits, *q, now, crypto)
                 else {
@@ -347,7 +349,7 @@ pub(in crate::strategy3) async fn run_feed(
                 };
                 event.received = Some(receipt.received_instant);
                 event.revision = Some(revision());
-                markouts.start(&event, *q);
+                markouts.start(&event, *q, *digits, bounds);
                 vec![event]
             }
             Some(Err(broadcast::error::RecvError::Closed)) => anyhow::bail!("ORB spot feed closed"),
@@ -443,6 +445,11 @@ mod tests {
             inject(300_000, 9, 1, Some(101_002_000), Some(101_003_000)).await;
             inject(300_000, 9, 2, Some(99_800_000), Some(99_999_000)).await;
             // Entry queue is now full. Neither the actor nor the evidence writer is polled.
+            // Tightening outside is not a recross. Require an inside book,
+            // then one new crossing. The full order channel stays untouched.
+            inject(300_100, 9, 2, Some(99_998_000), Some(99_999_000)).await;
+            inject(300_200, 9, 2, Some(100_001_000), Some(100_002_000)).await;
+            inject(300_300, 9, 2, Some(99_997_000), Some(99_998_000)).await;
             inject(304_999, 9, 1, Some(90_000_000), Some(91_000_000)).await;
             inject(305_000, 8, 1, Some(70_000_000), Some(71_000_000)).await;
             inject(305_000, 9, 2, Some(99_000_000), None).await; // stale ask
@@ -470,6 +477,13 @@ mod tests {
                     let d = row.detail;
                     assert_eq!(d["signal_id"], event.signal_id(9).unwrap());
                     assert_eq!(d["horizon_s"], h);
+                    if event.id == 2 {
+                        assert_eq!(d["shadow_recross"]["status"], "geometry_pass");
+                        assert_eq!(d["shadow_recross"]["delay_ms"], 300);
+                        assert_eq!(d["shadow_recross"]["entry_e5"], 99_997_000);
+                    } else {
+                        assert!(d["shadow_recross"].is_null());
+                    }
                     if h == 5 {
                         let (entry, exit, sign) = if event.id == 1 {
                             assert_eq!(d["delay_ms"], 100);

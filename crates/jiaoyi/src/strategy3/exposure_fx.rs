@@ -5,6 +5,10 @@ use super::*;
 pub(super) async fn run(
     pool: &PgPool,
     session: &AccountSession<'_>,
+    mut candidates: Option<(
+        tokio::sync::watch::Receiver<opening_range::FeedSymbols>,
+        bool,
+    )>,
     mut shutdown: Shutdown,
 ) -> anyhow::Result<()> {
     let account = session.account().id();
@@ -22,19 +26,38 @@ pub(super) async fn run(
         }
         let revision = conn.entry_revision(account);
         if last_revision != Some(revision)
+            || candidates
+                .as_ref()
+                .is_some_and(|(ids, _)| ids.has_changed().unwrap_or(false))
             || last_attempt.elapsed()
                 >= Duration::from_secs(if last_error.is_some() { 6 } else { 30 })
         {
             last_attempt = tokio::time::Instant::now();
             let warm = async {
                 let (trader, book) = tokio::join!(session.trader(), session.margin_book());
-                jiaoyi_ctrader::margin::warm_account_conversions(
+                // Copy once. Never hold the feed's watch lock during a broker read.
+                let ids: Vec<i64> = candidates
+                    .as_mut()
+                    .map(|(feed, crypto)| {
+                        feed.borrow_and_update()
+                            .iter()
+                            .filter_map(|(&id, (name, _, _))| {
+                                (*crypto || !matches!(name.as_str(), "BTCUSD" | "ETHUSD"))
+                                    .then_some(id)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let prepared = jiaoyi_ctrader::margin::warm_account_and_candidate_conversions(
                     session,
                     &trader.map_err(|e| e.to_string())?,
                     &book.map_err(|e| e.to_string())?,
+                    &ids,
                 )
-                .await?;
-                hydrate_closed_book(pool, session).await
+                .await;
+                // Even partial preparation may have usable held-position paths.
+                let closed = hydrate_closed_book(pool, session).await;
+                prepared.and(closed)
             };
             let result = tokio::select! {
                 _ = shutdown.wait() => return Ok(()),

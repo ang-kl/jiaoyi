@@ -69,9 +69,21 @@ async fn foreign_manual_position_warms_broker_chain_once_and_margin_check_accept
         .unwrap();
     let book = session.margin_book().await.unwrap();
     let mut spots = conn.spot_events();
-    margin::warm_account_conversions(&session, &trader, &book)
-        .await
-        .unwrap();
+    // Even with an empty book and a separate unresolved candidate, a valid
+    // candidate is ready before entry. A later holding reuses this subscription.
+    let empty = pb::ProtoOaReconcileRes {
+        ctid_trader_account_id: ACCOUNT,
+        ..Default::default()
+    };
+    let refusal = margin::warm_account_and_candidate_conversions(
+        &session,
+        &trader,
+        &empty,
+        &[999, 10, 10, 20],
+    )
+    .await
+    .unwrap_err();
+    assert!(refusal.contains("symbol 999"));
     tokio::time::timeout(Duration::from_secs(1), spots.recv())
         .await
         .unwrap()

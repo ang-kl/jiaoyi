@@ -19,11 +19,18 @@ pub(super) struct Activity {
     rejected: u64,
 }
 
-pub(super) fn is_breakout(open_key: Option<&str>) -> bool {
+pub(crate) fn is_breakout(open_key: Option<&str>) -> bool {
     open_key.is_some_and(|k| k.starts_with("s3:orb1:"))
 }
 
-fn orb_entry_key(account: i64, id: i64, open: DateTime<Utc>) -> String {
+/// The detector and read-only assessment share the same cash session identity.
+pub(crate) fn cash_session(name: &str, at: DateTime<Utc>) -> Option<Session> {
+    fast_observations::cash_window(name, at)
+        .map(|(_, s)| s)
+        .or_else(|| orb::window(name, at, RangeLength::Five))
+}
+
+pub(crate) fn orb_entry_key(account: i64, id: i64, open: DateTime<Utc>) -> String {
     format!("s3:orb1:{account}:{id}:{}", open.timestamp())
 }
 
@@ -83,6 +90,34 @@ impl Trader<'_, '_> {
         mut detail: Value,
     ) -> anyhow::Result<()> {
         let name = event.name.as_str();
+        // Preserve the exact cost cohort on the two outcomes that reached
+        // pricing. A failed read is unknown, distinct from zero matching fills.
+        if matches!(reason, "cost_ge_r" | "sent") {
+            let session = orb::execution_session(name, event.session.open);
+            let sample = self.breakout_profiles.as_ref().map(|profiles| {
+                profiles
+                    .get(&(name.to_string(), session))
+                    .copied()
+                    .unwrap_or_default()
+            });
+            let measured = sample.and_then(|s| s.measured_bps);
+            detail["slippage"] = json!({
+                "session":session, "sample":sample, "lookback_days":90, "required_days":30,
+                "entry_bps":measured.unwrap_or(mp::LIVE_SLIPPAGE_BPS_PER_SIDE),
+                "exit_bps":mp::LIVE_SLIPPAGE_BPS_PER_SIDE,
+                "source":match (sample, measured) {
+                    (None,_)=>"fallback_read_unavailable",
+                    (Some(_),None)=>"fallback_insufficient_days",
+                    (_,Some(_))=>"measured_p95",
+                }
+            });
+        }
+        if reason.contains("conversion quote") || reason.contains("FX market") {
+            detail["conversion_at_refusal"] = self
+                .session
+                .connection()
+                .conversion_status(self.account_id());
+        }
         let signal_id = event.signal_id(self.account_id());
         if let Some(id) = &signal_id {
             detail["signal_id"] = json!(id);
@@ -93,6 +128,7 @@ impl Trader<'_, '_> {
             signal_id = signal_id.as_deref(),
             broker_outcome = detail["outcome"]["outcome"].as_str(),
             reason,
+            slippage = ?detail.get("slippage"),
             policy = orb::POLICY,
             "opening range decision"
         );
@@ -270,9 +306,10 @@ impl Trader<'_, '_> {
         };
         let cost_session = orb::execution_session(&sym.name, setup.session.open);
         let measured = self
-            .breakout_entry_bps
-            .get(&(sym.name.clone(), cost_session))
-            .copied();
+            .breakout_profiles
+            .as_ref()
+            .and_then(|p| p.get(&(sym.name.clone(), cost_session)))
+            .and_then(|p| p.measured_bps);
         let exit_bps = mp::LIVE_SLIPPAGE_BPS_PER_SIDE;
         let entry_bps = measured.unwrap_or(mp::LIVE_SLIPPAGE_BPS_PER_SIDE);
         let per_side = (entry_bps + exit_bps) / 2.;
@@ -522,7 +559,7 @@ impl Trader<'_, '_> {
 
 pub(super) struct Costs {
     pub(super) commission: Result<costs::CommissionBook, String>,
-    pub(super) reserves: std::collections::BTreeMap<(String, &'static str), f64>,
+    pub(super) profiles: Option<ts::EntryProfiles>,
     pub(super) at: std::time::Instant,
 }
 
@@ -533,24 +570,24 @@ pub(super) async fn read_costs(pool: &PgPool, account: i64, breakouts: bool) -> 
             Err(e) => Err(format!("deals unreadable: {e}")),
         }
     };
-    let reserves = async {
+    let profiles = async {
         if breakouts {
             match tokio::time::timeout(
                 Duration::from_millis(500),
-                ts::breakout_entry_reserves(pool, account),
+                ts::breakout_entry_profiles(pool, account),
             )
             .await
             {
-                Ok(Ok(profiles)) => return profiles,
+                Ok(Ok(profiles)) => return Some(profiles),
                 _ => tracing::warn!(account, "breakout cost samples unavailable; using fallback"),
             }
         }
         Default::default()
     };
-    let (commission, reserves) = tokio::join!(commission, reserves);
+    let (commission, profiles) = tokio::join!(commission, profiles);
     Costs {
         commission,
-        reserves,
+        profiles,
         at: std::time::Instant::now(),
     }
 }
@@ -614,9 +651,7 @@ pub(super) async fn warm_account(
                 let needs_inputs = if matches!(name.as_str(), "BTCUSD" | "ETHUSD") {
                     crypto && (now.second() >= 54 || now.second() <= 1)
                 } else {
-                    fast_observations::cash_window(name, now)
-                        .map(|(_, s)| s)
-                        .or_else(|| orb::window(name, now, RangeLength::Five))
+                    cash_session(name, now)
                         .is_some_and(|s| now >= s.open + chrono::Duration::minutes(5))
                 };
                 needs_inputs.then_some((id, *min))

@@ -1,15 +1,17 @@
 //! Read-only new-entry permissions. These never change a held position's exits.
 use std::collections::{HashMap, HashSet};
 
-use chrono::Utc;
+use crate::strategy3::opening_range as orb;
+use chrono::{DateTime, Utc};
 use jiaoyi_core::allowlist::Environment;
-use jiaoyi_core::strategy3::sessions;
+use jiaoyi_core::strategy3::{production_sessions as prod, sessions};
 use jiaoyi_ctrader::trading::PROGRAM_LABELS;
 use jiaoyi_store::sqlx::PgPool;
+use jiaoyi_store::trading as ts;
 
-use super::evaluate::{Input, PermissionEvidence, StrategyEvidence};
+use super::evaluate::{Capacity, Input, PermissionEvidence, StrategyEvidence};
 
-fn strategy_key(e: &StrategyEvidence) -> Option<&'static str> {
+pub(super) fn strategy_key(e: &StrategyEvidence) -> Option<&'static str> {
     if matches!(e.strategy.as_str(), "s1" | "strategy1" | "jiaoyi-s1")
         || e.strategy == crate::trading::STRATEGY
     {
@@ -17,55 +19,72 @@ fn strategy_key(e: &StrategyEvidence) -> Option<&'static str> {
     } else if matches!(e.strategy.as_str(), "s3" | "strategy3" | "jiaoyi-s3")
         || e.strategy == crate::strategy3::STRATEGY
     {
-        Some("s3")
+        Some(if orb::is_breakout(Some(&e.entry_key)) {
+            "orb"
+        } else {
+            "s3"
+        })
     } else {
         None
     }
 }
 
-async fn live_capacity(
-    pool: &PgPool,
+fn capacity(
+    key: &str,
     input: &Input,
     environment: Option<Environment>,
-) -> Option<bool> {
-    match environment {
-        Some(Environment::Demo) => Some(false),
-        Some(Environment::Live) => {
-            let ours = |label: &Option<String>| {
-                label
-                    .as_deref()
-                    .is_some_and(|l| PROGRAM_LABELS.contains(&l))
-            };
-            // The shared admission reader uses reconcile without protection
-            // orders. Do not turn our fuller protection inventory into entries.
-            let observed_block = input
-                .positions
-                .iter()
-                .any(|p| p.position_status == 1 && ours(&p.trade_data.label))
-                || input.orders.iter().any(|o| {
-                    o.order_status == 1
-                        && o.closing_order != Some(true)
-                        && o.order_type != 4
-                        && ours(&o.trade_data.label)
-                });
-            if observed_block {
-                return Some(true);
-            }
-            jiaoyi_store::trading::open_intents_unresolved(pool, input.account_id)
-                .await
-                .ok()
-                .map(|rows| {
-                    rows.iter()
-                        .any(|r| crate::admission::program_intent(&r.entry_key))
-                })
-        }
-        None => None,
+    unresolved: Option<&[ts::UnresolvedIntent]>,
+) -> Option<Capacity> {
+    let live = environment? == Environment::Live;
+    if !live && key != "orb" {
+        return Some(Capacity::Uncapped);
     }
+    if key == "s1" {
+        let ours = |label: &Option<String>| {
+            label
+                .as_deref()
+                .is_some_and(|l| PROGRAM_LABELS.contains(&l))
+        };
+        let occupied = input
+            .positions
+            .iter()
+            .any(|p| p.position_status == 1 && ours(&p.trade_data.label))
+            // live_minimum includes all outstanding program orders.
+            || input.orders.iter().any(|o| o.order_status == 1 && ours(&o.trade_data.label))
+            || unresolved?
+                .iter()
+                .any(|r| crate::admission::program_intent(&r.entry_key));
+        return Some(Capacity::MinimumOnly { occupied });
+    }
+    // Count a partly filled S3 intent and its position once, exactly as in admission.
+    let book = jiaoyi_ctrader::messages::ProtoOaReconcileRes {
+        position: input
+            .positions
+            .iter()
+            .filter(|p| p.position_status == 1)
+            .cloned()
+            .collect(),
+        order: input.orders.clone(),
+        ..Default::default()
+    };
+    let snapshot = crate::admission::check_s3_concurrency(book, unresolved?.to_vec(), None).ok()?;
+    Some(Capacity::Slots {
+        used: snapshot.slots,
+        pending: !snapshot.orders.is_empty()
+            || !snapshot.unresolved.is_empty()
+            || snapshot.other_unresolved,
+    })
 }
 
 pub async fn collect(pool: &PgPool, input: &Input) -> HashMap<String, PermissionEvidence> {
-    // Timestamp the beginning: slow reads cannot masquerade as fresh evidence.
-    let observed_at = Utc::now();
+    collect_at(pool, input, Utc::now()).await
+}
+
+async fn collect_at(
+    pool: &PgPool,
+    input: &Input,
+    observed_at: DateTime<Utc>,
+) -> HashMap<String, PermissionEvidence> {
     let mut held: HashMap<&str, HashSet<i64>> = HashMap::new();
     for p in &input.positions {
         if p.position_status != 1 {
@@ -94,7 +113,13 @@ pub async fn collect(pool: &PgPool, input: &Input) -> HashMap<String, Permission
     let settings = jiaoyi_store::settings::snapshot(pool, Some(input.account_id))
         .await
         .ok();
-    let capacity = live_capacity(pool, input, environment).await;
+    let unresolved = if environment == Some(Environment::Live) || held.contains_key("orb") {
+        ts::open_intents_unresolved(pool, input.account_id)
+            .await
+            .ok()
+    } else {
+        None
+    };
     let mut out = HashMap::new();
     for (key, symbols) in held {
         let pause_key = if key == "s1" {
@@ -111,7 +136,9 @@ pub async fn collect(pool: &PgPool, input: &Input) -> HashMap<String, Permission
                 .map(|v| v == 1),
             cost_veto_by_symbol: HashMap::new(),
             entry_recorded_by_symbol: HashMap::new(),
-            live_single_position_blocked: capacity,
+            capacity: capacity(key, input, environment, unresolved.as_deref()),
+            window_ends: HashMap::new(),
+            rolling_symbols: HashSet::new(),
             s1_edge_passed: None,
         };
         if key == "s1" {
@@ -148,32 +175,56 @@ pub async fn collect(pool: &PgPool, input: &Input) -> HashMap<String, Permission
                     let [(name, class)] = matches.as_slice() else {
                         continue;
                     };
-                    let Some(rule) = sessions::rule_for(name, **class) else {
+                    if key == "orb" {
+                        // The rolling detector's 61-minute rearm is connection-local.
+                        // A calendar-date query cannot establish that state.
+                        if matches!(name.as_str(), "BTCUSD" | "ETHUSD") {
+                            evidence.rolling_symbols.insert(symbol);
+                            continue;
+                        }
+                        let Some(window) = orb::cash_session(name, observed_at) else {
+                            continue;
+                        };
+                        let end = window
+                            .close
+                            .min(window.open + chrono::Duration::minutes(95));
+                        evidence.window_ends.insert(symbol, end);
+                        let intent = orb::orb_entry_key(input.account_id, symbol, window.open);
+                        if let Ok(recorded) = ts::intent_exists(pool, &intent).await {
+                            evidence.entry_recorded_by_symbol.insert(symbol, recorded);
+                        }
+                        continue;
+                    }
+                    let Some(rule) = prod::rule_for(name, **class) else {
                         continue;
                     };
                     let Some(session) = sessions::session_at(&rule, observed_at) else {
                         continue;
                     };
-                    if let Ok(veto) = crate::strategy3::session_cost_veto(
-                        pool,
-                        input.account_id,
-                        name,
-                        session.date,
-                        &hash,
-                    )
-                    .await
-                    {
+                    evidence.window_ends.insert(symbol, session.close);
+                    let (veto, opens) = tokio::join!(
+                        jiaoyi_store::strategy3::cost_skipped_in_window(
+                            pool,
+                            input.account_id,
+                            name,
+                            session.open,
+                            &hash
+                        ),
+                        jiaoyi_store::strategy3::opens_in_window(
+                            pool,
+                            input.account_id,
+                            symbol,
+                            session.open,
+                            &hash
+                        )
+                    );
+                    if let Ok(veto) = veto {
                         evidence.cost_veto_by_symbol.insert(symbol, veto);
                     }
-                    if let Ok(count) = jiaoyi_store::strategy3::opens_in_session(
-                        pool,
-                        input.account_id,
-                        symbol,
-                        session.date,
-                    )
-                    .await
-                    {
-                        evidence.entry_recorded_by_symbol.insert(symbol, count > 0);
+                    if let Ok(count) = opens {
+                        evidence
+                            .entry_recorded_by_symbol
+                            .insert(symbol, crate::strategy3::session_already_entered(count));
                     }
                 }
             }
