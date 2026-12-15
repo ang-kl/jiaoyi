@@ -258,7 +258,8 @@ module.exports = function createController(
       if (time < today) continue;
       attempts += n;
       sessions[s] = (sessions[s] || 0) + n;
-      if (["cooldown", "daily", "error", "rate", "uncertain"].includes(result)) failed += n;
+      if (["cooldown", "daily", "error", "rate", "uncertain", "mismatch"].includes(result))
+        failed += n;
       if (result === "pending") pending += n;
       if (result === "uncertain") uncertain += n;
       if (result === "partial") partial += n;
@@ -352,6 +353,69 @@ module.exports = function createController(
     )
       throw Error("Invalid run identity");
   }
+  // Gate before any ledger reservation. A valid prefix is necessary but cannot
+  // prove availability. The caller must still verify the returned instrument.
+  const pepperstone = (s) =>
+    typeof s === "string" && /^PEPPERSTONE:[A-Za-z0-9_][A-Za-z0-9_.!-]*$/.test(s);
+  const explicit = (list) => Array.isArray(list) && list.length > 0 && list.every(pepperstone);
+  function feedAllowed(method, args) {
+    if (method === "tv_get_symbol_data_batch")
+      return explicit(args.symbols) && args.symbols.length <= 50;
+    if (method === "tv_run_screener") return explicit(args.symbolset) && !args.filters?.index;
+    if (method === "tv_search_symbols") return pepperstone(args.query);
+    if (method === "tv_run_pine_indicator") {
+      // Require inspectable source. Only literal Pepperstone tickers and the
+      // verified chart ticker may be used in secondary price requests.
+      if (!pepperstone(args.symbol) || !args.code || args.script_id) return false;
+      const source = args.code.replace(/\/\/[^\n]*/g, "");
+      if (/\bimport\s|\bticker\s*\.|\binput\s*\.\s*symbol\b/.test(source)) return false;
+      for (const match of source.matchAll(/\brequest\s*\.\s*/g)) {
+        const request = source.slice(match.index + match[0].length);
+        if (
+          !/^security(?:_lower_tf)?\s*\(\s*(?:symbol\s*=\s*)?(?:syminfo\.tickerid|["']PEPPERSTONE:[A-Za-z0-9_][A-Za-z0-9_.!-]*["'])\s*,/.test(
+            request,
+          )
+        )
+          return false;
+      }
+      return true;
+    }
+    if (
+      [
+        "tv_get_symbol_data",
+        "tv_get_ohlcv",
+        "tv_get_technicals_rating",
+        "tv_get_news",
+        "tv_get_documents",
+      ].includes(method)
+    )
+      return pepperstone(args.symbol);
+    // Watchlist inventory and macro calendars are metadata, not price feeds.
+    return args.symbol === undefined || pepperstone(args.symbol);
+  }
+  function wrongFeed(method, args, data) {
+    if (
+      !data ||
+      ![
+        "tv_get_symbol_data",
+        "tv_get_symbol_data_batch",
+        "tv_get_ohlcv",
+        "tv_get_technicals_rating",
+        "tv_run_pine_indicator",
+        "tv_run_screener",
+      ].includes(method)
+    )
+      return false;
+    const expected = new Set(args.symbols ?? args.symbolset ?? [args.symbol]);
+    const rows = data.rows ?? data.data?.rows ?? (Array.isArray(data.data) ? data.data : []);
+    return [data, ...(Array.isArray(rows) ? rows : [])].some((row) => {
+      const symbol = row?.symbol ?? row?.s;
+      return (
+        (row?.exchange && row.exchange !== "PEPPERSTONE") ||
+        (typeof symbol === "string" && symbol.includes(":") && !expected.has(symbol))
+      );
+    });
+  }
   const memory = new Map();
   async function call(ctx, method, args = {}, opt = {}) {
     check(ctx);
@@ -367,6 +431,7 @@ module.exports = function createController(
       )
     )
       throw Error("Outside research scope");
+    if (!feedAllowed(method, args)) return { skip: "Pepperstone feed required" };
     if (method === "tv_run_screener" && new Date(clock() + 8 * 3600000).getUTCDay() === 0)
       return { skip: "Sunday screener policy" };
     const dispatch = tools[prefix + "tradingview_mcp_" + method];
@@ -438,6 +503,11 @@ module.exports = function createController(
     try {
       result = await dispatch(args);
       info = classify(result, clock());
+      if (["ok", "partial"].includes(info.status) && wrongFeed(method, args, unwrap(result))) {
+        info.status = "mismatch";
+        info.note = "Unexpected feed";
+        result = null;
+      }
     } catch (e) {
       info = classify(e instanceof Error ? e : new Error(String(e)), clock());
       if (info.status === "error") info.status = "uncertain";
@@ -451,6 +521,7 @@ module.exports = function createController(
     if (status === "ok") memory.set(cacheKey, result);
     return {
       result,
+      ...(status === "mismatch" ? { skip: "Unexpected feed" } : {}),
       status,
       waitUntil: Math.max(until, retry) ? iso(Math.max(until, retry)) : null,
     };
@@ -465,7 +536,9 @@ module.exports = function createController(
   }
   async function quotes(ctx, symbols, columns, opt = {}) {
     const out = [];
-    for (const ids of batches(symbols)) {
+    const omitted = [...new Set(symbols.filter((s) => !pepperstone(s)))];
+    if (omitted.length) out.push({ ids: omitted, skip: "Pepperstone feed required" });
+    for (const ids of batches(symbols.filter(pepperstone))) {
       const response = await call(ctx, "tv_get_symbol_data_batch", { symbols: ids, columns }, opt);
       out.push({ ids, ...response });
       if (response.waitUntil || response.skip) break;
@@ -476,7 +549,7 @@ module.exports = function createController(
   function barKey(x) {
     if (
       !x ||
-      !x.symbol?.includes(":") ||
+      !pepperstone(x.symbol) ||
       !x.session ||
       !x.adjustment ||
       !x.version ||

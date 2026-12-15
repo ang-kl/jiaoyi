@@ -41,6 +41,23 @@ The planner protects 24 per remaining New York slot, 25 per Chicago slot,
 60 for manual reviews and 10 for the calendar. Past windows release capacity.
 For plan details see the [TradingView MCP guide](https://www.tradingview.com/mcp/docs/).
 
+## Pepperstone coverage
+
+Use exact `PEPPERSTONE:` identifiers for analysis. Screen the verified subset
+with `quotes` in batches of up to 50. A screener needs an explicit Pepperstone
+symbol set. Skip it when the backend cannot enforce that universe. Preserve
+unmatched watchlist entries in the coverage totals. Never infer a broker
+listing by changing an exchange prefix. A cash CFD and a dated future have
+different specifications.
+
+For Pine calculations pass reviewed inline source, a Pepperstone chart anchor
+and literal Pepperstone symbols or `syminfo.tickerid` for secondary requests.
+The source check is conservative and does not parse arbitrary Pine programs.
+Check the returned identity, price basis, session and timestamps before using
+any result. The controller withholds explicit venue conflicts. Incomplete
+metadata still requires verification. Calendar and watchlist metadata have
+no execution price.
+
 ## Offline verification
 
 Run from the repository root with Node.js 20 or newer.

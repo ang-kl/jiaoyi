@@ -67,6 +67,7 @@ function mock(rows = [], start = "2026-12-16T01:00:00Z") {
   const name = prefix + "tradingview_mcp_";
   for (const k of [
     "tv_get_news",
+    "tv_run_pine_indicator",
     "tv_get_ohlcv",
     "tv_get_symbol_data_batch",
     "tv_run_screener",
@@ -91,7 +92,8 @@ function mock(rows = [], start = "2026-12-16T01:00:00Z") {
   };
 }
 const error = (i) => ({ isError: true, content: [{ type: "text", text: notice[i].notice }] });
-const use = (q, n = 1, opt = {}) => q.call(context, "tv_get_news", { n }, opt);
+const use = (q, n = 1, opt = {}) =>
+  q.call(context, "tv_get_news", { symbol: "PEPPERSTONE:EURUSD", offset: n }, opt);
 const ok = async (p) => assert.equal((await p).status, "ok");
 test("distinguish ordinary errors, cooldowns and daily limits behind the same error code", async () => {
   const t = mock([], notice[0].finished),
@@ -229,7 +231,7 @@ test("unknown meter, explicit structured balance and temporary 429", async () =>
 test("deduplicates qualified IDs and respects 50-symbol batches", async () => {
   const t = mock(),
     q = t.api(),
-    ids = Array.from({ length: 113 }, (_, i) => "X:" + i);
+    ids = Array.from({ length: 113 }, (_, i) => "PEPPERSTONE:" + i);
   const batch = await q.quotes(context, [...ids, ...ids], ["close"]);
   assert.deepEqual(
     t.sent.map((x) => x[1].symbols.length),
@@ -245,7 +247,7 @@ test("reuse analysis only by completed, unchanged context", async () => {
   const t = mock(),
     q = t.api();
   const c = {
-    symbol: "X:F27",
+    symbol: "PEPPERSTONE:F27",
     session: "ETH",
     adjustment: "none",
     tf: "240",
@@ -259,7 +261,7 @@ test("reuse analysis only by completed, unchanged context", async () => {
     { ...c, tf: "1D" },
     { ...c, version: "v2" },
     { ...c, session: "RTH" },
-    { ...c, symbol: "X:H27" },
+    { ...c, symbol: "PEPPERSTONE:H27" },
     { ...c, adjustment: "split" },
   ];
   assert.deepEqual(
@@ -374,7 +376,9 @@ test("same ledger covers calendar, research, and manual work across restarts", a
   const t = mock();
   for (const session of ["NY", "Chicago", "Europe", "Asia", "Calendar", "Manual"]) {
     await ok(
-      t.api().call({ session, key: session + "-test" }, "tv_get_news", { topic: "example" }),
+      t
+        .api()
+        .call({ session, key: session + "-test" }, "tv_get_news", { symbol: "PEPPERSTONE:EURUSD" }),
     );
   }
   t.replies.push(error(1));
@@ -391,12 +395,24 @@ test("same ledger covers calendar, research, and manual work across restarts", a
     Legacy: 0,
   });
   assert.match(
-    (await t.api().call({ session: "NY", key: "other-session" }, "tv_get_news")).skip,
+    (
+      await t
+        .api()
+        .call({ session: "NY", key: "other-session" }, "tv_get_news", {
+          symbol: "PEPPERSTONE:EURUSD",
+        })
+    ).skip,
     /retry after/,
   );
   assert.equal(t.sent.length, 7);
   t.add(600000);
-  await ok(t.api().call({ session: "NY", key: "other-session" }, "tv_get_news"));
+  await ok(
+    t
+      .api()
+      .call({ session: "NY", key: "other-session" }, "tv_get_news", {
+        symbol: "PEPPERSTONE:EURUSD",
+      }),
+  );
 });
 test("each market week has one set of slots across DST changes", () => {
   const q = mock().api();
@@ -412,4 +428,92 @@ test("each market week has one set of slots across DST changes", () => {
     for (const s of slots.values()) counts[s]++;
     assert.deepEqual(counts, { Asia: 41, Europe: 15, NY: 25, Chicago: 20 }, start);
   }
+});
+
+test("unqualified or mixed price requests and broad scans consume zero tickets", async () => {
+  const t = mock(),
+    q = t.api(),
+    symbol = "PEPPERSTONE:EURUSD";
+  for (const [method, args] of [
+    ["tv_get_ohlcv", { symbol: "EURUSD" }],
+    ["tv_get_symbol_data", { symbol: "FX:EURUSD" }],
+    ["tv_search_symbols", { query: "EURUSD" }],
+    ["tv_get_symbol_data_batch", { symbols: [symbol, "OTHER:EURUSD"] }],
+    ["tv_run_screener", { market: "forex" }],
+    ["tv_run_screener", { symbolset: [symbol, "FX:EURUSD"] }],
+    ["tv_run_screener", { symbolset: [] }],
+    ["tv_run_screener", { symbolset: [symbol], filters: { index: "Other" } }],
+  ])
+    assert.match((await q.call(context, method, args)).skip, /Pepperstone/);
+  assert.deepEqual(t.sent, []);
+  assert.equal(t.log.length, 1);
+  await ok(q.call(context, "tv_run_screener", { symbolset: [symbol] }));
+  assert.equal((await q.report()).scans, 1);
+});
+test("mixed watchlists retain omitted identities and only send eligible unique IDs", async () => {
+  const t = mock(),
+    q = t.api();
+  const s = "PEPPERSTONE:EURUSD",
+    a = "PEPPERSTONE:EXAMPLE.US_24";
+  const out = await q.quotes(context, ["FX:EURUSD", s, a, "EURUSD", s], ["close"]);
+  assert.deepEqual(out[0].ids, ["FX:EURUSD", "EURUSD"]);
+  assert.match(out[0].skip, /Pepperstone/);
+  assert.deepEqual(t.sent, [["tv_get_symbol_data_batch", { symbols: [s, a], columns: ["close"] }]]);
+  assert.throws(() =>
+    q.barKey({
+      symbol: "FX:EURUSD",
+      session: "full",
+      adjustment: "none",
+      tf: "60",
+      close: "2026-12-15T01:00Z",
+      version: "v1",
+    }),
+  );
+});
+test("unexpected venue responses count once and are withheld from analysis", async () => {
+  const t = mock(),
+    q = t.api(),
+    symbol = "PEPPERSTONE:EURUSD";
+  t.replies.push(
+    { structuredContent: { symbol: "OTHER:EURUSD" } },
+    { structuredContent: { data: { rows: [{ symbol: "FX:EURUSD" }] } } },
+  );
+  const history = await q.call(context, "tv_get_ohlcv", { symbol });
+  const [batch] = await q.quotes(context, [symbol], ["close"]);
+  for (const x of [history, batch]) {
+    assert.equal(x.result, null);
+    assert.equal(x.status, "mismatch");
+  }
+  assert.equal((await q.report()).failed, 2);
+  assert.equal((await q.report()).attempts, 2);
+  assert.match((await q.call(context, "tv_get_ohlcv", { symbol })).skip, /recorded/);
+  assert.equal(t.sent.length, 2);
+});
+test("Pine needs a Pepperstone anchor and inspectable secondary sources", async () => {
+  const t = mock(),
+    q = t.api(),
+    symbol = "PEPPERSTONE:EURUSD",
+    method = "tv_run_pine_indicator";
+  for (const args of [
+    { symbol: "FX:EURUSD", code: "plot(close)" },
+    { symbol, script_id: "STD;example" },
+    { symbol, code: 'request.security("FX:EURUSD","60",close)' },
+    { symbol, code: 'request.security(other, "60",close)' },
+    { symbol, code: 'request.security_lower_tf("USDJPY","15",close)' },
+  ])
+    assert.match((await q.call(context, method, args)).skip, /Pepperstone/);
+  assert.equal(t.sent.length, 0);
+  await ok(
+    q.call(context, method, {
+      symbol,
+      code: 'plot(request.security("PEPPERSTONE:USDJPY","60",close))',
+    }),
+  );
+  await ok(
+    q.call(context, method, {
+      symbol,
+      code: 'plot(request.security(syminfo.tickerid,"60",close))',
+    }),
+  );
+  assert.equal(t.sent.length, 2);
 });
