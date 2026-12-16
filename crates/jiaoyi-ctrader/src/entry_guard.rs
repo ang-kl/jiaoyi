@@ -379,7 +379,21 @@ impl EntryGuard {
             }
         }
         let side = match &self.signal {
-            Signal::S1Partial(p) => p.in_range(self.side, bid, ask).then_some(self.side),
+            Signal::S1Partial(p) => {
+                if let crate::trading::S1Protection::ReviewedDemo(plan) = &p.terminal {
+                    if !plan.current(self.account_id, now)
+                        || !quote.and_then(|q| q.bid.zip(q.ask)).is_some_and(|(b, a)| {
+                            b.1 >= plan.reviewed_at && a.1 >= plan.reviewed_at
+                        })
+                    {
+                        return Err(fail(
+                            "S1_TP1_REVIEW_EXPIRED",
+                            "wrong account, stale review or quote predating the five-minute window",
+                        ));
+                    }
+                }
+                p.in_range(self.side, bid, ask).then_some(self.side)
+            }
             Signal::DemoPending {
                 entry,
                 sl,
@@ -788,7 +802,7 @@ mod tests {
                     digits: 2,
                 },
                 first,
-                terminal,
+                terminal: crate::trading::S1Protection::Broker(terminal),
             });
             let q = Quote {
                 bid: Some((bid, now)),

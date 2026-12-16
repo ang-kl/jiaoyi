@@ -53,14 +53,67 @@ test inputs only. No return or trading edge has been established for this policy
 On reconciliation, including startup and after execution, check
 `trading_decisions` for `s1_protection` by account and position. Inspect
 `detail.stop_loss`, `detail.broker_tp`, `detail.target_status` and the expected
-prices. Legacy positions have no frozen plan. The audit reports their observed
-protection without assigning a target retroactively.
+prices. Legacy positions have no frozen plan. The default audit reports observed
+protection. The separate Demo review below is the only retrofit.
 
 - `trailing_only_no_target_plan` indicates a position without a target plan or a broker TP.
 - `single_tp1_verified` indicates a full-volume broker TP1.
 - `tp2_verified_tp1_armed` indicates a matching TP2 and an eligible software partial close.
 - `broker_target_missing` or `broker_target_mismatch` requires broker review. TP1 stays disarmed. A missing stop or changed volume also prevents TP1.
 - `tp2_verified_tp1_intent_recorded` means a close intent exists. Confirm outcomes in `strategy1_fills` under `tp1` and reconcile any uncertainty with broker deals.
+
+## Reviewed Demo positions (18798)
+
+The trading service can monitor **one private batch of eight existing S1
+positions**. It never places entries or changes broker stop or target fields.
+cTrader can still show a blank TP. Jiaoyi must be online for this software
+exit. The broker continues to hold the existing stop.
+
+- Activation is separate from merging. The service reads the private single-line
+  JSON from `JIAOYI_DEMO_S1_TP1_18798` at session start. Keep the file out of
+  Git and logs. The trimmed bytes must match the compiled SHA-256. Removing
+  the variable and restarting the session disables the review. This cannot
+  undo a sent close or clear a recorded intent.
+- Eligibility requires the designated USD Demo account, its login and trading
+  grant, an owned S1 opening without a target plan, exact position, instrument,
+  entry, direction and size, an equal or tighter stop and no existing TP or
+  prior close intent. Existing opening plans take precedence. A mismatch
+  leaves the position on its usual management path.
+- Each five-minute window needs fresh broker-timestamped quotes, current volume
+  rules, observed commission and enough contiguous M5 bars to compute a
+  20-period Wilder ATR from completed M15 bars. The history worker requests
+  up to six hours. Missing coverage suspends TP1 for that window.
+- Strength requires favourable M5, M15, 30-minute and hourly moves with
+  retracement at most half an ATR from the last four M15 bars' extreme.
+  A full ATR retracement, adverse M15 and 30-minute moves together, or
+  adverse M5 and hourly moves together indicate weakness. Other cases are mixed.
+
+| Trend | FX distance in M15 ATR | Energy distance | Initial fraction to close |
+| --- | ---: | ---: | ---: |
+| Strong | 1 | 2 | 1/3 |
+| Mixed | 0.5 | 1 | 1/2 |
+| Weak | 0.25 | 0.5 | 2/3 |
+
+On first observation, restart or a missed review, use the farther of the
+reviewed level and a fresh move from the executable exit quote. Round outward.
+A stable trend keeps the same level. A weaker trend may bring it closer.
+A stronger trend may extend an unreached level. A reached level stays fixed
+during continuous monitoring. The bid must reach a long target and the ask
+must reach a short target. Each review expires at the next M5 boundary.
+
+The initial fraction rounds to the nearest broker step within the private
+cap. Increase the slice only as needed to leave a legal residual and a
+positive estimated position result if the rest hits its stop. Two rows
+permit a full close if required. Otherwise skip when no legal size fits.
+The estimate stresses both fills by 3.74 basis points each, reserves negative
+swap and twice the larger of recorded position commission and the account's
+30-day maximum commission rate times size. This estimate cannot guarantee
+profit or cover gaps, future carry or unexpected execution costs.
+
+Inspect `s1_protection`, `s1_tp1_review`, `tp1` and `tp1_refused` in
+`trading_decisions`. A review or submission alone does not prove a fill.
+Reconcile `strategy1_fills` against broker deals. The existing unique
+`s1-tp1:<opening key>` prevents a second attempt after persistence.
 
 ## Reproduce locally
 
@@ -71,4 +124,5 @@ scripted cTrader server with synthetic quotes and accounts.
 cargo test --locked -p jiaoyi --test trading s1_targets
 cargo test --locked -p jiaoyi --lib trading::targets
 cargo test --locked -p jiaoyi-ctrader --lib s1_partial
+cargo test --locked -p jiaoyi-ctrader --lib trading::reviewed
 ```

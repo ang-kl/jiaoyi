@@ -1213,7 +1213,7 @@ struct Sym {
     ask_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Own {
     entry_key: String,
     position_id: i64,
@@ -1225,6 +1225,8 @@ struct Own {
     stop: Option<f64>,
     broker_tp: Option<f64>,
     tp1: Option<gate::S1Partial>,
+    review: Option<targets::reviewed::Watch>,
+    charges: Option<gate::reviewed::Charges>,
     best: Option<f64>,
     last_amend: Option<tokio::time::Instant>,
 }
@@ -1242,6 +1244,7 @@ struct Pending {
 /// Strategy 1's book on one session.
 #[derive(Default)]
 struct Book {
+    reviews: Option<targets::reviewed::Desk>,
     entry_retry_at: HashMap<i64, DateTime<Utc>>,
     own: HashMap<i64, Own>,
     /// Unresolved opens, by entry key.
@@ -1658,12 +1661,24 @@ async fn reconcile(
             stop: p.stop_loss,
             broker_tp: p.take_profit,
             tp1: None,
+            review: None,
+            charges: None,
             best: None,
             last_amend: None,
         });
         // The broker wins.
         e.stop = p.stop_loss;
         e.broker_tp = p.take_profit;
+        if book
+            .reviews
+            .as_ref()
+            .and_then(|desk| desk.ticket(p.position_id))
+            .is_some()
+        {
+            e.charges = gate::reviewed::Charges::read(p);
+            // Missing current VWAP must not inherit a cached match.
+            e.entry = p.price;
+        }
         e.volume = p.trade_data.volume;
         if p.price.is_some() {
             e.entry = p.price;
@@ -1973,7 +1988,9 @@ pub async fn run_session_with_policy(
     let recovery_worker =
         run_authority_recovery(pool, session, recovery_queue.clone(), recovery_rx);
     tokio::pin!(recovery_worker);
+    let (reviews, jobs) = targets::reviewed::desk(env, account_id, deposit.as_deref());
     let mut book = Book {
+        reviews,
         grace: grace_of(&r0),
         recovery: Some(recovery_queue),
         ..Book::default()
@@ -2154,6 +2171,7 @@ pub async fn run_session_with_policy(
     tokio::select! {
         result = &mut management => result,
         _ = &mut recovery_worker => anyhow::bail!("the authority recovery channel closed"),
+        _ = targets::reviewed::worker(pool, session, jobs) => unreachable!(),
     }
 }
 

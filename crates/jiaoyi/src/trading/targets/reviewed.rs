@@ -1,0 +1,564 @@
+//! One private list of eight already-open S1 positions. Historical work runs
+//! alongside the account loop. The quote path only polls a bounded mailbox.
+use super::*;
+use anyhow::{ensure, Context};
+use gate::reviewed::{tickets, Ticket};
+use jiaoyi_ctrader::messages::ProtoOaTrendbarPeriod::M5;
+use tokio::sync::{mpsc, oneshot};
+
+const VAR: &str = "JIAOYI_DEMO_S1_TP1_18798";
+
+pub(in crate::trading) struct Desk {
+    tickets: [Ticket; 8],
+    jobs: mpsc::Sender<Job>,
+}
+
+impl Desk {
+    pub(in crate::trading) fn ticket(&self, id: i64) -> Option<&Ticket> {
+        self.tickets.iter().find(|t| t.position() == id)
+    }
+}
+
+pub(in crate::trading) fn desk(
+    env: Environment,
+    account: i64,
+    deposit: Option<&str>,
+) -> (Option<Desk>, mpsc::Receiver<Job>) {
+    let (jobs, rx) = mpsc::channel(8);
+    let selected = env == Environment::Demo && account == demo::ACCOUNT && deposit == Some("USD");
+    let desk = selected
+        .then(|| std::env::var_os(VAR))
+        .flatten()
+        .and_then(|raw| {
+            let Some(tickets) = raw.to_str().and_then(tickets) else {
+                tracing::warn!("unrecognised Demo TP1 file, trailing unchanged");
+                return None;
+            };
+            Some(Desk { tickets, jobs })
+        });
+    (desk, rx)
+}
+
+pub(in crate::trading) struct Job {
+    id: i64,
+    ticket: Ticket,
+    side: Side,
+    grid: VolumeLimits,
+    end: DateTime<Utc>,
+    reply: oneshot::Sender<anyhow::Result<Review>>,
+}
+
+#[derive(Debug)]
+pub(in crate::trading) struct Watch {
+    ticket: Ticket,
+    requested: Option<DateTime<Utc>>,
+    pending: Option<oneshot::Receiver<anyhow::Result<Review>>>,
+    prepared: Option<Review>,
+    last: Option<(DateTime<Utc>, Trend, f64)>,
+}
+
+pub(super) fn attach(
+    ticket: &Ticket,
+    o: &mut Own,
+    sym: Option<&Sym>,
+    attempted: bool,
+    detail: &mut Value,
+) -> &'static str {
+    let hold = if attempted {
+        Some("demo_tp1_close_already_recorded")
+    } else if o.broker_tp.is_some() {
+        Some("existing_broker_target")
+    } else if !sym
+        .is_some_and(|s| s.name.eq_ignore_ascii_case(ticket.symbol()) && s.limits.is_some())
+        || !ticket.matches(o.position_id, o.side, o.entry, o.volume, o.stop)
+        || o.charges.is_none()
+    {
+        Some("demo_tp1_position_or_protection_changed")
+    } else {
+        None
+    };
+    if let Some(reason) = hold {
+        o.tp1 = None;
+        o.review = None;
+        return reason;
+    }
+    o.review.get_or_insert_with(|| Watch {
+        ticket: ticket.clone(),
+        requested: None,
+        pending: None,
+        prepared: None,
+        last: None,
+    });
+    if let Some(part) = &o.tp1 {
+        detail["tp1"] = json!(part.first);
+        detail["tp1_volume"] = json!(part.volume);
+        "demo_tp1_armed"
+    } else {
+        "demo_tp1_waiting_for_review"
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trend {
+    Strong,
+    Mixed,
+    Weak,
+}
+
+impl Trend {
+    fn parameters(self) -> (f64, f64) {
+        match self {
+            Self::Strong => (1., 1. / 3.),
+            Self::Mixed => (0.5, 0.5),
+            Self::Weak => (0.25, 2. / 3.),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Review {
+    trend: Trend,
+    atr: f64,
+    fee: f64,
+}
+
+fn sign(side: Side) -> f64 {
+    if side == Side::Buy {
+        1.
+    } else {
+        -1.
+    }
+}
+
+// The last 21 *complete* M15 groups seed Wilder ATR(20). The last M5
+// and two fully closed UTC hours confirm direction without a forming bar.
+fn trend(
+    bars: &[jiaoyi_ctrader::DailyBar],
+    end: DateTime<Utc>,
+    side: Side,
+) -> Option<(Trend, f64)> {
+    let n = bars.len();
+    if end.timestamp().rem_euclid(300) != 0 || !(63..=72).contains(&n) {
+        return None;
+    }
+    let mut h = Vec::new();
+    let mut l = Vec::new();
+    let mut c = Vec::new();
+    for (i, bar) in bars.iter().enumerate() {
+        if bar.open_time != end - chrono::Duration::minutes(5 * (n - i) as i64)
+            || bar.low <= rust_decimal::Decimal::ZERO
+            || bar.low > bar.open.min(bar.close)
+            || bar.high < bar.open.max(bar.close)
+        {
+            return None;
+        }
+        if i >= 2 && (bar.open_time.timestamp() + 300).rem_euclid(900) == 0 {
+            let group = &bars[i - 2..=i];
+            h.push(group.iter().map(|b| b.high).max()?.to_f64()?);
+            l.push(group.iter().map(|b| b.low).min()?.to_f64()?);
+            c.push(bar.close.to_f64()?);
+        }
+    }
+    let a = (*atr(&h, &l, &c, 20).last()?)?;
+    if a <= 0.0 {
+        return None;
+    }
+    let last = c.len() - 1;
+    let d = sign(side);
+    let m5 = d * (bars[n - 1].close - bars[n - 2].close).to_f64()?;
+    let m15 = d * (c[last] - c[last - 1]);
+    let m30 = d * (c[last] - c[last - 2]);
+    let hour = n - 1 - (end.timestamp().rem_euclid(3600) / 300) as usize;
+    let h1 = d * (bars[hour].close - bars[hour - 12].close).to_f64()?;
+    let retracement = match side {
+        Side::Buy => {
+            h[last - 3..]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max)
+                - c[last]
+        }
+        Side::Sell => c[last] - l[last - 3..].iter().copied().fold(f64::INFINITY, f64::min),
+    };
+    let state = if m5 > 0. && m15 > 0. && m30 > 0. && h1 > 0. && retracement <= a * 0.5 {
+        Trend::Strong
+    } else if (m15 < 0. && m30 < 0.) || retracement >= a || (m5 < 0. && h1 < 0.) {
+        Trend::Weak
+    } else {
+        Trend::Mixed
+    };
+    Some((state, a))
+}
+
+async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<()> {
+    let id = demo::ACCOUNT;
+    ensure!(
+        session.account().id() == id
+            && jiaoyi_store::account_environment(pool, id).await? == Some(Environment::Demo),
+        "Demo identity mismatch"
+    );
+    let token = jiaoyi_store::load_token(pool)
+        .await?
+        .context("no active service token")?;
+    let grant = session
+        .connection()
+        .account_list(&token.access_token)
+        .await?;
+    ensure!(
+        crate::demo_batch::demo_grant(&grant),
+        "unverified Demo trading grant"
+    );
+    let t = session.trader().await?;
+    gate::demo::verify_account(&t).map_err(anyhow::Error::msg)?;
+    ensure!(
+        t.broker_name
+            .as_deref()
+            .is_none_or(|n| n.to_ascii_lowercase().contains("pepperstone"))
+            && session
+                .asset_list()
+                .await?
+                .iter()
+                .any(|a| a.asset_id == t.deposit_asset_id && a.name == "USD"),
+        "unverified Demo login, broker or currency"
+    );
+    Ok(())
+}
+
+async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyhow::Result<Review> {
+    let list = session.cached_symbols_list().await?;
+    let mut found = list.symbol.iter().filter(|s| {
+        s.symbol_name
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(job.ticket.symbol()))
+    });
+    ensure!(
+        found
+            .next()
+            .is_some_and(|s| s.symbol_id == job.id && s.enabled != Some(false))
+            && found.next().is_none(),
+        "ambiguous broker symbol"
+    );
+    let contracts = session.symbols_by_id(&[job.id]).await?;
+    let [s] = contracts.symbol.as_slice() else {
+        anyhow::bail!("missing broker contract")
+    };
+    ensure!(
+        s.symbol_id == job.id
+            && s.lot_size == Some(job.ticket.lot_size())
+            && s.digits == job.grid.digits
+            && s.min_volume == Some(job.grid.min)
+            && s.step_volume == Some(job.grid.step)
+            && s.max_volume == job.grid.max,
+        "broker contract changed"
+    );
+    let fee: Option<f64> = sqlx::query_scalar(
+        "SELECT max(abs(commission::numeric) / power(10::numeric, money_digits)
+            / (filled_volume::numeric / 100))::float8
+         FROM deals WHERE account_id=$1 AND broker_symbol_id=$2
+           AND executed_at BETWEEN $3::timestamptz - interval '30 days' AND $3
+           AND commission IS NOT NULL AND money_digits BETWEEN 0 AND 18 AND filled_volume>0",
+    )
+    .bind(demo::ACCOUNT)
+    .bind(job.id)
+    .bind(job.end)
+    .fetch_one(pool)
+    .await?;
+    let fee = fee.context("no observed commission for this account and symbol")?;
+    let (raw, more) = session.review_m5_bars(job.id, job.end).await?;
+    ensure!(!more, "truncated M5 history");
+    let mut bars = raw
+        .iter()
+        .map(|b| jiaoyi_ctrader::decode_bar(b, M5))
+        .collect::<Result<Vec<_>, _>>()?;
+    bars.sort_by_key(|b| b.open_time);
+    let (trend, atr) =
+        trend(&bars, job.end, job.side).context("incomplete or invalid closed M5 history")?;
+    Ok(Review { trend, atr, fee })
+}
+
+/// One connection-bound, bounded producer. No worker issues orders.
+pub(in crate::trading) async fn worker(
+    pool: &PgPool,
+    session: &AccountSession<'_>,
+    mut jobs: mpsc::Receiver<Job>,
+) {
+    let mut verified = None;
+    while let Some(job) = jobs.recv().await {
+        if job.reply.is_closed() {
+            continue;
+        }
+        let result = async {
+            if verified != Some(job.end) {
+                verify(pool, session).await?;
+                verified = Some(job.end);
+            }
+            prepare(pool, session, &job).await
+        }
+        .await;
+        let _ = job.reply.send(result);
+    }
+    std::future::pending::<()>().await
+}
+
+/// Start ahead of the executable price. A continuous watch can tighten a
+/// target on weakening, extend on strengthening, or keep it fixed. A reached
+/// target never moves away. After a missed window, start afresh.
+fn price(
+    side: Side,
+    floor: f64,
+    exit: f64,
+    distance: f64,
+    digits: i32,
+    trend: Trend,
+    previous: Option<(Trend, f64)>,
+) -> Option<f64> {
+    if !(0..=5).contains(&digits)
+        || ![floor, exit, distance]
+            .iter()
+            .all(|v| v.is_finite() && *v > 0.)
+    {
+        return None;
+    }
+    let d = sign(side);
+    let scale = 10f64.powi(digits);
+    let next = d * ((d * floor).max(d * exit + distance) * scale - 1e-8).ceil() / scale;
+    let first = match previous {
+        Some((old, p)) if old == trend || d * (exit - p) >= 0. => p,
+        Some((old, p)) if trend.parameters().0 < old.parameters().0 => d * (d * next).min(d * p),
+        Some((_, p)) => d * (d * next).max(d * p),
+        None if d * (next - exit) > 0. => next,
+        None => return None,
+    };
+    (first.is_finite() && first > 0.).then_some(first)
+}
+
+pub(super) async fn refresh(
+    ctx: &Ctx<'_, '_>,
+    d: &mut Decisions<'_>,
+    sym: &Sym,
+    o: &mut Own,
+    desk: &Desk,
+) {
+    let (Some(w), Some(grid), Some(stop), Some(charges)) =
+        (&mut o.review, sym.limits, o.stop, o.charges)
+    else {
+        return;
+    };
+    let now = Utc::now();
+    let end = DateTime::from_timestamp(now.timestamp().div_euclid(300) * 300, 0).unwrap();
+    let name = Some(sym.name.as_str());
+    if w.requested != Some(end) {
+        o.tp1 = None;
+        w.prepared = None;
+        let (reply, rx) = oneshot::channel();
+        if desk
+            .jobs
+            .try_send(Job {
+                id: sym.id,
+                ticket: w.ticket.clone(),
+                side: o.side,
+                grid,
+                end,
+                reply,
+            })
+            .is_err()
+        {
+            return;
+        }
+        w.pending = Some(rx);
+        w.requested = Some(end);
+    }
+    if o.tp1.is_some() {
+        return;
+    }
+    if let Some(rx) = &mut w.pending {
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(_) => Err(anyhow::anyhow!("review channel closed")),
+        };
+        w.pending = None;
+        match result {
+            Ok(r) => w.prepared = Some(r),
+            Err(e) => {
+                d.note(
+                    name,
+                    "s1_tp1_review",
+                    &format!("position {} review unavailable: {e}", o.position_id),
+                    json!({"position_id":o.position_id,"reviewed_at":end}),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+    let Some(r) = &w.prepared else {
+        return;
+    };
+    let Some(q) = ctx
+        .session
+        .connection()
+        .broker_dated_quote_snapshot(demo::ACCOUNT, sym.id)
+    else {
+        return;
+    };
+    let fresh = |(p, t): (f64, DateTime<Utc>)| {
+        p.is_finite()
+            && p > 0.
+            && t >= end
+            && t <= now
+            && (now - t).to_std().is_ok_and(|age| age <= MAX_QUOTE_AGE)
+    };
+    let Some((b, a)) = q
+        .bid
+        .zip(q.ask)
+        .filter(|(b, a)| fresh(*b) && fresh(*a) && b.0 <= a.0)
+    else {
+        return;
+    };
+    let exit = if o.side == Side::Buy { b.0 } else { a.0 };
+    let (factor, fraction) = r.trend.parameters();
+    let weight = if matches!(w.ticket.symbol(), "NatGas" | "SpotCrude") {
+        2.
+    } else {
+        1.
+    };
+    let prior = w
+        .last
+        .filter(|(at, _, _)| *at + chrono::Duration::minutes(5) == end)
+        .map(|(_, old, p)| (old, p));
+    let Some(first) = price(
+        o.side,
+        w.ticket.floor(),
+        exit,
+        weight * factor * r.atr,
+        grid.digits,
+        r.trend,
+        prior,
+    ) else {
+        return;
+    };
+    let detail = json!({"position_id":o.position_id,"reviewed_at":end,"trend":format!("{:?}",r.trend),
+        "atr15":r.atr,"requested_fraction":fraction,"fee_per_unit":r.fee,"stop":stop,
+        "exit_quote":exit,"tp1":first,"broker_tp":null});
+    o.tp1 = w.ticket.plan(
+        &o.entry_key,
+        grid,
+        first,
+        stop,
+        fraction,
+        end,
+        r.fee,
+        charges,
+    );
+    let reason = if let Some(part) = &o.tp1 {
+        w.last = Some((end, r.trend, first));
+        format!(
+            "position {} {:?} TP1 {} volume {}",
+            o.position_id, r.trend, first, part.volume
+        )
+    } else {
+        format!(
+            "position {} no legal covered TP1 size within cap",
+            o.position_id
+        )
+    };
+    w.prepared = None;
+    let mut detail = detail;
+    detail["tp1_volume"] = json!(o.tp1.as_ref().map(|p| p.volume));
+    d.note(name, "s1_tp1_review", &reason, detail).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiaoyi_ctrader::DailyBar;
+    use Trend::{Mixed, Strong, Weak};
+
+    #[test]
+    fn never_select_live_other_demo_or_non_usd() {
+        for (env, account, currency) in [
+            (Environment::Live, demo::ACCOUNT, Some("USD")),
+            (Environment::Demo, demo::ACCOUNT + 1, Some("USD")),
+            (Environment::Demo, demo::ACCOUNT, Some("EUR")),
+            (Environment::Demo, demo::ACCOUNT, None),
+        ] {
+            assert!(desk(env, account, currency).0.is_none());
+        }
+    }
+
+    #[test]
+    fn start_beyond_an_earlier_touch_and_round_outwards() {
+        let start = |side, floor, exit| price(side, floor, exit, 0.125, 2, Mixed, None);
+        assert_eq!(start(Side::Buy, 101., 102.), Some(102.13));
+        assert_eq!(start(Side::Sell, 99., 98.), Some(97.87));
+        assert_eq!(start(Side::Buy, 105., 102.), Some(105.));
+        assert_eq!(start(Side::Sell, 95., 98.), Some(95.));
+        assert_eq!(start(Side::Sell, 95., f64::NAN), None);
+    }
+
+    #[test]
+    fn trend_changes_do_not_chase_a_cross_or_push_out_on_weakness() {
+        let review = |exit, old, new: Trend| {
+            price(
+                Side::Buy,
+                100.,
+                exit,
+                new.parameters().0,
+                2,
+                new,
+                Some((old, 102.)),
+            )
+        };
+        assert_eq!(review(101.9, Strong, Strong), Some(102.));
+        assert_eq!(review(101.9, Strong, Weak), Some(102.));
+        assert_eq!(review(101., Strong, Weak), Some(101.25));
+        assert_eq!(review(101.9, Mixed, Strong), Some(102.9));
+        assert_eq!(review(102., Mixed, Strong), Some(102.));
+        assert_eq!(
+            price(Side::Sell, 100., 98.5, 0.25, 2, Weak, Some((Strong, 98.))),
+            Some(98.25)
+        );
+        assert_eq!(
+            price(Side::Sell, 100., 97.5, 1., 2, Strong, Some((Weak, 98.))),
+            Some(98.)
+        );
+    }
+
+    #[test]
+    fn align_completed_m5_m15_and_h1_or_wait_for_history() {
+        let end = "2025-01-06T14:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let mut bars: Vec<_> = (0..72)
+            .map(|i| {
+                let open_time = end - chrono::Duration::minutes(5 * (72 - i));
+                DailyBar {
+                    open_time,
+                    date: open_time.date_naive(),
+                    tick_volume: 20,
+                    open: (100 + i).into(),
+                    low: (100 + i).into(),
+                    high: (101 + i).into(),
+                    close: (101 + i).into(),
+                }
+            })
+            .collect();
+        assert_eq!(trend(&bars, end, Side::Buy), Some((Strong, 3.)));
+        assert_eq!(trend(&bars, end, Side::Sell), Some((Weak, 3.)));
+        assert_eq!(
+            trend(&bars[..71], end - chrono::Duration::minutes(5), Side::Buy),
+            Some((Strong, 3.))
+        );
+        assert_eq!(trend(&bars[10..], end, Side::Buy), None);
+        assert_eq!(
+            trend(&bars, end - chrono::Duration::minutes(5), Side::Buy),
+            None
+        );
+        bars[71].close = bars[71].open;
+        assert_eq!(trend(&bars, end, Side::Buy), Some((Mixed, 3.)));
+        bars[71].low = bars[71].high;
+        assert_eq!(trend(&bars, end, Side::Buy), None);
+        bars[71].low = bars[71].open;
+        bars.remove(15);
+        assert_eq!(trend(&bars, end, Side::Buy), None);
+    }
+}

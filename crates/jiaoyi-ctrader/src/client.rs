@@ -173,22 +173,26 @@ impl EntryState {
             ));
         }
         let key = (guard.account_id, guard.symbol_id);
-        let quote =
-            if let crate::entry_guard::Signal::DemoPending { sl, tp1, .. } = &guard.signal {
-                if !self.demo_watches.get(&key).is_some_and(|w| {
-                    !w.touched && w.side == guard.side && (w.sl, w.tp1) == (*sl, *tp1)
-                }) {
-                    return Err(self.refusal(
-                        guard,
-                        "DEMO_LEVEL_INVALIDATED",
-                        "stop or first target touched, or quote monitoring unavailable",
-                        "after_writer_lock",
-                    ));
-                }
-                self.broker_dated_quotes.get(&key)
-            } else {
-                self.quotes.get(&key)
-            };
+        let quote = if let crate::entry_guard::Signal::DemoPending { sl, tp1, .. } = &guard.signal {
+            if !self
+                .demo_watches
+                .get(&key)
+                .is_some_and(|w| !w.touched && w.side == guard.side && (w.sl, w.tp1) == (*sl, *tp1))
+            {
+                return Err(self.refusal(
+                    guard,
+                    "DEMO_LEVEL_INVALIDATED",
+                    "stop or first target touched, or quote monitoring unavailable",
+                    "after_writer_lock",
+                ));
+            }
+            self.broker_dated_quotes.get(&key)
+        } else if matches!(&guard.signal, crate::entry_guard::Signal::S1Partial(p) if p.broker_target().is_none())
+        {
+            self.broker_dated_quotes.get(&key)
+        } else {
+            self.quotes.get(&key)
+        };
         let revision = self.revisions.get(&guard.account_id).copied().unwrap_or(0);
         let now = Utc::now();
         let monotonic_now = Instant::now();
@@ -1431,6 +1435,21 @@ impl AccountSession<'_> {
             .await?;
         self.check_account(res.ctid_trader_account_id)?;
         Ok(res)
+    }
+
+    /// A bounded set of M5 bars ending strictly before the review boundary.
+    pub async fn review_m5_bars(
+        &self,
+        symbol_id: i64,
+        end: DateTime<Utc>,
+    ) -> Result<(Vec<ProtoOaTrendbar>, bool), ClientError> {
+        self.trendbars(
+            symbol_id,
+            ProtoOaTrendbarPeriod::M5,
+            end - chrono::Duration::hours(6),
+            end - chrono::Duration::milliseconds(1),
+        )
+        .await
     }
 
     /// One D1 trendbar request for `[from, to]`. Returns the bars and `hasMore`.
