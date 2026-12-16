@@ -106,9 +106,14 @@ cap. Increase the slice only as needed to leave a legal residual and a
 positive estimated position result if the rest hits its stop. Two rows
 permit a full close if required. Otherwise skip when no legal size fits.
 The estimate stresses both fills by 3.74 basis points each, reserves negative
-swap and twice the larger of recorded position commission and the account's
-30-day maximum commission rate times size. This estimate cannot guarantee
-profit or cover gaps, future carry or unexpected execution costs.
+swap and twice the larger of recorded position commission and the observed
+per-unit rate times size. Use the highest observed rate for the account and
+symbol across the last 30 days and this position's own older opening fills.
+Older fills must match the position and direction and have filled or partially
+filled status. The review logs `fee_source=recent_30d` or
+`fee_source=position_open`. Missing fee evidence suspends the review.
+This estimate cannot guarantee profit or cover gaps, future carry or
+unexpected execution costs.
 
 Inspect `s1_protection`, `s1_tp1_review`, `tp1` and `tp1_refused` in
 `trading_decisions`. A review or submission alone does not prove a fill.

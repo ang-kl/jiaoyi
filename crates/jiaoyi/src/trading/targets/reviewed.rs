@@ -120,6 +120,7 @@ struct Review {
     trend: Trend,
     atr: f64,
     fee: f64,
+    fee_source: &'static str,
 }
 
 fn sign(side: Side) -> f64 {
@@ -224,6 +225,36 @@ async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<(
     Ok(())
 }
 
+// A still-open position can outlive the account's recent fee observations.
+// Retain the higher rate. Only this position's own opening fills can extend
+// the window, and a missing commission is never an observed zero.
+async fn observed_fee(
+    pool: &PgPool,
+    symbol: i64,
+    position: i64,
+    side: Side,
+    end: DateTime<Utc>,
+) -> Result<Option<(f64, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (abs(commission::numeric) / power(10::numeric, money_digits)
+                    / (filled_volume::numeric / 100))::float8 AS rate,
+                executed_at < $3::timestamptz - interval '30 days' AS older_open
+         FROM deals WHERE account_id=$1 AND broker_symbol_id=$2 AND executed_at <= $3
+           AND commission IS NOT NULL AND money_digits BETWEEN 0 AND 18 AND filled_volume>0
+           AND (executed_at >= $3::timestamptz - interval '30 days'
+                OR (position_id=$4 AND trade_side=$5 AND NOT is_closing
+                    AND deal_status IN ('FILLED','PARTIALLY_FILLED')))
+         ORDER BY rate DESC, older_open ASC LIMIT 1",
+    )
+    .bind(demo::ACCOUNT)
+    .bind(symbol)
+    .bind(end)
+    .bind(position)
+    .bind(side.as_str().to_ascii_uppercase())
+    .fetch_optional(pool)
+    .await
+}
+
 async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyhow::Result<Review> {
     let list = session.cached_symbols_list().await?;
     let mut found = list.symbol.iter().filter(|s| {
@@ -251,19 +282,9 @@ async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyh
             && s.max_volume == job.grid.max,
         "broker contract changed"
     );
-    let fee: Option<f64> = sqlx::query_scalar(
-        "SELECT max(abs(commission::numeric) / power(10::numeric, money_digits)
-            / (filled_volume::numeric / 100))::float8
-         FROM deals WHERE account_id=$1 AND broker_symbol_id=$2
-           AND executed_at BETWEEN $3::timestamptz - interval '30 days' AND $3
-           AND commission IS NOT NULL AND money_digits BETWEEN 0 AND 18 AND filled_volume>0",
-    )
-    .bind(demo::ACCOUNT)
-    .bind(job.id)
-    .bind(job.end)
-    .fetch_one(pool)
-    .await?;
-    let fee = fee.context("no observed commission for this account and symbol")?;
+    let (fee, older_open) = observed_fee(pool, job.id, job.ticket.position(), job.side, job.end)
+        .await?
+        .context("no observed commission for this account and symbol")?;
     let (raw, more) = session.review_m5_bars(job.id, job.end).await?;
     ensure!(!more, "truncated M5 history");
     let mut bars = raw
@@ -273,7 +294,16 @@ async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyh
     bars.sort_by_key(|b| b.open_time);
     let (trend, atr) =
         trend(&bars, job.end, job.side).context("incomplete or invalid closed M5 history")?;
-    Ok(Review { trend, atr, fee })
+    Ok(Review {
+        trend,
+        atr,
+        fee,
+        fee_source: if older_open {
+            "position_open"
+        } else {
+            "recent_30d"
+        },
+    })
 }
 
 /// One connection-bound, bounded producer. No worker issues orders.
@@ -439,7 +469,7 @@ pub(super) async fn refresh(
         return;
     };
     let detail = json!({"position_id":o.position_id,"reviewed_at":end,"trend":format!("{:?}",r.trend),
-        "atr15":r.atr,"requested_fraction":fraction,"fee_per_unit":r.fee,"stop":stop,
+        "atr15":r.atr,"requested_fraction":fraction,"fee_per_unit":r.fee,"fee_source":r.fee_source,"stop":stop,
         "exit_quote":exit,"tp1":first,"broker_tp":null});
     o.tp1 = w.ticket.plan(
         &o.entry_key,
@@ -454,8 +484,8 @@ pub(super) async fn refresh(
     let reason = if let Some(part) = &o.tp1 {
         w.last = Some((end, r.trend, first));
         format!(
-            "position {} {:?} TP1 {} volume {}",
-            o.position_id, r.trend, first, part.volume
+            "position {} {:?} TP1 {} volume {} fee_source={}",
+            o.position_id, r.trend, first, part.volume, r.fee_source
         )
     } else {
         format!(
@@ -474,6 +504,47 @@ mod tests {
     use super::*;
     use jiaoyi_ctrader::DailyBar;
     use Trend::{Mixed, Strong, Weak};
+
+    #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
+    async fn only_own_opening_fills_extend_observed_fees(pool: PgPool) {
+        let end = "2024-05-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let fee = |symbol| observed_fee(&pool, symbol, 42, Side::Sell, end);
+        sqlx::query(
+            "INSERT INTO deals(account_id,deal_id,order_id,position_id,broker_symbol_id,
+                volume,filled_volume,trade_side,deal_status,created_at,executed_at,
+                commission,money_digits,is_closing,raw,fetched_at)
+             SELECT $1::bigint+other,id,id,pos,sym,10000,vol,side,status,
+                    $2::timestamptz - age * interval '1 day',
+                    $2::timestamptz - age * interval '1 day',cost,digits,closing,'',$2
+             FROM (VALUES
+                ( 1,0,42,1,10000,'SELL','FILLED',45,NULL,2,false),
+                ( 2,1,42,1,10000,'SELL','FILLED',45,-99,2,false),
+                ( 3,0,41,1,10000,'SELL','FILLED',45,-99,2,false),
+                ( 4,0,42,1,10000,'BUY', 'FILLED',45,-99,2,false),
+                ( 5,0,42,1,10000,'SELL','FILLED',45,-99,2,true),
+                ( 6,0,42,1,10000,'SELL','REJECTED',45,-99,2,false),
+                ( 7,0,42,1,10000,'SELL','FILLED',-1,-99,2,false),
+                ( 8,0,42,1,    0,'SELL','FILLED',45,-99,2,false),
+                ( 9,0,42,1,10000,'SELL','FILLED',45,-99,NULL,false),
+                (10,0,42,2,10000,'SELL','FILLED',45,-25,2,false),
+                (11,0,42,3, 5000,'SELL','PARTIALLY_FILLED',45,-25,2,false),
+                (12,0,41,3,10000,'BUY', 'FILLED', 1,-30,2,true),
+                (13,0,42,4,10000,'SELL','FILLED',45,-25,2,false),
+                (14,0,41,4,10000,'BUY', 'FILLED',30,-50,2,true),
+                (15,0,42,5,10000,'SELL','FILLED',45,0,2,false)
+             ) AS f(id,other,pos,sym,vol,side,status,age,cost,digits,closing)",
+        )
+        .bind(demo::ACCOUNT)
+        .bind(end)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_eq!(fee(1).await.unwrap(), None);
+        assert_eq!(fee(2).await.unwrap(), Some((0.0025, true)));
+        assert_eq!(fee(3).await.unwrap(), Some((0.005, true)));
+        assert_eq!(fee(4).await.unwrap(), Some((0.005, false)));
+        assert_eq!(fee(5).await.unwrap(), Some((0.0, true)));
+    }
 
     #[test]
     fn never_select_live_other_demo_or_non_usd() {
