@@ -116,6 +116,19 @@ impl EntryPolicy {
             && self.opening_range_account == Some(account)
     }
 
+    /// A direct account selection is required in addition to the normal Live ORB policy.
+    /// Never infer consent from the presence of a single Live account.
+    pub(crate) fn cash_recross(
+        self,
+        env: Environment,
+        account: i64,
+        requested: Option<&str>,
+    ) -> bool {
+        self.opening_range(env, account)
+            && account > 0
+            && requested.is_some_and(|value| value == account.to_string())
+    }
+
     pub(crate) fn fast_breakouts(self, env: Environment, account: i64) -> bool {
         self.opening_range(env, account)
             || (env == Environment::Demo && self.demo_opening_range_account == Some(account))
@@ -262,6 +275,31 @@ impl Config {
 #[cfg(test)]
 mod entry_policy_tests {
     use super::*;
+
+    #[test]
+    fn cash_recross_requires_explicit_live_account_and_existing_policy() {
+        let mut policy = EntryPolicy {
+            live_execution: true,
+            opening_range_account: Some(101),
+            demo_opening_range_account: Some(102),
+            ..EntryPolicy::default()
+        };
+        for selector in [
+            None,
+            Some(""),
+            Some("true"),
+            Some("102"),
+            Some("101,102"),
+            Some("0101"),
+        ] {
+            assert!(!policy.cash_recross(Environment::Live, 101, selector));
+        }
+        assert!(policy.cash_recross(Environment::Live, 101, Some("101")));
+        assert!(!policy.cash_recross(Environment::Demo, 102, Some("102")));
+        assert!(!policy.cash_recross(Environment::Live, 102, Some("102")));
+        policy.live_execution = false;
+        assert!(!policy.cash_recross(Environment::Live, 101, Some("101")));
+    }
 
     #[test]
     fn opening_range_defaults_to_one_permitted_live_worker_and_respects_the_global_pause() {

@@ -12,6 +12,7 @@ fn crossing() -> (FeedEvent, Quote) {
             received: None,
             detected: Instant::now(),
             revision: None,
+            recross_of: None,
             side: Some(Dir::Sell),
             trigger_at: Some(at),
             signal: Err("spread_over_quarter_r"),
