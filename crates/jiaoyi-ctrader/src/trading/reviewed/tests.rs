@@ -22,17 +22,20 @@ const COST: Charges = Charges {
 };
 
 fn ticket() -> Ticket {
-    Ticket(Row {
-        position: 77,
-        symbol: "EURUSD".into(),
-        buy: true,
-        entry_e5: 10_000_000,
-        lot_size: 10_000,
-        volume: 900,
-        max_close: 600,
-        stop_e5: 9_700_000,
-        target_e5: 10_300_000,
-    })
+    Ticket(
+        Row {
+            position: 77,
+            symbol: "EURUSD".into(),
+            buy: true,
+            entry_e5: 10_000_000,
+            lot_size: 10_000,
+            volume: 900,
+            max_close: 600,
+            stop_e5: 9_700_000,
+            target_e5: 10_300_000,
+        },
+        ACCOUNT,
+    )
 }
 
 fn window() -> DateTime<Utc> {
@@ -117,7 +120,7 @@ fn reviewed_quote_side_and_expiry_are_strict() {
     let p = ticket()
         .plan("s1:test", GRID, 103., 99., 0.33, at, 0., COST)
         .unwrap();
-    let S1Protection::ReviewedDemo(ref review) = p.terminal else {
+    let S1Protection::Reviewed(ref review) = p.terminal else {
         panic!()
     };
     assert!(review.current(ACCOUNT, at));
@@ -154,6 +157,126 @@ fn reviewed_quote_side_and_expiry_are_strict() {
         .unwrap();
     assert!(!p.in_range(Side::Sell, 96.99, 97.01));
     assert!(p.in_range(Side::Sell, 96.99, 97.));
+}
+
+#[test]
+fn live_requires_a_unique_trade_grant_and_matching_full_access_login() {
+    let mut g = crate::TokenGrant {
+        permission_scope: Some("SCOPE_TRADE".into()),
+        accounts: vec![crate::GrantedAccount {
+            ctid: LIVE_ACCOUNT,
+            is_live: Some(true),
+            trader_login: Some(LIVE_LOGIN),
+        }],
+    };
+    assert!(live_grant(&g));
+    g.accounts.push(g.accounts[0].clone());
+    assert!(!live_grant(&g));
+    g.accounts.pop();
+    for flag in [None, Some(false)] {
+        g.accounts[0].is_live = flag;
+        assert!(!live_grant(&g));
+    }
+    g.accounts[0].is_live = Some(true);
+    g.accounts[0].trader_login = Some(LIVE_LOGIN + 1);
+    assert!(!live_grant(&g));
+    g.accounts[0].trader_login = None;
+    g.permission_scope = Some("SCOPE_VIEW".into());
+    assert!(!live_grant(&g));
+    let trader = pb::ProtoOaTrader {
+        ctid_trader_account_id: LIVE_ACCOUNT,
+        trader_login: Some(LIVE_LOGIN),
+        account_type: Some(HEDGED),
+        access_rights: Some(0),
+        broker_name: Some("Pepperstone".into()),
+        ..Default::default()
+    };
+    assert!(verify_account(LIVE_ACCOUNT, &trader).is_ok());
+    assert!(verify_account(ACCOUNT, &trader).is_err());
+    for invalid in [
+        pb::ProtoOaTrader {
+            trader_login: None,
+            ..trader.clone()
+        },
+        pb::ProtoOaTrader {
+            trader_login: Some(LIVE_LOGIN + 1),
+            ..trader.clone()
+        },
+        pb::ProtoOaTrader {
+            account_type: Some(1),
+            ..trader.clone()
+        },
+        pb::ProtoOaTrader {
+            access_rights: Some(3),
+            ..trader.clone()
+        },
+        pb::ProtoOaTrader {
+            broker_name: Some("Another broker".into()),
+            ..trader.clone()
+        },
+        pb::ProtoOaTrader {
+            ctid_trader_account_id: LIVE_ACCOUNT + 1,
+            ..trader
+        },
+    ] {
+        assert!(verify_account(LIVE_ACCOUNT, &invalid).is_err());
+    }
+}
+
+#[test]
+fn live_short_cannot_cross_accounts_change_grid_or_inherit_a_demo_ticket() {
+    assert!(live_tickets("[{},{}]").is_none());
+    let at = window();
+    let mut t = ticket();
+    t.1 = LIVE_ACCOUNT;
+    t.0.buy = false;
+    t.0.stop_e5 = 10_100_000;
+    t.0.target_e5 = 9_700_000;
+    t.0.max_close = 900;
+    let plan = |grid| t.plan("s1:test", grid, 97., 101., 0.5, at, 0., COST);
+    assert!(plan(GRID).is_none());
+    let grid = VolumeLimits { min: 900, ..GRID };
+    let part = plan(grid).unwrap();
+    assert_eq!(part.volume, part.total);
+    assert!(!part.in_range(Side::Sell, 96., 97.01));
+    assert!(part.in_range(Side::Sell, 96.99, 97.));
+    let S1Protection::Reviewed(protection) = &part.terminal else {
+        panic!()
+    };
+    assert!(protection.current(LIVE_ACCOUNT, at));
+    assert!(!protection.current(ACCOUNT, at));
+    assert!(!protection.current(LIVE_ACCOUNT, at + chrono::Duration::minutes(5)));
+    let mut p = pb::ProtoOaPosition {
+        position_id: 77,
+        price: Some(100.),
+        stop_loss: Some(101.),
+        money_digits: Some(2),
+        trade_data: pb::ProtoOaTradeData {
+            symbol_id: 1,
+            volume: 900,
+            trade_side: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(protection.matches(&part, Side::Sell, &p));
+    let mut changed = part.clone();
+    changed.first = 96.;
+    assert!(!protection.matches(&changed, Side::Sell, &p));
+    changed = part.clone();
+    changed.limits.min = 100;
+    assert!(!protection.matches(&changed, Side::Sell, &p));
+    p.trade_data.symbol_id = 10027;
+    assert!(!protection.matches(&part, Side::Sell, &p));
+    p.trade_data.symbol_id = 1;
+    p.take_profit = Some(96.);
+    assert!(!protection.matches(&part, Side::Sell, &p));
+    p.take_profit = None;
+    p.swap = -10000;
+    assert!(!protection.matches(&part, Side::Sell, &p));
+    t.0.symbol = "ETHUSD".into();
+    assert!(!t.instrument_matches(1));
+    assert!(t.instrument_matches(10027));
 }
 
 #[derive(Default)]

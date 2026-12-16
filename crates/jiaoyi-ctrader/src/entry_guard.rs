@@ -380,7 +380,7 @@ impl EntryGuard {
         }
         let side = match &self.signal {
             Signal::S1Partial(p) => {
-                if let crate::trading::S1Protection::ReviewedDemo(plan) = &p.terminal {
+                if let crate::trading::S1Protection::Reviewed(plan) = &p.terminal {
                     if !plan.current(self.account_id, now)
                         || !quote.and_then(|q| q.bid.zip(q.ask)).is_some_and(|(b, a)| {
                             b.1 >= plan.reviewed_at && a.1 >= plan.reviewed_at

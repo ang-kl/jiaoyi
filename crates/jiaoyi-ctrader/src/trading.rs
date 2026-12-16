@@ -1246,19 +1246,19 @@ pub struct S1Partial {
 }
 
 /// Ordinary plans require the existing broker TP2. Only the reviewed
-/// demo positions can have a software TP1 with no broker target.
+/// positions can have a software TP1 with no broker target.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum S1Protection {
     Broker(f64),
-    ReviewedDemo(reviewed::Protection),
+    Reviewed(reviewed::Protection),
 }
 
 impl S1Partial {
     pub fn broker_target(&self) -> Option<f64> {
         match self.terminal {
             S1Protection::Broker(price) => Some(price),
-            S1Protection::ReviewedDemo(_) => None,
+            S1Protection::Reviewed(_) => None,
         }
     }
 
@@ -1310,8 +1310,8 @@ impl S1Partial {
                             Side::Sell => self.entry > self.first && self.first > *t,
                         }
                 }
-                S1Protection::ReviewedDemo(plan) => {
-                    guard.account_id == demo_wire::ACCOUNT
+                S1Protection::Reviewed(plan) => {
+                    guard.account_id == plan.account()
                         && valid(self.total)
                         && (self.volume == self.total
                             || (self.volume < self.total && valid(self.total - self.volume)))
@@ -1336,15 +1336,15 @@ pub async fn send_s1_partial<L: Ledger>(
     if guard.account_id != session.account().id() {
         return refuse("S1 TP1 account mismatch").map_err(Into::into);
     }
-    if let S1Protection::ReviewedDemo(_) = &part.terminal {
-        if guard.account_id != demo_wire::ACCOUNT {
-            return refuse("reviewed S1 exit requires the designated Demo account")
+    if let S1Protection::Reviewed(plan) = &part.terminal {
+        if guard.account_id != plan.account() {
+            return refuse("reviewed S1 exit account differs from the approved ticket")
                 .map_err(Into::into);
         }
         let trader = session.trader().await.map_err(|_| Refused {
-            reason: "cannot verify the Demo login for reviewed S1 exit".into(),
+            reason: "cannot verify the broker login for reviewed S1 exit".into(),
         })?;
-        demo::verify_account(&trader).map_err(|reason| Refused { reason })?;
+        reviewed::verify_account(guard.account_id, &trader).map_err(|reason| Refused { reason })?;
     }
     let cmd = Command::Close {
         position_id: part.position_id,

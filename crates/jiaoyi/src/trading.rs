@@ -88,6 +88,9 @@ pub const LEVELS_REFRESH: Duration = Duration::from_secs(30 * 60);
 pub struct Liveness {
     #[serde(skip)]
     pub monitor: crate::fast_monitor::Progress,
+    /// Session-local owner dashboard data, never exposed in public health.
+    #[serde(skip)]
+    pub(crate) adaptive_tp1: HashMap<i64, Value>,
     pub started_at: Option<DateTime<Utc>>,
     pub last_reconcile_run_at: Option<DateTime<Utc>>,
     pub last_quote_at: Option<DateTime<Utc>>,
@@ -1988,7 +1991,7 @@ pub async fn run_session_with_policy(
     let recovery_worker =
         run_authority_recovery(pool, session, recovery_queue.clone(), recovery_rx);
     tokio::pin!(recovery_worker);
-    let (reviews, jobs) = targets::reviewed::desk(env, account_id, deposit.as_deref());
+    let (reviews, jobs) = targets::reviewed::desk(env, account_id, deposit.as_deref(), live);
     let mut book = Book {
         reviews,
         grace: grace_of(&r0),
