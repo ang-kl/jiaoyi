@@ -220,13 +220,26 @@ impl Detector {
         }
         let (side, low, high, obs, session) = if matches!(name, "BTCUSD" | "ETHUSD") {
             let minute = q.at().div_euclid(60_000);
-            let (side, low, high) = self.rolling.get(&id)?.preview(minute + 1)?;
+            let rolling = self.rolling.get(&id)?;
+            let (low, high) = rolling.sizing_range(minute + 1)?;
+            let (side, obs) = match rolling.preview(minute + 1) {
+                Some((Dir::Buy, _, _)) if q.bid > high => (Dir::Buy, q),
+                Some((Dir::Sell, _, _)) if q.ask < low => (Dir::Sell, q),
+                _ => {
+                    // The buy and sell edge have symmetric stop distances.
+                    // This hypothetical quote stays inside this sizing function.
+                    let tick = 10_i64.pow((5 - digits) as u32);
+                    let bid = high.checked_div(tick)?.checked_add(1)?.checked_mul(tick)?;
+                    let ask = bid.checked_add(q.ask - q.bid)?;
+                    (Dir::Buy, Quote { bid, ask, ..q })
+                }
+            };
             let open = DateTime::from_timestamp((minute + 1) * 60, 0)?;
             (
                 side,
                 low,
                 high,
-                q,
+                obs,
                 Session {
                     date: open.date_naive(),
                     open,
@@ -656,15 +669,21 @@ mod tests {
             };
             let (now, q) = quote(sec, bid * 100_000);
             assert!(d.observe(1, "BTCUSD", 2, q, now, true).is_none());
+            assert!(d.observe(2, "BTCUSD", 2, q, now, true).is_none());
         }
         let (now, q) = quote(62 * 60 - 1, 6_045_600_000);
         assert!(d.observe(1, "BTCUSD", 2, q, now, true).is_none());
+        let (_, iq) = quote(62 * 60 - 1, 6_020_000_000);
+        assert!(d.observe(2, "BTCUSD", 2, iq, now, true).is_none());
+        assert!(d.rolling[&2].preview(iq.at() / 60_000 + 1).is_none());
+        assert!(d.preview_stop(2, "BTCUSD", 2, iq, now).is_some());
         let stop = d.preview_stop(1, "BTCUSD", 2, q, now).unwrap();
         assert_eq!(
             d.preview_stop(1, "BTCUSD", 2, q, now + chrono::Duration::seconds(3)),
             None
         );
         let (now, q) = quote(62 * 60, 6_045_600_000);
+        assert!(d.observe(2, "BTCUSD", 2, q, now, true).is_none());
         let event = d.observe(1, "BTCUSD", 2, q, now, true).unwrap();
         assert_eq!(event.signal.unwrap().0.stop_distance, stop);
     }

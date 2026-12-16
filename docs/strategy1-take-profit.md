@@ -80,9 +80,18 @@ exit. The broker continues to hold the existing stop.
   prior close intent. Existing opening plans take precedence. A mismatch
   leaves the position on its usual management path.
 - Each five-minute window needs fresh broker-timestamped quotes, current volume
-  rules, observed commission and enough contiguous M5 bars to compute a
-  20-period Wilder ATR from completed M15 bars. The history worker requests
-  up to six hours. Missing coverage suspends TP1 for that window.
+  rules, observed commission and enough M5 bars to compute a 20-period
+  Wilder ATR from completed M15 bars. The worker requests the last 72 M5
+  trading slots within seven days. It can omit an entire slot only when
+  the instrument calendar confirms it was closed. Without this evidence
+  the slots must be continuous. The review needs at least 63 consecutive
+  scheduled bars through the latest completed slot and enough complete
+  M15 groups. A gap during trading or an incomplete latest slot suspends
+  the review. No price is carried forward.
+- After a scheduled break such as SpotCrude maintenance, the first complete
+  M5 can resume a review. The ATR captures the price gap between complete
+  groups. The trend stays mixed until the directional comparisons fit
+  within uninterrupted trading hours.
 - Strength requires favourable M5, M15, 30-minute and hourly moves with
   retracement at most half an ATR from the last four M15 bars' extreme.
   A full ATR retracement, adverse M15 and 30-minute moves together, or
@@ -138,6 +147,25 @@ ask at or below TP1 can trigger a full exit. There is no size left for
 TP2. A changed minimum, existing broker target or uncertain close prevents
 another close request. The broker stop and normal trailing remain in place.
 
+### Cancelled ETHUSD close (18804)
+
+The dashboard distinguishes cancelled, rejected, unsent, partly filled,
+filled and unresolved requests. The audit exposes the underlying status
+in `close_receipt`. A submitted request remains uncertain until reconciled.
+
+Only the originally reviewed Live ETHUSD short can receive one replacement.
+The original close must be the only close intent for that position. A
+correlated cancellation event, matching receipt with no fill and complete
+broker history must identify the same order with explicit zero executed
+volume. The opening deals must match the filled opening order and original
+size. Missing or conflicting evidence leaves the close on hold.
+
+Reconciliation starts a fresh five-minute review with the usual price,
+cost, size, stop and ownership checks. Recheck the original cancellation
+before the writer runs. A single durable `s1-tp1-recovery:<opening key>`
+limits this to one replacement across restarts, even if that request is
+cancelled. No other position inherits this exception.
+
 ## Adaptive TP2 for five reviewed Demo remainders (18803)
 
 This optional software exit covers the previously reviewed AUDUSD, EURUSD,
@@ -148,6 +176,8 @@ Live accounts and manual positions keep their existing management.
 - Migration 29 adds the TP2 fill type. The feature is off by default. The
   original Demo TP1 file and the separately sealed `JIAOYI_DEMO_S1_TP2_18803`
   receipt file must both match at session startup. Keep both private.
+  The startup count reports configured targets. Confirm each individual
+  review and broker remainder separately before calling an exit armed.
 - Require the exact owned opening, one completed TP1 fill at the reviewed
   price and size, and the exact broker remainder. Any extra close intent
   blocks another exit. Missing proof, changed protection or an existing broker

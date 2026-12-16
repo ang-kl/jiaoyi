@@ -78,3 +78,54 @@ async fn entry_reserve_requires_thirty_dates_and_matching_broker_deals(pool: PgP
         .unwrap()
         .is_empty());
 }
+
+#[sqlx::test(migrator = "MIGRATOR")]
+async fn sydney_reconciles_late_deals_once_without_borrowing_other_positions(pool: PgPool) {
+    sqlx::query("INSERT INTO strategy3_orders(account_id,entry_key,label,prereg_hash,kind,symbol,symbol_id,side,decided_at,volume,detail)
+        VALUES(17,'s3:orb1:17:8:1','jiaoyi-s3','p','open','AUS200',8,'sell',now(),100,
+        '{\"setup\":{\"session\":{\"open\":\"2026-12-16T23:00:00Z\"}}}')").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO strategy3_fills(account_id,entry_key,label,prereg_hash,kind,symbol,outcome,sent_at,decision_price,position_id)
+        SELECT account_id,entry_key,label,prereg_hash,kind,symbol,'filled',decided_at,100,14 FROM strategy3_orders").execute(&pool).await.unwrap();
+    sqlx::query("INSERT INTO trading_events(account_id,entry_key,payload_type,kind,position_id,order_id,deal_id,symbol_id,price,volume,raw,received_at)
+        SELECT account_id,entry_key,1,'ORDER_PARTIAL_FILL',14,15,30,8,99.95,40,''::bytea,now() FROM strategy3_orders").execute(&pool).await.unwrap();
+    let add = "INSERT INTO deals(account_id,deal_id,order_id,position_id,broker_symbol_id,volume,filled_volume,trade_side,deal_status,created_at,executed_at,execution_price,is_closing,raw,fetched_at)
+        VALUES(17,$1,15,$2,8,100,$3,'SELL','FILLED',now(),now(),99.95,$4,''::bytea,now())";
+    for (id, position, volume, closing) in [
+        (30_i64, 14_i64, 40_i64, false),
+        (31, 99, 60, false),
+        (32, 14, 60, true),
+    ] {
+        sqlx::query(add)
+            .bind(id)
+            .bind(position)
+            .bind(volume)
+            .bind(closing)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert!(trading::breakout_entry_profiles(&pool, 17)
+        .await
+        .unwrap()
+        .is_empty());
+    sqlx::query(add)
+        .bind(33_i64)
+        .bind(14_i64)
+        .bind(60_i64)
+        .bind(false)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sample =
+        trading::breakout_entry_profiles(&pool, 17).await.unwrap()[&("AUS200".into(), "sydney")];
+    assert_eq!(sample.priced_fills, 1);
+    assert_eq!(sample.orders_completed_from_deal_history, 1);
+    assert_eq!(sample.measured_bps, None);
+    // A contradictory repeat of a deal is never admissible evidence.
+    sqlx::query("INSERT INTO trading_events(account_id,entry_key,payload_type,kind,position_id,order_id,deal_id,symbol_id,price,volume,raw,received_at)
+        SELECT account_id,entry_key,1,'ORDER_FILLED',14,15,33,8,95.0,60,''::bytea,now() FROM strategy3_orders").execute(&pool).await.unwrap();
+    assert!(trading::breakout_entry_profiles(&pool, 17)
+        .await
+        .unwrap()
+        .is_empty());
+}

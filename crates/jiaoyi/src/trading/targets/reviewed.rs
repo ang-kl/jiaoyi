@@ -115,6 +115,14 @@ pub(in crate::trading) fn desk(
                     }
                 }
             }
+            if env == Environment::Demo {
+                let configured = tickets.iter().filter(|t| t.is_tp2()).count();
+                tracing::info!(
+                    account,
+                    configured,
+                    "Demo TP2 tickets loaded, awaiting position and fill verification"
+                );
+            }
             Some(Desk {
                 account,
                 live: live.clone(),
@@ -131,12 +139,14 @@ pub(in crate::trading) struct Job {
     side: Side,
     grid: VolumeLimits,
     end: DateTime<Utc>,
+    cancelled_order: Option<i64>,
     reply: oneshot::Sender<anyhow::Result<Review>>,
 }
 
 #[derive(Debug)]
 pub(in crate::trading) struct Watch {
     ticket: Ticket,
+    cancelled_order: Option<i64>,
     requested: Option<DateTime<Utc>>,
     pending: Option<oneshot::Receiver<anyhow::Result<Review>>>,
     prepared: Option<Review>,
@@ -153,8 +163,35 @@ pub(super) async fn close_history(
 ) -> Result<HashMap<i64, Vec<sqlx::postgres::PgRow>>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT c.position_id, c.entry_key AS close_key, i.entry_key AS open_key,
-                i.symbol_id, i.side, i.volume AS opened, f.symbol, f.volume AS closed, f.fill_price
+                i.symbol_id, i.side, i.volume AS opened, f.symbol, f.volume AS closed, f.fill_price,
+                c.volume AS requested, receipt.outcome, receipt.volume AS executed,
+                receipt.detail->>'open_entry_key' AS receipt_open,
+                receipt.symbol AS receipt_symbol,
+                ev.filled, ev.has_partial, ev.some_fill, ev.cancelled, ev.refused, ev.rejected,
+                CASE WHEN ev.clean AND ev.cancelled AND ev.order_count=1
+                      AND receipt.kind='tp1' AND receipt.outcome='rejected'
+                      AND receipt.detail->>'client_msg_id'=c.client_msg_id
+                      AND receipt.volume IS NULL AND receipt.fill_price IS NULL
+                     THEN ev.cancel_id END AS cancel_id
          FROM trading_intents c
+         LEFT JOIN strategy1_fills receipt ON receipt.entry_key=c.entry_key
+            AND receipt.account_id=c.account_id AND receipt.position_id=c.position_id
+            AND receipt.label=$4
+         CROSS JOIN LATERAL (
+            SELECT bool_or(e.kind='ORDER_FILLED') AS filled,
+                   bool_or(e.kind='ORDER_PARTIAL_FILL' AND e.volume>0) AS has_partial,
+                   bool_or(e.kind IN ('ORDER_PARTIAL_FILL','ORDER_FILLED') OR e.volume>0) AS some_fill,
+                   bool_or(e.kind='REFUSED_BEFORE_SEND') AS refused,
+                   bool_or(e.kind='ORDER_CANCELLED') AS cancelled,
+                   bool_or(e.kind IN ('ORDER_REJECTED','ORDER_ERROR','ERROR_RES','ORDER_EXPIRED')) AS rejected,
+                   count(DISTINCT e.order_id) AS order_count,
+                   max(e.order_id) FILTER (WHERE e.kind='ORDER_CANCELLED') AS cancel_id,
+                   bool_and(e.client_msg_id IS NOT DISTINCT FROM c.client_msg_id
+                     AND (e.position_id IS NULL OR e.position_id=c.position_id)
+                     AND e.kind IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED','ORDER_CANCELLED')
+                     AND e.deal_id IS NULL AND coalesce(e.volume,0)=0) AS clean
+            FROM trading_events e WHERE e.account_id=c.account_id AND e.entry_key=c.entry_key
+         ) ev
          LEFT JOIN strategy1_fills f ON c.position_id=ANY($3)
               AND f.entry_key=c.entry_key AND f.account_id=c.account_id
               AND f.position_id=c.position_id AND f.volume=c.volume
@@ -193,11 +230,58 @@ pub(super) fn verified_first(ticket: &Ticket, o: &Own, history: &[sqlx::postgres
         && ticket.prior_matches(row.get("opened"), row.get("closed"), row.get("fill_price"))
 }
 
+/// A durable intent alone is never proof of a fill. Late execution events
+/// take precedence over a cancellation when deciding whether to hold.
+pub(super) fn close_state(row: &sqlx::postgres::PgRow) -> &'static str {
+    let event = |field: &str| row.get::<Option<bool>, _>(field) == Some(true);
+    let outcome = row.get::<Option<&str>, _>("outcome");
+    let qty = row.get::<Option<i64>, _>("executed").unwrap_or_default();
+    if event("filled")
+        && outcome == Some("filled")
+        && qty > 0
+        && Some(qty) == row.get::<Option<i64>, _>("requested")
+    {
+        "filled"
+    } else if outcome == Some("partly_filled")
+        || (event("has_partial") && !event("filled"))
+        || (qty > 0 && Some(qty) < row.get::<Option<i64>, _>("requested"))
+    {
+        "partial"
+    } else if event("some_fill") || qty > 0 || outcome == Some("filled") {
+        "uncertain"
+    } else if event("cancelled") {
+        "cancelled"
+    } else if event("rejected") {
+        "rejected"
+    } else if event("refused") {
+        "unsent"
+    } else {
+        "uncertain"
+    }
+}
+
+pub(super) fn cancellation(
+    history: &[sqlx::postgres::PgRow],
+    open: &str,
+    volume: i64,
+) -> Option<i64> {
+    let [r] = history else { return None };
+    (r.get::<&str, _>("close_key") == format!("s1-tp1:{open}")
+        && r.get::<Option<&str>, _>("receipt_open") == Some(open)
+        && r.get::<Option<&str>, _>("receipt_symbol") == Some("ETHUSD")
+        && r.get::<Option<i64>, _>("requested") == Some(volume)
+        && close_state(r) == "cancelled")
+        .then(|| r.get::<Option<i64>, _>("cancel_id"))
+        .flatten()
+        .filter(|id| *id > 0)
+}
+
 pub(super) fn attach(
     ticket: &Ticket,
     o: &mut Own,
     sym: Option<&Sym>,
     attempted: bool,
+    cancelled_order: Option<i64>,
     detail: &mut Value,
 ) -> &'static str {
     let live = ticket.account() == LIVE_ACCOUNT;
@@ -233,8 +317,16 @@ pub(super) fn attach(
         o.review = None;
         return reason;
     }
+    if o.review
+        .as_ref()
+        .is_some_and(|w| w.cancelled_order != cancelled_order)
+    {
+        o.review = None;
+        o.tp1 = None;
+    }
     o.review.get_or_insert_with(|| Watch {
         ticket: ticket.clone(),
+        cancelled_order,
         requested: None,
         pending: None,
         prepared: None,
@@ -278,6 +370,7 @@ impl Trend {
 
 #[derive(Debug)]
 struct Review {
+    recovered: Option<Ticket>,
     trend: Trend,
     atr: f64,
     fee: f64,
@@ -292,29 +385,83 @@ fn sign(side: Side) -> f64 {
     }
 }
 
-// The last 21 *complete* M15 groups seed Wilder ATR(20). The last M5
-// and two fully closed UTC hours confirm direction without a forming bar.
+/// Walk back through 72 trading slots. Only omit whole slots proved closed
+/// by the exact contract. A partial closure still requires an actual bar.
+fn review_slots(
+    calendar: Option<&jiaoyi_ctrader::market_hours::ContractCalendar>,
+    end: DateTime<Utc>,
+) -> Option<Vec<DateTime<Utc>>> {
+    let step = chrono::Duration::minutes(5);
+    let mut slots = Vec::with_capacity(72);
+    let mut at = end;
+    let mut closure: Option<(DateTime<Utc>, DateTime<Utc>)> = None;
+    for _ in 0..7 * 24 * 12 {
+        at -= step;
+        if let Some(cal) = calendar {
+            if closure.is_none_or(|(start, _)| at < start) {
+                closure = if cal.validate(at, Side::Buy).is_ok() {
+                    None
+                } else {
+                    cal.closed_window(at)
+                };
+            }
+            if closure.is_some_and(|(start, until)| start <= at && until >= at + step) {
+                // A watch cannot trade from stale pre-break quotes.
+                if slots.is_empty() {
+                    return None;
+                }
+                continue;
+            }
+        }
+        slots.push(at);
+        if slots.len() == 72 {
+            slots.reverse();
+            return Some(slots);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn trend(
     bars: &[jiaoyi_ctrader::DailyBar],
     end: DateTime<Utc>,
     side: Side,
 ) -> Option<(Trend, f64)> {
+    session_trend(bars, end, side, &review_slots(None, end)?)
+}
+
+// The last 21 *complete* M15 groups seed Wilder ATR(20). The last M5
+// and two fully closed UTC hours confirm direction without a forming bar.
+fn session_trend(
+    bars: &[jiaoyi_ctrader::DailyBar],
+    end: DateTime<Utc>,
+    side: Side,
+    slots: &[DateTime<Utc>],
+) -> Option<(Trend, f64)> {
     let n = bars.len();
     if end.timestamp().rem_euclid(300) != 0 || !(63..=72).contains(&n) {
+        return None;
+    }
+    let expected = slots.get(slots.len().checked_sub(n)?..)?;
+    if expected.last().copied()? + chrono::Duration::minutes(5) != end {
         return None;
     }
     let mut h = Vec::new();
     let mut l = Vec::new();
     let mut c = Vec::new();
     for (i, bar) in bars.iter().enumerate() {
-        if bar.open_time != end - chrono::Duration::minutes(5 * (n - i) as i64)
+        if bar.open_time != expected[i]
             || bar.low <= rust_decimal::Decimal::ZERO
             || bar.low > bar.open.min(bar.close)
             || bar.high < bar.open.max(bar.close)
         {
             return None;
         }
-        if i >= 2 && (bar.open_time.timestamp() + 300).rem_euclid(900) == 0 {
+        if i >= 2
+            && (bar.open_time.timestamp() + 300).rem_euclid(900) == 0
+            && bars[i - 2].open_time + chrono::Duration::minutes(10) == bar.open_time
+        {
             let group = &bars[i - 2..=i];
             h.push(group.iter().map(|b| b.high).max()?.to_f64()?);
             l.push(group.iter().map(|b| b.low).min()?.to_f64()?);
@@ -331,6 +478,12 @@ fn trend(
     let m15 = d * (c[last] - c[last - 1]);
     let m30 = d * (c[last] - c[last - 2]);
     let hour = n - 1 - (end.timestamp().rem_euclid(3600) / 300) as usize;
+    // ATR uses the completed trading groups, including the reopening gap.
+    // Never infer momentum across a scheduled break. Require real elapsed
+    // hours for the direction vote, otherwise review with the mixed profile.
+    if bars[hour - 12].open_time + chrono::Duration::minutes(5 * (n - hour + 12) as i64) != end {
+        return Some((Trend::Mixed, a));
+    }
     let h1 = d * (bars[hour].close - bars[hour - 12].close).to_f64()?;
     let retracement = match side {
         Side::Buy => {
@@ -465,16 +618,41 @@ async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyh
     )
     .await?
     .context("no observed commission for this account and symbol")?;
-    let (raw, more) = session.review_m5_bars(job.id, job.end).await?;
+    let calendar = jiaoyi_ctrader::market_hours::ContractCalendar::from_symbol(s).ok();
+    let slots = review_slots(calendar.as_ref(), job.end)
+        .context("no completed trading slot at review boundary")?;
+    let (raw, more) = session.review_m5_bars(job.id, slots[0], job.end).await?;
     ensure!(!more, "truncated M5 history");
     let mut bars = raw
         .iter()
         .map(|b| jiaoyi_ctrader::decode_bar(b, M5))
         .collect::<Result<Vec<_>, _>>()?;
     bars.sort_by_key(|b| b.open_time);
-    let (trend, atr) =
-        trend(&bars, job.end, job.side).context("incomplete or invalid closed M5 history")?;
+    let (trend, atr) = session_trend(&bars, job.end, job.side, &slots).with_context(|| {
+        format!(
+            "incomplete or invalid closed M5 history ({} bars, {} scheduled slots)",
+            bars.len(),
+            slots.len()
+        )
+    })?;
+    // Keep the bounded broker history read outside the quote loop. Neither a
+    // rejected receipt nor the absence of a working order proves zero fills.
+    let recovered = if let Some(order) = job.cancelled_order {
+        let (orders, deals) = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.authority_history(job.ticket.position()),
+        )
+        .await??;
+        Some(
+            job.ticket
+                .after_zero_fill_cancel(order, job.id, &orders, &deals)
+                .context("TP1 cancellation lacks broker zero-fill proof")?,
+        )
+    } else {
+        None
+    };
     Ok(Review {
+        recovered,
         trend,
         atr,
         fee,
@@ -576,6 +754,7 @@ pub(super) async fn refresh(
                 side: o.side,
                 grid,
                 end,
+                cancelled_order: w.cancelled_order,
                 reply,
             })
             .is_err()
@@ -598,7 +777,12 @@ pub(super) async fn refresh(
         match result {
             Ok(r) => w.prepared = Some(r),
             Err(e) => {
-                desk.publish(o, "held");
+                let state = if w.cancelled_order.is_some() {
+                    "cancelled"
+                } else {
+                    "held"
+                };
+                desk.publish(o, state);
                 d.note(
                     name,
                     kind,
@@ -665,7 +849,10 @@ pub(super) async fn refresh(
     if second {
         detail["tp1_fill"] = json!(w.ticket.floor());
     }
-    o.tp1 = w.ticket.plan(
+    if w.cancelled_order.is_some() != r.recovered.is_some() {
+        return;
+    }
+    o.tp1 = r.recovered.as_ref().unwrap_or(&w.ticket).plan(
         &o.entry_key,
         grid,
         first,
@@ -699,6 +886,52 @@ mod tests {
     use super::*;
     use jiaoyi_ctrader::DailyBar;
     use Trend::{Mixed, Strong, Weak};
+
+    #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
+    async fn late_deals_and_second_intent_end_cancellation_eligibility(pool: PgPool) {
+        sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+            SELECT $1,'s1-tp1:s1:'||n,'msg'||n,'close',n,100,0 FROM generate_series(1,7) n")
+            .bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO strategy1_fills(account_id,entry_key,label,prereg_hash,kind,symbol,position_id,side,outcome,sent_at,volume,detail)
+            SELECT $1,'s1-tp1:s1:'||n,'jiaoyi-s1','test','tp1','ETHUSD',n,'sell',
+                   CASE n WHEN 2 THEN 'filled' WHEN 3 THEN 'partly_filled' ELSE 'rejected' END,
+                   now(),CASE n WHEN 2 THEN 100 WHEN 3 THEN 30 END,
+                   jsonb_build_object('open_entry_key','s1:'||n,'client_msg_id','msg'||n)
+            FROM generate_series(1,5) n").bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO trading_events(account_id,entry_key,client_msg_id,position_id,order_id,payload_type,kind,raw,received_at)
+            SELECT $1,'s1-tp1:s1:'||n,'msg'||n,n,100+n,1,
+                 CASE n WHEN 2 THEN 'ORDER_FILLED' WHEN 4 THEN 'ORDER_REJECTED'
+                        WHEN 6 THEN 'REFUSED_BEFORE_SEND' ELSE 'ORDER_CANCELLED' END,''::bytea,now()
+            FROM generate_series(1,6) n").bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        let rows = close_history(&pool, LIVE_ACCOUNT, &[1, 2, 3, 4, 5, 6, 7], &[])
+            .await
+            .unwrap();
+        for (id, state) in [
+            (1, "cancelled"),
+            (2, "filled"),
+            (3, "partial"),
+            (4, "rejected"),
+            (6, "unsent"),
+            (7, "uncertain"),
+        ] {
+            assert_eq!(close_state(&rows[&id][0]), state);
+        }
+        assert_eq!(cancellation(&rows[&1], "s1:1", 100), Some(101));
+        assert_eq!(cancellation(&rows[&1], "s1:1", 99), None);
+        assert_eq!(cancellation(&rows[&3], "s1:3", 100), None);
+        sqlx::query("INSERT INTO trading_events(account_id,entry_key,client_msg_id,position_id,order_id,payload_type,kind,deal_id,volume,raw,received_at)
+            VALUES($1,'s1-tp1:s1:1','msg1',1,101,1,'ORDER_PARTIAL_FILL',14,20,''::bytea,now())")
+            .bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+            VALUES($1,'s1-tp1-recovery:s1:5','again','close',5,100,0)")
+            .bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        let rows = close_history(&pool, LIVE_ACCOUNT, &[1, 5], &[])
+            .await
+            .unwrap();
+        assert_eq!(close_state(&rows[&1][0]), "partial");
+        assert_eq!(cancellation(&rows[&1], "s1:1", 100), None);
+        assert_eq!(cancellation(&rows[&5], "s1:5", 100), None);
+    }
 
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
     async fn close_history_preserves_uncertainty_and_only_links_proven_first_fills(pool: PgPool) {
@@ -843,6 +1076,61 @@ mod tests {
             price(Side::Sell, 100., 97.5, 1., 2, Strong, Some((Weak, 98.))),
             Some(98.)
         );
+    }
+
+    #[test]
+    fn scheduled_break_extends_only_the_history_and_never_synthesizes_open_bars() {
+        use jiaoyi_ctrader::{
+            market_hours::ContractCalendar,
+            messages::{ProtoOaInterval, ProtoOaSymbol},
+        };
+        let end = "2025-01-06T23:05:00Z".parse::<DateTime<Utc>>().unwrap();
+        let monday = 86400;
+        let c = ContractCalendar::from_symbol(&ProtoOaSymbol {
+            symbol_id: 42,
+            schedule_time_zone: Some("UTC".into()),
+            schedule: vec![
+                ProtoOaInterval {
+                    start_second: 0,
+                    end_second: monday + 22 * 3600,
+                },
+                ProtoOaInterval {
+                    start_second: monday + 23 * 3600,
+                    end_second: 7 * 86400,
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let slots = review_slots(Some(&c), end).unwrap();
+        assert_eq!(slots[0], end - chrono::Duration::hours(7));
+        assert!(review_slots(Some(&c), end - chrono::Duration::minutes(5)).is_none());
+        let mut bars: Vec<_> = slots
+            .iter()
+            .enumerate()
+            .map(|(i, &open_time)| {
+                let x = i as i64 + 100;
+                DailyBar {
+                    open_time,
+                    date: open_time.date_naive(),
+                    tick_volume: 10,
+                    open: x.into(),
+                    low: x.into(),
+                    high: (x + 1).into(),
+                    close: (x + 1).into(),
+                }
+            })
+            .collect();
+        assert_eq!(
+            session_trend(&bars, end, Side::Buy, &slots),
+            Some((Mixed, 3.))
+        );
+        assert!(trend(&bars, end, Side::Buy).is_none());
+        assert!(session_trend(&bars[..71], end, Side::Buy, &slots).is_none());
+        bars.remove(35);
+        assert!(session_trend(&bars, end, Side::Buy, &slots).is_none());
+        bars.insert(35, bars[34].clone());
+        assert!(session_trend(&bars, end, Side::Buy, &slots).is_none());
     }
 
     #[test]

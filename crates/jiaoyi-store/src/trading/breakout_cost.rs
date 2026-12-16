@@ -9,6 +9,7 @@ struct Sample {
     outcomes: BTreeMap<String, usize>,
     days: BTreeSet<NaiveDate>,
     values: Vec<f64>,
+    from_history: usize,
 }
 
 #[derive(Default)]
@@ -64,6 +65,7 @@ pub struct EntrySlippage {
     pub sample_days_utc: usize,
     pub priced_fills: usize,
     pub measured_bps: Option<f64>,
+    pub orders_completed_from_deal_history: usize,
 }
 
 pub type EntryProfiles = BTreeMap<(String, &'static str), EntrySlippage>;
@@ -76,20 +78,44 @@ pub async fn breakout_entry_profiles(
     account: i64,
 ) -> Result<EntryProfiles, sqlx::Error> {
     use sqlx::Row;
+    // A delayed fill can be absent from the execution stream. Only recover
+    // it via a single correlated broker order AND the exact filled position.
+    // Collapse duplicates by deal ID, rejecting conflicting evidence.
     let rows = sqlx::query("SELECT o.symbol, o.detail #>> '{setup,session,open}' AS opened,
-               o.side, f.decision_price, fills.vwap, f.sent_at
+               o.side, f.decision_price, fills.vwap, f.sent_at, fills.recovered
         FROM strategy3_orders o
-        JOIN LATERAL (SELECT decision_price, sent_at FROM strategy3_fills
-            WHERE account_id=o.account_id AND entry_key=o.entry_key AND kind='open' AND outcome='filled'
-            AND decision_price>0 ORDER BY id LIMIT 1) f ON true
+        JOIN LATERAL (SELECT decision_price, sent_at, position_id FROM strategy3_fills
+            WHERE account_id=o.account_id AND entry_key=o.entry_key AND symbol=o.symbol
+              AND kind='open' AND outcome='filled' AND decision_price>0
+              AND sent_at BETWEEN now()-interval '90 days' AND now() ORDER BY id LIMIT 1) f ON true
         JOIN LATERAL (
-            SELECT SUM(e.volume * e.price) / NULLIF(SUM(e.volume),0) AS vwap
-            FROM (SELECT DISTINCT ON (deal_id) volume, price FROM trading_events
-                  WHERE account_id=o.account_id AND entry_key=o.entry_key AND symbol_id=o.symbol_id
-                    AND kind IN ('ORDER_FILLED','ORDER_PARTIAL_FILL') AND deal_id IS NOT NULL
-                  ORDER BY deal_id, id) e
-            HAVING bool_and(e.volume IS NOT NULL AND e.volume > 0 AND e.price IS NOT NULL AND e.price > 0)
-               AND SUM(e.volume)=o.volume
+            WITH events AS (
+                SELECT deal_id, volume, price, order_id, position_id, symbol_id
+                  FROM trading_events
+                 WHERE account_id=o.account_id AND entry_key=o.entry_key
+                   AND kind IN ('ORDER_FILLED','ORDER_PARTIAL_FILL','ORDER_ACCEPTED')
+            ), evidence AS (
+                SELECT deal_id, volume, price, false AS archived FROM events
+                 WHERE deal_id IS NOT NULL AND symbol_id=o.symbol_id
+                UNION ALL
+                SELECT d.deal_id,d.filled_volume,d.execution_price,true FROM deals d
+                 WHERE d.account_id=o.account_id AND d.position_id=f.position_id
+                   AND d.order_id=(SELECT min(order_id) FROM events
+                                    HAVING count(DISTINCT order_id)=1 AND min(order_id)>0)
+                   AND d.broker_symbol_id=o.symbol_id AND d.trade_side=upper(o.side)
+                   AND NOT d.is_closing AND d.deal_status IN ('FILLED','PARTIALLY_FILLED')
+            ), unique_deals AS (
+                SELECT deal_id,min(volume) AS volume,min(price) AS price,
+                       bool_and(archived) AS recovered,
+                       count(DISTINCT volume)=1 AND count(DISTINCT price)=1 AS consistent
+                  FROM evidence GROUP BY deal_id
+            )
+            SELECT SUM(volume * price) / NULLIF(SUM(volume),0) AS vwap, bool_or(recovered) AS recovered
+              FROM unique_deals
+            HAVING bool_and(consistent AND volume>0 AND price>0 AND price<'Infinity'::float8)
+               AND SUM(volume)=o.volume
+               AND (SELECT count(DISTINCT order_id) FROM events)<=1
+               AND NOT EXISTS (SELECT FROM events WHERE symbol_id<>o.symbol_id OR position_id<>f.position_id)
         ) fills ON true
         WHERE o.account_id=$1 AND o.kind='open' AND o.entry_key LIKE 's3:orb1:%'
           AND o.decided_at BETWEEN now()-interval '90 days' AND now()
@@ -119,6 +145,7 @@ pub async fn breakout_entry_profiles(
                 .days
                 .insert(row.get::<DateTime<Utc>, _>("sent_at").date_naive());
             sample.values.push(adverse);
+            sample.from_history += usize::from(row.get::<bool, _>("recovered"));
         }
     }
     Ok(samples
@@ -136,6 +163,7 @@ pub async fn breakout_entry_profiles(
                     sample_days_utc,
                     priced_fills,
                     measured_bps,
+                    orders_completed_from_deal_history: s.from_history,
                 },
             )
         })

@@ -74,10 +74,28 @@ impl Rolling {
     /// Direction if the in-progress minute closed at its latest observed price.
     /// Reading this preview cannot arm a trade or consume the detector.
     pub(super) fn preview(&self, next_minute: i64) -> Option<(Dir, i64, i64)> {
+        let (low, high) = self.compressed_range(next_minute)?;
+        let close = self.bars[61].close;
+        let side = if close > high {
+            Dir::Buy
+        } else if close < low {
+            Dir::Sell
+        } else {
+            return None;
+        };
+        Some((side, low / 2, high / 2 + high % 2))
+    }
+
+    /// Frozen range for estimating the broker size before direction is known.
+    pub(super) fn sizing_range(&self, next_minute: i64) -> Option<(i64, i64)> {
+        let (low, high) = self.compressed_range(next_minute)?;
+        Some((low / 2, high / 2 + high % 2))
+    }
+
+    fn compressed_range(&self, next_minute: i64) -> Option<(i64, i64)> {
         if self.bars.len() != 62 || next_minute < self.rearm_at {
             return None;
         }
-        let decision = self.bars[61];
         let bounds = |start: usize| {
             self.bars
                 .range(start..61)
@@ -87,15 +105,7 @@ impl Rolling {
         };
         let (high, low) = bounds(46);
         let (long_high, long_low) = bounds(1);
-        if high > low && high - low <= (long_high - long_low) / 2 {
-            if decision.close > high {
-                return Some((Dir::Buy, low / 2, high / 2 + high % 2));
-            }
-            if decision.close < low {
-                return Some((Dir::Sell, low / 2, high / 2 + high % 2));
-            }
-        }
-        None
+        (high > low && high - low <= (long_high - long_low) / 2).then_some((low, high))
     }
 
     pub(super) fn observe(&mut self, quote: Quote) -> Option<(Dir, i64, i64)> {

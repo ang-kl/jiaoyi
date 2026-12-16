@@ -26,3 +26,79 @@ for run in $(seq 1 20); do
     --exact opening_range::orb_book_prewarm_dispatches_six_s1 --nocapture --test-threads=1 || exit 1
 done
 ```
+
+## Follow-up 18804 - Rolling entries with seven existing positions
+
+Three recorded BTCUSD attempts needed four sequential batches of margin
+requests during dispatch. Each missed seven held-symbol estimates and one
+candidate size. The original counters group absent and expired estimates
+together for held symbols. They cannot identify the cause of each miss.
+A later refusal also reported a stale bid on a conversion needed for the
+existing book. That quote still has to pass the conversion checks.
+
+The background worker starts at second 52 of the minute. Once a rolling
+range qualifies as compressed, it can price a hypothetical one-tick
+crossing for sizing, even while price remains inside. Only a real crossing
+can generate a signal. The worker asks the broker for up to two adjacent
+volume steps in either direction in the same request. A reused estimate
+must last through the new five-second book. Its original 60-second expiry
+never moves. The actor still sizes at the real crossing and needs the
+exact volume. The three concurrent requests and nine-symbol budget apply.
+
+For an occupied book the actor reads balance and unrealized P&L under
+the account lock at the crossing. Only that attempt can reuse those
+marks. The worker's original snapshot stays unchanged. The final broker
+book and balance checks run alongside any independent conversion calendar
+reads. An account change, expired quote, invalid conversion or failed
+250% stressed margin check still prevents a send. Compare
+`prepared_symbols` and `estimates_expired_at_crossing` with the per-symbol
+miss reasons in `ORB margin diagnostics`.
+
+### Simulated dispatch results
+
+The fixture uses seven S1 holdings, a BTCUSD estimate one volume step away
+from the final size, estimates with 1.5 seconds left before renewal, 440 ms
+margin RPCs and 380 ms account reads during dispatch. Times start at quote
+injection and end at arrival at the simulated broker. They exclude advance
+preparation, acknowledgements and fills.
+
+| Fixture | Samples | Median | Nearest-rank p95 | Maximum | Margin RPCs at dispatch |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Refreshed estimates, first run | 20 | 820.5 ms | 871 ms | 902 ms | 0 |
+| Refreshed estimates, repeat | 20 | 808.5 ms | 868 ms | 893 ms | 0 |
+
+All 40 runs used eight exact estimates. The minimum-size control missed
+eight estimates and expired after 2,599 ms with no send. A separate
+six-position control with cached margins and 1,200 ms account reads
+also expired without sending. These observations do not establish a
+production p95 or the profitability of any missed trade.
+
+Use a disposable PostgreSQL instance with `DATABASE_URL` set for SQLx.
+The two series above used separate invocations for each observation.
+
+```sh
+cargo test --locked -p jiaoyi --test strategy3 -- opening_range:: --test-threads=1
+for run in $(seq 1 20); do
+  cargo test --locked -p jiaoyi --test strategy3 -- \
+    --exact opening_range::seven_held_refreshes_dying_receipts_and_handles_one_step_drift \
+    --nocapture --test-threads=1 || exit 1
+done
+```
+
+### Interpreting the Sydney cost check
+
+For AUS200 and other opening ranges, the 90-day sample can now recover
+missing execution prices from broker deal history for a matched opening
+order, position, side, account and symbol. Count each deal once. Reject
+conflicting prices, quantities or incomplete totals. The sample exposes
+`orders_completed_from_deal_history`. Entry slippage uses the measured
+adverse 95th percentile only after 30 distinct UTC trading dates in the
+same account, instrument and session. Below that minimum the 3.74 bp
+entry allowance remains in effect. The exit allowance stays at 3.74 bp.
+
+Compare `pricing.entry_slippage_ceiling_bps` with `pricing.entry_bps`.
+The ceiling is exclusive because total cost must stay below the initial
+risk distance. A nonpositive ceiling means even a zero entry allowance
+would fail. The first markout can include `entry_latency_proxy`, a signed
+same-side quote move observed 1 to 2 seconds after the crossing. It
+cannot establish a fill and never enters the reserve calculation.

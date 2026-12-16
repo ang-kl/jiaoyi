@@ -27,6 +27,46 @@ fn crossing() -> (FeedEvent, Quote) {
 }
 
 #[test]
+fn quote_latency_proxy_uses_first_eligible_entry_side_once_and_is_never_a_fill() {
+    let (event, q) = crossing();
+    let (tx, mut rx) = mpsc::channel(8);
+    let mut m = Markouts::new(12, &tx);
+    let at = event.trigger_at.unwrap();
+    m.start(&event, q, 5, None);
+    rx.try_recv().unwrap();
+    for (delay, bid) in [
+        (999, 5_199_990),
+        (1001, 5_199_480),
+        (1500, 5_190_000),
+        (5000, 5_199_000),
+        (30000, 5_200_000),
+    ] {
+        let now = at + chrono::Duration::milliseconds(delay);
+        let t = now.timestamp_millis();
+        m.observe(
+            42,
+            "XAGUSD",
+            5,
+            Quote {
+                bid,
+                ask: q.ask + 5000,
+                bid_ms: t,
+                ask_ms: t,
+            },
+            now,
+        );
+    }
+    let first = rx.try_recv().unwrap().detail;
+    assert_eq!(first["entry_latency_proxy"]["delay_ms"], 1001);
+    assert_eq!(first["entry_latency_proxy"]["adverse_bps"], 1.0);
+    assert_eq!(
+        first["entry_latency_proxy"]["basis"],
+        "same_side_quote_only"
+    );
+    assert!(rx.try_recv().unwrap().detail["entry_latency_proxy"].is_null());
+}
+
+#[test]
 fn no_signal_does_not_create_a_hypothetical_trade() {
     let (tx, mut rx) = mpsc::channel(4);
     let mut recorder = Markouts::new(11, &tx);

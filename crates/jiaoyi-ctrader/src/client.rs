@@ -1441,12 +1441,13 @@ impl AccountSession<'_> {
     pub async fn review_m5_bars(
         &self,
         symbol_id: i64,
+        start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<(Vec<ProtoOaTrendbar>, bool), ClientError> {
         self.trendbars(
             symbol_id,
             ProtoOaTrendbarPeriod::M5,
-            end - chrono::Duration::hours(6),
+            start.max(end - chrono::Duration::days(7)),
             end - chrono::Duration::milliseconds(1),
         )
         .await

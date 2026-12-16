@@ -1266,8 +1266,23 @@ impl S1Partial {
         matches!(&self.terminal, S1Protection::Reviewed(p) if p.is_tp2())
     }
 
+    pub fn cancelled_order(&self) -> Option<i64> {
+        match &self.terminal {
+            S1Protection::Reviewed(p) => p.cancelled_order(),
+            S1Protection::Broker(_) => None,
+        }
+    }
+
     pub fn key(&self) -> String {
-        let stage = if self.is_tp2() { "tp2" } else { "tp1" };
+        // No order ID or attempt counter in the key. A second cancellation,
+        // restart or lost response can never authorize a third submission.
+        let stage = if self.cancelled_order().is_some() {
+            "tp1-recovery"
+        } else if self.is_tp2() {
+            "tp2"
+        } else {
+            "tp1"
+        };
         format!("s1-{stage}:{}", self.open_key)
     }
 
