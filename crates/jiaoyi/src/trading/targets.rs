@@ -1,5 +1,6 @@
-//! Optional Strategy 1 exits. The entry intent fixes the entire plan before
-//! dispatch. Later settings, trailing stops and restarts cannot move targets.
+//! Optional Strategy 1 exits. Opening plans are immutable. The reviewed
+//! Demo batch only applies to positions with no opening plan.
+pub(super) mod reviewed;
 use super::*;
 use jiaoyi_core::settings::{Scope, Snapshot};
 use jiaoyi_ctrader::entry_guard::{EntryGuard, Signal, MAX_QUOTE_AGE};
@@ -128,7 +129,7 @@ pub(super) struct Audit {
     pub detail: Value,
 }
 
-// One bounded read per nonempty reconciliation. A durable close intent includes
+// Bounded reads per nonempty reconciliation. A durable close intent includes
 // uncertain and partial results, even if the process lost the reply.
 pub(super) async fn audit(
     pool: &PgPool,
@@ -143,35 +144,61 @@ pub(super) async fn audit(
     let rows = sqlx::query("SELECT i.entry_key, i.s1_take_profit,
         EXISTS (SELECT FROM trading_intents c WHERE c.entry_key='s1-tp1:' || i.entry_key) AS attempted
         FROM trading_intents i WHERE i.account_id=$1 AND i.kind='open'
-            AND i.entry_key=ANY($2) AND i.s1_take_profit IS NOT NULL")
-        .bind(account).bind(&keys).fetch_all(pool).await?;
+            AND i.entry_key=ANY($2) AND (i.s1_take_profit IS NOT NULL OR $3)")
+        .bind(account).bind(&keys).bind(book.reviews.is_some()).fetch_all(pool).await?;
     let plans: HashMap<String, _> = rows
         .into_iter()
         .map(|r| {
             (
                 r.get("entry_key"),
                 (
-                    r.get::<Value, _>("s1_take_profit"),
+                    r.get::<Option<Value>, _>("s1_take_profit"),
                     r.get::<bool, _>("attempted"),
                 ),
             )
         })
         .collect();
+    let closed = if book.reviews.is_some() {
+        let ids: Vec<_> = book.own.keys().copied().collect();
+        sqlx::query_scalar::<_, i64>(
+            "SELECT DISTINCT position_id FROM trading_intents
+            WHERE account_id=$1 AND kind='close' AND position_id=ANY($2)",
+        )
+        .bind(account)
+        .bind(&ids)
+        .fetch_all(pool)
+        .await?
+    } else {
+        Vec::new()
+    };
     let mut reports = Vec::new();
     for o in book.own.values_mut() {
-        o.tp1 = None;
         let sym = syms.get(&o.symbol_id);
         let plan = plans.get(&o.entry_key);
         let mut detail = json!({"position_id":o.position_id,"open_entry_key":o.entry_key,
             "side":o.side,"volume":o.volume,"entry":o.entry,"stop_loss":o.stop,
             "broker_tp":o.broker_tp,"plan":plan.map(|x| &x.0)});
-        let state = match plan {
-            None if o.broker_tp.is_some() => "existing_broker_target",
-            None => "trailing_only_no_target_plan",
-            Some((raw, attempted)) => match serde_json::from_value::<Plan>(raw.clone()) {
-                Ok(plan) => evaluate(o, sym.and_then(|s| s.limits), plan, *attempted, &mut detail),
-                Err(_) => "unreadable_target_plan",
-            },
+        let review = book
+            .reviews
+            .as_ref()
+            .and_then(|desk| desk.ticket(o.position_id))
+            .filter(|_| matches!(plan, Some((None, _))));
+        let state = if let Some(ticket) = review {
+            let attempted = matches!(plan, Some((_, true))) || closed.contains(&o.position_id);
+            reviewed::attach(ticket, o, sym, attempted, &mut detail)
+        } else {
+            o.review = None;
+            o.tp1 = None;
+            match plan {
+                None | Some((None, _)) if o.broker_tp.is_some() => "existing_broker_target",
+                None | Some((None, _)) => "trailing_only_no_target_plan",
+                Some((Some(raw), attempted)) => match serde_json::from_value::<Plan>(raw.clone()) {
+                    Ok(plan) => {
+                        evaluate(o, sym.and_then(|s| s.limits), plan, *attempted, &mut detail)
+                    }
+                    Err(_) => "unreadable_target_plan",
+                },
+            }
         };
         let sl = if o.stop.is_some_and(|p| p.is_finite() && p > 0.0) {
             "present"
@@ -232,7 +259,7 @@ fn evaluate(
         volume,
         limits,
         first,
-        terminal: actual,
+        terminal: gate::S1Protection::Broker(actual),
     });
     "tp2_verified_tp1_armed"
 }
@@ -245,6 +272,15 @@ pub(super) async fn manage(
     sym: &Sym,
     book: &mut Book,
 ) -> anyhow::Result<bool> {
+    if let Some(desk) = &book.reviews {
+        for o in book
+            .own
+            .values_mut()
+            .filter(|o| o.symbol_id == sym.id && o.review.is_some())
+        {
+            reviewed::refresh(ctx, d, sym, o, desk).await;
+        }
+    }
     let Some(o) = book
         .own
         .values_mut()
@@ -257,7 +293,11 @@ pub(super) async fn manage(
     let Some(part) = &o.tp1 else { return Ok(false) };
     // The common path is a quote outside the TP1 band. Avoid constructing
     // a full refusal receipt for every such tick.
-    let quote = conn.quote_snapshot(account, sym.id);
+    let quote = if part.broker_target().is_some() {
+        conn.quote_snapshot(account, sym.id)
+    } else {
+        conn.broker_dated_quote_snapshot(account, sym.id)
+    };
     let bid = quote.as_ref().and_then(|q| q.bid.map(|x| x.0));
     let ask = quote.as_ref().and_then(|q| q.ask.map(|x| x.0));
     if !bid
@@ -289,7 +329,7 @@ pub(super) async fn manage(
     }
     let key = part.key();
     let detail = json!({"entry_key":key,"open_entry_key":o.entry_key,"position_id":o.position_id,
-        "tp1":part.first,"tp2":part.terminal,"volume":part.volume,"bid":bid,"ask":ask});
+        "tp1":part.first,"tp2":part.broker_target(),"volume":part.volume,"bid":bid,"ask":ask});
     let r = rules(ctx.pool, account, ctx.env).await?;
     let policy = Policy {
         edge: edge_gate(ctx.pool, &r).await?,
@@ -313,8 +353,15 @@ pub(super) async fn manage(
                 name,
                 "tp1",
                 &format!(
-                    "position {} partial close {}: {:?}",
-                    o.position_id, part.volume, sent.outcome
+                    "position {} {} close {}: {:?}",
+                    o.position_id,
+                    if part.volume == part.total {
+                        "full"
+                    } else {
+                        "partial"
+                    },
+                    part.volume,
+                    sent.outcome
                 ),
                 detail.clone(),
             )
@@ -343,6 +390,7 @@ pub(super) async fn manage(
             // Re-arm only after the next broker reconciliation finds no
             // durable intent. A refusal must never silence the trailing stop.
             o.tp1 = None;
+            o.review = None;
             Ok(false)
         }
         Err(e) => Err(e.into()),

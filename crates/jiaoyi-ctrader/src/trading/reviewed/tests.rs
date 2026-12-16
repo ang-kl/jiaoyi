@@ -1,0 +1,298 @@
+use super::*;
+use crate::{
+    entry_guard::{EntryGuard, Signal, MAX_QUOTE_AGE},
+    testkit::FakeBroker,
+    trading::{
+        send_s1_partial, EventRecord, Intent, IntentWrite, Ledger, ManagementAuthority, Policy,
+        HEDGED,
+    },
+};
+use jiaoyi_core::{allowlist::Allowlist, secret::Secret};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
+
+const GRID: VolumeLimits = VolumeLimits {
+    min: 100,
+    step: 100,
+    max: None,
+    digits: 2,
+};
+const COST: Charges = Charges {
+    swap_cost: 0.,
+    commission: 0.,
+};
+
+fn ticket() -> Ticket {
+    Ticket(Row {
+        position: 77,
+        symbol: "EURUSD".into(),
+        buy: true,
+        entry_e5: 10_000_000,
+        lot_size: 10_000,
+        volume: 900,
+        max_close: 600,
+        stop_e5: 9_700_000,
+        target_e5: 10_300_000,
+    })
+}
+
+fn window() -> DateTime<Utc> {
+    DateTime::from_timestamp(Utc::now().timestamp().div_euclid(300) * 300, 0).unwrap()
+}
+
+#[test]
+fn require_exact_batch_and_protected_position() {
+    assert!(tickets("[]").is_none());
+    assert!(tickets(&format!("[{}]", ["{}"; 8].join(","))).is_none());
+    let t = ticket();
+    assert!(t.matches(77, Side::Buy, Some(100.), 900, Some(97.)));
+    assert!(!t.matches(78, Side::Buy, Some(100.), 900, Some(97.)));
+    assert!(!t.matches(77, Side::Sell, Some(100.), 900, Some(97.)));
+    assert!(!t.matches(77, Side::Buy, Some(100.01), 900, Some(97.)));
+    assert!(!t.matches(77, Side::Buy, Some(100.), 800, Some(97.)));
+    assert!(!t.matches(77, Side::Buy, Some(100.), 900, None));
+    assert!(!t.matches(77, Side::Buy, Some(100.), 900, Some(96.99)));
+}
+
+#[test]
+fn rounds_and_tests_both_legs_within_the_limit() {
+    let t = ticket();
+    let size = |stop, fraction, fee, cost| {
+        t.plan("s1:test", GRID, 103., stop, fraction, window(), fee, cost)
+            .map(|p| p.volume)
+    };
+    assert_eq!(size(99., 1. / 3., 0., COST), Some(300));
+    assert_eq!(size(99., 2. / 3., 0., COST), Some(600));
+    // At a worse stop the smaller slice would lose money after slippage.
+    assert_eq!(size(97., 1. / 3., 0., COST), Some(500));
+    assert_eq!(size(97., 1. / 3., 0.2, COST), Some(600));
+    assert_eq!(size(97., 1. / 3., 1., COST), None);
+    assert_eq!(
+        size(
+            97.,
+            1. / 3.,
+            0.,
+            Charges {
+                swap_cost: 9.,
+                ..COST
+            }
+        ),
+        None
+    );
+    assert_eq!(
+        size(
+            97.,
+            1. / 3.,
+            0.,
+            Charges {
+                commission: 5.,
+                ..COST
+            }
+        ),
+        None
+    );
+    assert_eq!(size(96., 0.5, 0., COST), None);
+    assert!(t
+        .plan("s1:test", GRID, 102.99, 99., 0.5, window(), 0., COST)
+        .is_none());
+    assert!(t
+        .plan("s1:test", GRID, 103.001, 99., 0.5, window(), 0., COST)
+        .is_none());
+    let grid = VolumeLimits { min: 500, ..GRID };
+    assert!(t
+        .plan("s1:test", grid, 103., 99., 0.5, window(), 0., COST)
+        .is_none());
+    let mut full = t;
+    full.0.max_close = 900;
+    assert_eq!(
+        full.plan("s1:test", grid, 103., 99., 0.5, window(), 0., COST)
+            .unwrap()
+            .volume,
+        900
+    );
+}
+
+#[test]
+fn reviewed_quote_side_and_expiry_are_strict() {
+    let at = window();
+    let p = ticket()
+        .plan("s1:test", GRID, 103., 99., 0.33, at, 0., COST)
+        .unwrap();
+    let S1Protection::ReviewedDemo(ref review) = p.terminal else {
+        panic!()
+    };
+    assert!(review.current(ACCOUNT, at));
+    assert!(!review.current(ACCOUNT + 1, at));
+    assert!(!review.current(ACCOUNT, at - chrono::Duration::seconds(1)));
+    assert!(!review.current(ACCOUNT, at + chrono::Duration::minutes(5)));
+    let guard = EntryGuard {
+        connection_generation: 1,
+        account_revision: 1,
+        account_id: ACCOUNT,
+        symbol_id: 22,
+        side: Side::Buy,
+        cost: None,
+        signal: Signal::S1Partial(p.clone()),
+        expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
+    };
+    let mut quote = crate::entry_guard::Quote {
+        bid: Some((103., at)),
+        ask: Some((103.01, at - chrono::Duration::milliseconds(1))),
+    };
+    let check =
+        |q: &crate::entry_guard::Quote| guard.validate(Some(q), 1, at, tokio::time::Instant::now());
+    assert!(check(&quote).is_err());
+    quote.ask = Some((103.01, at));
+    assert!(check(&quote).is_ok());
+    assert!(!p.in_range(Side::Buy, 102.99, 103.01));
+    assert!(p.in_range(Side::Buy, 103., 103.01));
+    let mut t = ticket();
+    t.0.buy = false;
+    t.0.stop_e5 = 10_100_000;
+    t.0.target_e5 = 9_700_000;
+    let p = t
+        .plan("s1:test", GRID, 97., 101., 0.5, at, 0., COST)
+        .unwrap();
+    assert!(!p.in_range(Side::Sell, 96.99, 97.01));
+    assert!(p.in_range(Side::Sell, 96.99, 97.));
+}
+
+#[derive(Default)]
+struct Log(Mutex<Vec<String>>);
+
+impl Ledger for Log {
+    fn admission_namespace(&self) -> String {
+        format!("reviewed-{self:p}")
+    }
+    async fn margin_floor_pct(&self, _: i64) -> Result<f64, String> {
+        Ok(250.)
+    }
+    async fn owns_position(&self, id: i64, pos: i64) -> Result<bool, String> {
+        Ok(id == ACCOUNT && pos == 77)
+    }
+    async fn management_authority(&self, id: i64, pos: i64) -> Result<ManagementAuthority, String> {
+        assert!(self.owns_position(id, pos).await?);
+        Ok(ManagementAuthority {
+            entry_key: "s1:test".into(),
+            symbol_id: 22,
+            side: Side::Buy,
+            remaining_volume: 900,
+        })
+    }
+    async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
+        let mut keys = self.0.lock().unwrap();
+        if keys.contains(&i.entry_key) {
+            return Ok(IntentWrite::AlreadyRecorded);
+        }
+        keys.push(i.entry_key.clone());
+        Ok(IntentWrite::Recorded)
+    }
+    async fn record_event(&self, _: &EventRecord) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn writer_checks_broker_protection_and_closes_once_leaving_the_stop() {
+    let position = pb::ProtoOaPosition {
+        position_id: 77,
+        position_status: 1,
+        price: Some(100.),
+        stop_loss: Some(99.),
+        money_digits: Some(2),
+        trade_data: pb::ProtoOaTradeData {
+            symbol_id: 22,
+            volume: 900,
+            trade_side: 1,
+            label: Some("jiaoyi-s1".into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let broker = FakeBroker {
+        account_id: ACCOUNT,
+        trader: Some(pb::ProtoOaTrader {
+            ctid_trader_account_id: ACCOUNT,
+            trader_login: Some(crate::trading::demo::LOGIN),
+            account_type: Some(HEDGED),
+            access_rights: Some(0),
+            ..Default::default()
+        }),
+        positions: Default::default(),
+        pending_entries: Some(Default::default()), // fixture includes broker timestamps
+        quotes: HashMap::from([(22, vec![(Some(10_300_000), Some(10_301_000))])]),
+        ..Default::default()
+    };
+    let positions = broker.positions.clone();
+    positions.lock().unwrap().push(position.clone());
+    let (conn, log) = broker.spawn();
+    let allow = Allowlist::parse(Some(&ACCOUNT.to_string())).unwrap();
+    conn.application_auth("id", &Secret::new("secret"))
+        .await
+        .unwrap();
+    let s = conn
+        .account_auth(&allow.permit(ACCOUNT).unwrap(), &Secret::new("tok"))
+        .await
+        .unwrap();
+    let mut spots = conn.spot_events();
+    s.subscribe_spots(&[22]).await.unwrap();
+    spots.recv().await.unwrap();
+    let ledger = Log::default();
+    let policy = Policy {
+        edge: Ok(()),
+        max_risk: f64::INFINITY,
+    };
+    let guard = || EntryGuard {
+        connection_generation: conn.entry_generation(),
+        account_revision: conn.entry_revision(ACCOUNT),
+        account_id: ACCOUNT,
+        symbol_id: 22,
+        side: Side::Buy,
+        cost: None,
+        signal: Signal::S1Partial(
+            ticket()
+                .plan("s1:test", GRID, 103., 99., 1. / 3., window(), 0., COST)
+                .unwrap(),
+        ),
+        expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
+    };
+    let send =
+        async |g| send_s1_partial(&s, &allow, &ledger, &policy, &g, Duration::from_secs(1)).await;
+    for changed in [
+        pb::ProtoOaPosition {
+            take_profit: Some(106.),
+            ..position.clone()
+        },
+        pb::ProtoOaPosition {
+            stop_loss: Some(98.),
+            ..position.clone()
+        },
+        pb::ProtoOaPosition {
+            swap: -9_999,
+            ..position.clone()
+        },
+        pb::ProtoOaPosition {
+            trade_data: pb::ProtoOaTradeData {
+                label: None,
+                ..position.trade_data.clone()
+            },
+            ..position.clone()
+        },
+    ] {
+        positions.lock().unwrap()[0] = changed;
+        assert!(send(guard()).await.is_err());
+    }
+    assert!(log.lock().unwrap().closes.is_empty());
+    assert!(ledger.0.lock().unwrap().is_empty());
+    positions.lock().unwrap()[0] = position.clone();
+    send(guard()).await.unwrap();
+    assert_eq!(positions.lock().unwrap()[0].trade_data.volume, 600);
+    assert_eq!(positions.lock().unwrap()[0].stop_loss, Some(99.));
+    // Simulate stale broker state after reconnect. Durable intent wins.
+    positions.lock().unwrap()[0] = position;
+    assert!(send(guard()).await.is_err());
+    assert_eq!(*ledger.0.lock().unwrap(), ["s1-tp1:s1:test"]);
+    let sent = log.lock().unwrap();
+    assert_eq!(sent.closes.len(), 1);
+    assert_eq!(sent.closes[0].volume, 300);
+    assert!(sent.amends.is_empty());
+}

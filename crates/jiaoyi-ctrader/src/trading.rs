@@ -41,6 +41,7 @@ pub mod demo;
 mod demo_wire;
 pub mod orb;
 mod pair;
+pub mod reviewed;
 use pair::metals_peer_id;
 pub(crate) use pair::PairBook;
 pub use pair::{s3_peer_reservations, S3BookProof};
@@ -1241,10 +1242,26 @@ pub struct S1Partial {
     pub volume: i64,
     pub limits: VolumeLimits,
     pub first: f64,
-    pub terminal: f64,
+    pub terminal: S1Protection,
+}
+
+/// Ordinary plans require the existing broker TP2. Only the reviewed
+/// demo positions can have a software TP1 with no broker target.
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum S1Protection {
+    Broker(f64),
+    ReviewedDemo(reviewed::Protection),
 }
 
 impl S1Partial {
+    pub fn broker_target(&self) -> Option<f64> {
+        match self.terminal {
+            S1Protection::Broker(price) => Some(price),
+            S1Protection::ReviewedDemo(_) => None,
+        }
+    }
+
     pub fn key(&self) -> String {
         format!("s1-tp1:{}", self.open_key)
     }
@@ -1253,8 +1270,8 @@ impl S1Partial {
     /// close when a gap has taken the executable side straight through it.
     pub fn in_range(&self, side: Side, bid: f64, ask: f64) -> bool {
         match side {
-            Side::Buy => bid >= self.first && bid < self.terminal,
-            Side::Sell => ask <= self.first && ask > self.terminal,
+            Side::Buy => bid >= self.first && self.broker_target().is_none_or(|t| bid < t),
+            Side::Sell => ask <= self.first && self.broker_target().is_none_or(|t| ask > t),
         }
     }
 
@@ -1277,16 +1294,29 @@ impl S1Partial {
             && p.price == Some(self.entry)
             && a.remaining_volume == self.total
             && valid(self.volume)
-            && self.volume < self.total
-            && valid(self.total - self.volume)
             && p.stop_loss.is_some_and(|s| s.is_finite() && s > 0.0)
-            && p.take_profit == Some(self.terminal)
-            && [self.entry, self.first, self.terminal]
+            && [self.entry, self.first]
                 .iter()
                 .all(|x| x.is_finite() && *x > 0.0)
-            && match a.side {
-                Side::Buy => self.entry < self.first && self.first < self.terminal,
-                Side::Sell => self.entry > self.first && self.first > self.terminal,
+            && match &self.terminal {
+                S1Protection::Broker(t) => {
+                    self.volume < self.total
+                        && valid(self.total - self.volume)
+                        && t.is_finite()
+                        && *t > 0.0
+                        && p.take_profit == Some(*t)
+                        && match a.side {
+                            Side::Buy => self.entry < self.first && self.first < *t,
+                            Side::Sell => self.entry > self.first && self.first > *t,
+                        }
+                }
+                S1Protection::ReviewedDemo(plan) => {
+                    guard.account_id == demo_wire::ACCOUNT
+                        && valid(self.total)
+                        && (self.volume == self.total
+                            || (self.volume < self.total && valid(self.total - self.volume)))
+                        && plan.matches(self, a.side, p)
+                }
             }
     }
 }
@@ -1305,6 +1335,16 @@ pub async fn send_s1_partial<L: Ledger>(
     };
     if guard.account_id != session.account().id() {
         return refuse("S1 TP1 account mismatch").map_err(Into::into);
+    }
+    if let S1Protection::ReviewedDemo(_) = &part.terminal {
+        if guard.account_id != demo_wire::ACCOUNT {
+            return refuse("reviewed S1 exit requires the designated Demo account")
+                .map_err(Into::into);
+        }
+        let trader = session.trader().await.map_err(|_| Refused {
+            reason: "cannot verify the Demo login for reviewed S1 exit".into(),
+        })?;
+        demo::verify_account(&trader).map_err(|reason| Refused { reason })?;
     }
     let cmd = Command::Close {
         position_id: part.position_id,

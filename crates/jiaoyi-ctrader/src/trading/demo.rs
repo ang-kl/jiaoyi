@@ -21,9 +21,12 @@ pub trait DemoLedger: Ledger {
     ) -> impl Future<Output = Result<(), String>> + Send;
 }
 
-fn verify_account(t: &pb::ProtoOaTrader) -> Result<(), String> {
+pub(super) const LOGIN: i64 = 5_203_012;
+
+/// Check the broker's current Demo identity and account permissions.
+pub fn verify_account(t: &pb::ProtoOaTrader) -> Result<(), String> {
     if t.ctid_trader_account_id != ACCOUNT
-        || t.trader_login != Some(5_203_012)
+        || t.trader_login != Some(LOGIN)
         || t.account_type != Some(super::HEDGED)
         || t.access_rights != Some(0)
     {

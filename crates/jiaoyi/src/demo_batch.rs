@@ -28,7 +28,7 @@ use crate::{
 const DEADLINE: &str = "2026-12-14T15:30:00Z";
 const BATCH: &str = "p20261214-2155";
 
-fn demo_grant(grant: &jiaoyi_ctrader::TokenGrant) -> bool {
+pub(crate) fn demo_grant(grant: &jiaoyi_ctrader::TokenGrant) -> bool {
     let mut matches = grant.accounts.iter().filter(|a| a.ctid == ACCOUNT);
     grant.permission_scope.as_deref() == Some("SCOPE_TRADE")
         && matches.next().is_some_and(|a| {
