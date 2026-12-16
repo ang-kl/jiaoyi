@@ -1,21 +1,73 @@
-//! One private list of eight already-open S1 positions. Historical work runs
+//! Two independently sealed batches of open S1 positions. Historical work runs
 //! alongside the account loop. The quote path only polls a bounded mailbox.
 use super::*;
 use anyhow::{ensure, Context};
-use gate::reviewed::{tickets, Ticket};
+use gate::reviewed::{self as sealed, Ticket, LIVE_ACCOUNT};
 use jiaoyi_ctrader::messages::ProtoOaTrendbarPeriod::M5;
 use tokio::sync::{mpsc, oneshot};
 
-const VAR: &str = "JIAOYI_DEMO_S1_TP1_18798";
+const LIVE_VAR: &str = "JIAOYI_LIVE_S1_TP1_18801";
+const DEMO_VAR: &str = "JIAOYI_DEMO_S1_TP1_18798";
 
 pub(in crate::trading) struct Desk {
-    tickets: [Ticket; 8],
+    account: i64,
+    live: LivenessMap,
+    tickets: Vec<Ticket>,
     jobs: mpsc::Sender<Job>,
 }
 
+impl Drop for Desk {
+    fn drop(&mut self) {
+        beat(&self.live, self.account, |l| l.adaptive_tp1.clear());
+    }
+}
+
 impl Desk {
+    pub(super) fn forget(&self, id: i64) {
+        beat(&self.live, self.account, |l| {
+            l.adaptive_tp1.remove(&id);
+        });
+    }
+
+    pub(super) fn retain_owned(&self, owned: &HashMap<i64, Own>) {
+        beat(&self.live, self.account, |l| {
+            l.adaptive_tp1.retain(|id, _| owned.contains_key(id))
+        });
+    }
+
+    // A private display copy only. Never poll the broker or reconstruct a
+    // price from decision logs, which intentionally suppress repeats.
+    pub(super) fn publish(&self, o: &Own, state: &'static str) {
+        let mut view = json!({"state":state, "entry_key":o.entry_key, "symbol_id":o.symbol_id,
+            "entry":o.entry,"side":o.side, "volume":o.volume});
+        if state == "reviewed" {
+            let (Some(part), Some(w)) = (&o.tp1, &o.review) else {
+                return;
+            };
+            let Some((end, trend, _)) = w.last else {
+                return;
+            };
+            view["level"] = json!(format!("{:.*}", part.limits.digits as usize, part.first));
+            view["lots"] = json!(part.volume as f64 / w.ticket.lot_size() as f64);
+            view["full"] = json!(part.volume == part.total);
+            view["trend"] = json!(format!("{trend:?}"));
+            view["until"] = json!(end + chrono::Duration::minutes(5));
+        }
+        beat(&self.live, self.account, |l| {
+            l.adaptive_tp1.insert(o.position_id, view);
+        });
+    }
+
     pub(in crate::trading) fn ticket(&self, id: i64) -> Option<&Ticket> {
         self.tickets.iter().find(|t| t.position() == id)
+    }
+}
+
+fn selected(env: Environment, account: i64, deposit: Option<&str>) -> Option<&'static str> {
+    match (env, account, deposit) {
+        (Environment::Demo, demo::ACCOUNT, Some("USD")) => Some(DEMO_VAR),
+        (Environment::Live, LIVE_ACCOUNT, Some("USD")) => Some(LIVE_VAR),
+        _ => None,
     }
 }
 
@@ -23,18 +75,26 @@ pub(in crate::trading) fn desk(
     env: Environment,
     account: i64,
     deposit: Option<&str>,
+    live: &LivenessMap,
 ) -> (Option<Desk>, mpsc::Receiver<Job>) {
     let (jobs, rx) = mpsc::channel(8);
-    let selected = env == Environment::Demo && account == demo::ACCOUNT && deposit == Some("USD");
-    let desk = selected
-        .then(|| std::env::var_os(VAR))
-        .flatten()
+    let desk = selected(env, account, deposit)
+        .and_then(std::env::var_os)
         .and_then(|raw| {
-            let Some(tickets) = raw.to_str().and_then(tickets) else {
-                tracing::warn!("unrecognised Demo TP1 file, trailing unchanged");
+            let tickets = raw.to_str().and_then(|s| match env {
+                Environment::Demo => sealed::tickets(s).map(Vec::from),
+                Environment::Live => sealed::live_tickets(s).map(Vec::from),
+            });
+            let Some(tickets) = tickets else {
+                tracing::warn!(account, "unrecognised S1 TP1 file, trailing unchanged");
                 return None;
             };
-            Some(Desk { tickets, jobs })
+            Some(Desk {
+                account,
+                live: live.clone(),
+                tickets,
+                jobs,
+            })
         });
     (desk, rx)
 }
@@ -64,16 +124,26 @@ pub(super) fn attach(
     attempted: bool,
     detail: &mut Value,
 ) -> &'static str {
+    let live = ticket.account() == LIVE_ACCOUNT;
     let hold = if attempted {
-        Some("demo_tp1_close_already_recorded")
+        Some(if live {
+            "live_tp1_close_already_recorded"
+        } else {
+            "demo_tp1_close_already_recorded"
+        })
     } else if o.broker_tp.is_some() {
         Some("existing_broker_target")
     } else if !sym
         .is_some_and(|s| s.name.eq_ignore_ascii_case(ticket.symbol()) && s.limits.is_some())
+        || !ticket.instrument_matches(o.symbol_id)
         || !ticket.matches(o.position_id, o.side, o.entry, o.volume, o.stop)
         || o.charges.is_none()
     {
-        Some("demo_tp1_position_or_protection_changed")
+        Some(if live {
+            "live_tp1_position_or_protection_changed"
+        } else {
+            "demo_tp1_position_or_protection_changed"
+        })
     } else {
         None
     };
@@ -92,7 +162,13 @@ pub(super) fn attach(
     if let Some(part) = &o.tp1 {
         detail["tp1"] = json!(part.first);
         detail["tp1_volume"] = json!(part.volume);
-        "demo_tp1_armed"
+        if live {
+            "live_tp1_armed"
+        } else {
+            "demo_tp1_armed"
+        }
+    } else if live {
+        "live_tp1_waiting_for_review"
     } else {
         "demo_tp1_waiting_for_review"
     }
@@ -192,11 +268,15 @@ fn trend(
 }
 
 async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<()> {
-    let id = demo::ACCOUNT;
+    let id = session.account().id();
+    let env = match id {
+        LIVE_ACCOUNT => Environment::Live,
+        demo::ACCOUNT => Environment::Demo,
+        _ => anyhow::bail!("unrecognised TP1 account"),
+    };
     ensure!(
-        session.account().id() == id
-            && jiaoyi_store::account_environment(pool, id).await? == Some(Environment::Demo),
-        "Demo identity mismatch"
+        jiaoyi_store::account_environment(pool, id).await? == Some(env),
+        "TP1 account environment mismatch"
     );
     let token = jiaoyi_store::load_token(pool)
         .await?
@@ -206,11 +286,14 @@ async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<(
         .account_list(&token.access_token)
         .await?;
     ensure!(
-        crate::demo_batch::demo_grant(&grant),
-        "unverified Demo trading grant"
+        match env {
+            Environment::Demo => crate::demo_batch::demo_grant(&grant),
+            Environment::Live => sealed::live_grant(&grant),
+        },
+        "unverified TP1 trading grant"
     );
     let t = session.trader().await?;
-    gate::demo::verify_account(&t).map_err(anyhow::Error::msg)?;
+    sealed::verify_account(id, &t).map_err(anyhow::Error::msg)?;
     ensure!(
         t.broker_name
             .as_deref()
@@ -220,7 +303,7 @@ async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<(
                 .await?
                 .iter()
                 .any(|a| a.asset_id == t.deposit_asset_id && a.name == "USD"),
-        "unverified Demo login, broker or currency"
+        "unverified TP1 login, broker or currency"
     );
     Ok(())
 }
@@ -230,6 +313,7 @@ async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<(
 // the window, and a missing commission is never an observed zero.
 async fn observed_fee(
     pool: &PgPool,
+    account: i64,
     symbol: i64,
     position: i64,
     side: Side,
@@ -246,7 +330,7 @@ async fn observed_fee(
                     AND deal_status IN ('FILLED','PARTIALLY_FILLED')))
          ORDER BY rate DESC, older_open ASC LIMIT 1",
     )
-    .bind(demo::ACCOUNT)
+    .bind(account)
     .bind(symbol)
     .bind(end)
     .bind(position)
@@ -256,6 +340,10 @@ async fn observed_fee(
 }
 
 async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyhow::Result<Review> {
+    ensure!(
+        job.ticket.account() == session.account().id() && job.ticket.instrument_matches(job.id),
+        "TP1 ticket mismatch"
+    );
     let list = session.cached_symbols_list().await?;
     let mut found = list.symbol.iter().filter(|s| {
         s.symbol_name
@@ -282,9 +370,16 @@ async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyh
             && s.max_volume == job.grid.max,
         "broker contract changed"
     );
-    let (fee, older_open) = observed_fee(pool, job.id, job.ticket.position(), job.side, job.end)
-        .await?
-        .context("no observed commission for this account and symbol")?;
+    let (fee, older_open) = observed_fee(
+        pool,
+        job.ticket.account(),
+        job.id,
+        job.ticket.position(),
+        job.side,
+        job.end,
+    )
+    .await?
+    .context("no observed commission for this account and symbol")?;
     let (raw, more) = session.review_m5_bars(job.id, job.end).await?;
     ensure!(!more, "truncated M5 history");
     let mut bars = raw
@@ -411,6 +506,7 @@ pub(super) async fn refresh(
         match result {
             Ok(r) => w.prepared = Some(r),
             Err(e) => {
+                desk.publish(o, "held");
                 d.note(
                     name,
                     "s1_tp1_review",
@@ -428,7 +524,7 @@ pub(super) async fn refresh(
     let Some(q) = ctx
         .session
         .connection()
-        .broker_dated_quote_snapshot(demo::ACCOUNT, sym.id)
+        .broker_dated_quote_snapshot(desk.account, sym.id)
     else {
         return;
     };
@@ -494,6 +590,7 @@ pub(super) async fn refresh(
         )
     };
     w.prepared = None;
+    desk.publish(o, if o.tp1.is_some() { "reviewed" } else { "held" });
     let mut detail = detail;
     detail["tp1_volume"] = json!(o.tp1.as_ref().map(|p| p.volume));
     d.note(name, "s1_tp1_review", &reason, detail).await;
@@ -508,7 +605,7 @@ mod tests {
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
     async fn only_own_opening_fills_extend_observed_fees(pool: PgPool) {
         let end = "2024-05-01T10:00:00Z".parse::<DateTime<Utc>>().unwrap();
-        let fee = |symbol| observed_fee(&pool, symbol, 42, Side::Sell, end);
+        let fee = |symbol| observed_fee(&pool, demo::ACCOUNT, symbol, 42, Side::Sell, end);
         sqlx::query(
             "INSERT INTO deals(account_id,deal_id,order_id,position_id,broker_symbol_id,
                 volume,filled_volume,trade_side,deal_status,created_at,executed_at,
@@ -541,20 +638,38 @@ mod tests {
         .unwrap();
         assert_eq!(fee(1).await.unwrap(), None);
         assert_eq!(fee(2).await.unwrap(), Some((0.0025, true)));
+        assert_eq!(
+            observed_fee(&pool, LIVE_ACCOUNT, 2, 42, Side::Sell, end)
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(fee(3).await.unwrap(), Some((0.005, true)));
         assert_eq!(fee(4).await.unwrap(), Some((0.005, false)));
         assert_eq!(fee(5).await.unwrap(), Some((0.0, true)));
     }
 
     #[test]
-    fn never_select_live_other_demo_or_non_usd() {
+    fn require_exact_environment_and_usd_account() {
+        assert_eq!(
+            selected(Environment::Live, LIVE_ACCOUNT, Some("USD")),
+            Some(LIVE_VAR)
+        );
+        assert_eq!(
+            selected(Environment::Demo, demo::ACCOUNT, Some("USD")),
+            Some(DEMO_VAR)
+        );
         for (env, account, currency) in [
+            (Environment::Demo, LIVE_ACCOUNT, Some("USD")),
+            (Environment::Live, LIVE_ACCOUNT + 1, Some("USD")),
+            (Environment::Live, LIVE_ACCOUNT, Some("SGD")),
+            (Environment::Live, LIVE_ACCOUNT, None),
             (Environment::Live, demo::ACCOUNT, Some("USD")),
             (Environment::Demo, demo::ACCOUNT + 1, Some("USD")),
             (Environment::Demo, demo::ACCOUNT, Some("EUR")),
             (Environment::Demo, demo::ACCOUNT, None),
         ] {
-            assert!(desk(env, account, currency).0.is_none());
+            assert!(selected(env, account, currency).is_none());
         }
     }
 

@@ -5,8 +5,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Only this digest goes into Git. Account positions, entry prices, volumes,
+// Only the two batch digests go into Git. Account positions, entry prices, volumes,
 // protective stops and the reviewed TP1 levels stay in private configuration.
+pub const LIVE_ACCOUNT: i64 = 43_002_148;
+const LIVE_LOGIN: i64 = 1_251_442;
+const LIVE_DIGEST: &str = "109ec11016e6101488810a0a347e69d1e0f6de3fd444f33cd986572d68648367";
 const DIGEST: &str = "56bccde1f379cc13530d6631188cd69855976c1efc1df3efc799f543c90b96e5";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -26,14 +29,58 @@ struct Row {
 /// No public constructor or deserializer. A single modified row invalidates
 /// the entire batch. All volumes are cTrader cents of units, never lots.
 #[derive(Clone, Debug)]
-pub struct Ticket(Row);
+pub struct Ticket(Row, i64);
 
 pub fn tickets(raw: &str) -> Option<[Ticket; 8]> {
+    decode(raw, DIGEST, ACCOUNT)
+}
+
+pub fn live_tickets(raw: &str) -> Option<[Ticket; 2]> {
+    decode(raw, LIVE_DIGEST, LIVE_ACCOUNT)
+}
+
+fn decode<const N: usize>(raw: &str, digest: &str, account: i64) -> Option<[Ticket; N]> {
     let raw = raw.trim();
-    if format!("{:x}", Sha256::digest(raw.as_bytes())) != DIGEST {
+    if format!("{:x}", Sha256::digest(raw.as_bytes())) != digest {
         return None;
     }
-    Some(serde_json::from_str::<[Row; 8]>(raw).ok()?.map(Ticket))
+    let rows: [Row; N] = serde_json::from_str::<Vec<Row>>(raw)
+        .ok()?
+        .try_into()
+        .ok()?;
+    Some(rows.map(|row| Ticket(row, account)))
+}
+
+/// The token must independently confirm the Live environment. Account IDs
+/// and broker login numbers are separate identifiers.
+pub fn live_grant(grant: &crate::TokenGrant) -> bool {
+    let mut selected = grant.accounts.iter().filter(|a| a.ctid == LIVE_ACCOUNT);
+    grant.permission_scope.as_deref() == Some("SCOPE_TRADE")
+        && selected.next().is_some_and(|a| {
+            a.is_live == Some(true) && a.trader_login.is_none_or(|login| login == LIVE_LOGIN)
+        })
+        && selected.next().is_none()
+}
+
+pub fn verify_account(account: i64, t: &pb::ProtoOaTrader) -> Result<(), String> {
+    if account == ACCOUNT {
+        return super::demo::verify_account(t);
+    }
+    if account != LIVE_ACCOUNT
+        || t.ctid_trader_account_id != LIVE_ACCOUNT
+        || t.trader_login != Some(LIVE_LOGIN)
+        || t.account_type != Some(super::HEDGED)
+        || t.access_rights != Some(0)
+        || !t
+            .broker_name
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("pepperstone"))
+    {
+        return Err(
+            "reviewed exit requires the designated Pepperstone Live login and full access".into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,14 +105,22 @@ impl Charges {
 pub struct Protection {
     #[serde(skip)]
     ticket: Ticket,
+    #[serde(skip)]
+    grid: VolumeLimits,
+    #[serde(skip)]
+    first: f64,
     pub reviewed_at: DateTime<Utc>,
     stop: f64,
     fee_per_unit: f64,
 }
 
 impl Protection {
+    pub(super) fn account(&self) -> i64 {
+        self.ticket.account()
+    }
+
     pub(crate) fn current(&self, account: i64, now: DateTime<Utc>) -> bool {
-        account == ACCOUNT
+        account == self.account()
             && self.reviewed_at <= now
             && now < self.reviewed_at + chrono::Duration::minutes(5)
     }
@@ -97,6 +152,9 @@ impl Protection {
 
     pub(super) fn matches(&self, part: &S1Partial, side: Side, p: &pb::ProtoOaPosition) -> bool {
         p.take_profit.is_none()
+            && self.ticket.instrument_matches(p.trade_data.symbol_id)
+            && part.first == self.first
+            && part.limits == self.grid
             && self.ticket.matches(
                 part.position_id,
                 side,
@@ -113,6 +171,17 @@ impl Protection {
 }
 
 impl Ticket {
+    pub fn account(&self) -> i64 {
+        self.1
+    }
+    pub fn instrument_matches(&self, symbol_id: i64) -> bool {
+        self.account() == ACCOUNT
+            || (self.account() == LIVE_ACCOUNT
+                && matches!(
+                    (self.symbol(), symbol_id),
+                    ("EURUSD", 1) | ("ETHUSD", 10027)
+                ))
+    }
     pub fn position(&self) -> i64 {
         self.0.position
     }
@@ -171,6 +240,10 @@ impl Ticket {
             || limits.step <= 0
             || !(0..=5).contains(&limits.digits)
             || !legal(row.volume)
+            // Both reviewed Live positions are single minimum clips. A
+            // changed grid requires a new review, never an implicit split.
+            || (self.account() == LIVE_ACCOUNT
+                && (limits.min != row.volume || row.max_close != row.volume || row.buy))
             || !fee_per_unit.is_finite()
             || fee_per_unit < 0.
             || !(0.25..=0.75).contains(&fraction)
@@ -192,6 +265,8 @@ impl Ticket {
         }
         let protection = Protection {
             ticket: self.clone(),
+            grid: limits,
+            first,
             reviewed_at,
             stop,
             fee_per_unit,
@@ -213,7 +288,7 @@ impl Ticket {
             volume,
             limits,
             first,
-            terminal: S1Protection::ReviewedDemo(protection),
+            terminal: S1Protection::Reviewed(protection),
         })
     }
 }

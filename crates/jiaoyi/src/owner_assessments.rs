@@ -256,6 +256,97 @@ fn current_book(account: &Value) -> bool {
     account["evidence_complete"] == true && recent("assessed_at", 15) && recent("book_at", 120)
 }
 
+/// Join the active strategy session to the private book only. Both the
+/// initial snapshot and subsequent owner updates use this same projection.
+pub(crate) fn attach_tp1(report: &mut Value, live: &crate::trading::LivenessMap) {
+    for account in report["accounts"].as_array_mut().into_iter().flatten() {
+        let Some(id) = account["account_id"].as_i64() else {
+            continue;
+        };
+        if !current_book(account) {
+            continue;
+        }
+        let Some(rows) = live
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|l| l.adaptive_tp1.clone())
+        else {
+            continue;
+        };
+        for object in account["objects"].as_array_mut().into_iter().flatten() {
+            let Some(row) = object["id"].as_i64().and_then(|id| rows.get(&id)) else {
+                continue;
+            };
+            if object["kind"] == "position"
+                && object["strategy"]["entry_key"] == row["entry_key"]
+                && object["symbol_id"] == row["symbol_id"]
+                && object["side"] == row["side"]
+                && object["volume"] == row["volume"]
+                && object["entry"] == row["entry"]
+                && object["take_profit"].is_null()
+                && object["stop_loss"].as_f64().is_some_and(|s| s > 0.)
+            {
+                // The owner API and rendered cards share one expiring view.
+                // Keep internal join keys out of the dashboard payload.
+                object["adaptive_tp1"] = if row["state"] == "reviewed"
+                    && review_until(row).is_some()
+                {
+                    serde_json::json!({"state":"reviewed","level":row["level"],"trend":row["trend"],
+                        "lots":row["lots"],"full":row["full"],"until":row["until"]})
+                } else if row["state"] == "reviewed" {
+                    serde_json::json!({"state":"pending"})
+                } else {
+                    serde_json::json!({"state": row["state"]})
+                };
+            }
+        }
+    }
+}
+
+fn review_until(plan: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(plan["until"].as_str()?)
+        .ok()
+        .filter(|at| *at > chrono::Utc::now())
+}
+
+fn tp1_html(object: &Value) -> String {
+    let plan = &object["adaptive_tp1"];
+    let label = match plan["state"].as_str() {
+        Some("recorded") => "Close recorded · check execution history",
+        Some("checking") => "Checking close",
+        Some("pending") => "Waiting for review",
+        Some("held") => "Review held",
+        Some("reviewed") => {
+            if let Some(until) = review_until(plan) {
+                let exit = if object["side"] == "buy" {
+                    "Bid ≥"
+                } else {
+                    "Ask ≤"
+                };
+                let close = if plan["full"] == true {
+                    "Full close"
+                } else {
+                    "Partial close"
+                };
+                return format!(
+                    r#"<div class="tp1-panel" data-tp1-until="{}"><b>Jiaoyi TP1 · {}</b><strong>{exit} {}</strong><span>{close} · {} lots</span><small>Software exit · review ends {} SGT</small></div>"#,
+                    text(&plan["until"]),
+                    text(&plan["trend"]),
+                    text(&plan["level"]),
+                    text(&plan["lots"]),
+                    until
+                        .with_timezone(&chrono_tz::Asia::Singapore)
+                        .format("%H:%M")
+                );
+            }
+            "Waiting for fresh review"
+        }
+        _ => return String::new(),
+    };
+    format!(r#"<div class="tp1-panel"><b>Jiaoyi TP1</b><span>{label}</span></div>"#)
+}
+
 /// All positions remain visible in the initial owner snapshot, independently
 /// of eligibility for subsequent live repaint. Public callers receive counts only.
 pub fn home_card(report: &Value, health: &Value, owner: bool) -> String {
@@ -340,7 +431,7 @@ fn position_card(account: &Value, object: &Value) -> String {
     };
     let count = object["checks"].as_array().map_or(0, Vec::len);
     format!(
-        r#"<article class="live-trade-card" data-position-key="{}:{}" data-live-eligible="{}" data-market-open-until="{}" data-valid-until="{}" data-bid="{}" data-ask="{}" data-quote-at="{}" data-side="{}" data-assessed-at="{}"><header><h3>{}</h3><span class="pill">Account {}</span></header><p class="note">{} · {} units · {} lots<br>{ownership}</p><div class="position-price"><strong data-current-price>{}</strong><span class="pill" data-update-status>Snapshot</span></div><p data-price-direction data-direction="unknown">Awaiting comparable quote</p><p class="note">Exit-side quote: bid for buys, ask for sells. Arrows compare the previous displayed quote, not profit/loss.</p><dl class="position-levels"><div><dt>Entry</dt><dd>{}</dd></div><div><dt>Stop-loss</dt><dd>{}</dd></div><div><dt>Take-profit</dt><dd>{}</dd></div><div><dt>Bid / ask</dt><dd>{} / {}</dd></div></dl><p class="note">Quote {}<br>Book {}<br>Assessed {}</p><details class="position-checks"><summary>{count} setup checks</summary>{}</details></article>"#,
+        r#"<article class="live-trade-card" data-position-key="{}:{}" data-live-eligible="{}" data-market-open-until="{}" data-valid-until="{}" data-bid="{}" data-ask="{}" data-quote-at="{}" data-side="{}" data-assessed-at="{}"><header><h3>{}</h3><span class="pill">Account {}</span></header><p class="note">{} · {} units · {} lots<br>{ownership}</p><div class="position-price"><strong data-current-price>{}</strong><span class="pill" data-update-status>Snapshot</span></div><p data-price-direction data-direction="unknown">Awaiting comparable quote</p><p class="note">Exit-side quote: bid for buys, ask for sells. Arrows compare the previous displayed quote, not profit/loss.</p><dl class="position-levels"><div><dt>Entry</dt><dd>{}</dd></div><div><dt>Stop-loss</dt><dd>{}</dd></div><div><dt>Broker TP</dt><dd>{}</dd></div><div><dt>Bid / ask</dt><dd>{} / {}</dd></div></dl>{}<p class="note">Quote {}<br>Book {}<br>Assessed {}</p><details class="position-checks"><summary>{count} setup checks</summary>{}</details></article>"#,
         text(&account["account_id"]),
         text(&object["id"]),
         object["live_update"]["eligible"] == true,
@@ -362,6 +453,7 @@ fn position_card(account: &Value, object: &Value) -> String {
         text(&object["take_profit"]),
         text(&object["bid"]),
         text(&object["ask"]),
+        tp1_html(object),
         text(&object["quote_at"]),
         text(&account["book_at"]),
         text(&account["assessed_at"]),
@@ -391,10 +483,10 @@ fn position_row(account: &Value, object: &Value) -> String {
         .unwrap_or_else(|| "External / unattributed — observed only".into());
     let count = object["checks"].as_array().map_or(0, Vec::len);
     format!(
-        "<tr{attributes}><td>{}<br><small>{} · {}<br>{ownership}<br>As of {} · <span data-update-status>Snapshot</span></small></td><td>{}<br>{} units<br><small>{} lots</small></td><td>{}<br><small>Bid / ask: {} / {}<br>Quote: {}</small></td><td>SL: {}<br>TP: {}</td><td><details class=position-checks><summary>{count} checks</summary>{}</details></td></tr>",
+        "<tr{attributes}><td>{}<br><small>{} · {}<br>{ownership}<br>As of {} · <span data-update-status>Snapshot</span></small></td><td>{}<br>{} units<br><small>{} lots</small></td><td>{}<br><small>Bid / ask: {} / {}<br>Quote: {}</small></td><td>SL: {}<br>Broker TP: {}{}</td><td><details class=position-checks><summary>{count} checks</summary>{}</details></td></tr>",
         text(&object["symbol"]), text(&object["kind"]), text(&object["id"]), text(&account["assessed_at"]),
         text(&object["side"]), units, text(&object["lots"]), text(&object["entry"]), text(&object["bid"]), text(&object["ask"]), text(&object["quote_at"]), text(&object["stop_loss"]),
-        text(&object["take_profit"]), checks(&object["checks"]))
+        text(&object["take_profit"]), tp1_html(object), checks(&object["checks"]))
 }
 
 /// Cheap authenticated browser projection: no pending-entry payloads, account
@@ -417,6 +509,9 @@ pub fn live_positions(report: &Value) -> Value {
             if valid {
                 row["html"] = Value::String(position_row(account, object));
                 row["card_html"] = Value::String(position_card(account, object));
+                if let Some(plan) = object.get("adaptive_tp1") {
+                    row["adaptive_tp1"] = plan.clone();
+                }
             }
             row
         }).collect();
@@ -457,6 +552,104 @@ pub fn page(report: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn owner_tp1_is_scoped_current_and_separate_from_broker_protection() {
+        let now = chrono::Utc::now();
+        let until = now + chrono::Duration::seconds(60);
+        let book = |account| {
+            json!({"account_id":account, "assessed_at":now, "book_at":now,
+            "evidence_complete":true,"position_count":1, "objects":[
+                {"id":11,"kind":"position","symbol_id":9,"symbol":"TEST","side":"sell",
+                "entry":42.0,"volume":1,"stop_loss":43.,"take_profit":null,
+                "strategy":{"entry_key":"s1:test","strategy":"s1"},
+                "live_update":{"eligible":true,"valid_until":until,"market_open_until":until}}
+            ]})
+        };
+        let live = crate::trading::LivenessMap::default();
+        let plan = json!({"entry_key":"s1:test","symbol_id":9,"side":"sell","volume":1,
+            "entry":42.0,"level":"40.75","trend":"Strong","lots":0.01,"full":true,
+            "state":"reviewed","until":until});
+        crate::trading::beat(&live, 7, |l| {
+            l.adaptive_tp1.insert(11, plan.clone());
+        });
+        let mut r = json!({"accounts":[book(7),book(8)]});
+        attach_tp1(&mut r, &live);
+        let html = home_card(&r, &Value::Null, true);
+        for expected in [
+            "Broker TP",
+            "Jiaoyi TP1 · Strong",
+            "Ask ≤ 40.75",
+            "Full close · 0.01 lots",
+            "SGT",
+        ] {
+            assert!(html.contains(expected), "{expected}");
+        }
+        assert_eq!(html.matches("40.75").count(), 1);
+        assert!(!home_card(&r, &Value::Null, false).contains("40.75"));
+        assert!(
+            !serde_json::to_string(live.lock().unwrap().get(&7).unwrap())
+                .unwrap()
+                .contains("40.75")
+        );
+        let update = live_positions(&r);
+        let target = &update["accounts"][0]["positions"][0]["adaptive_tp1"];
+        assert_eq!(target["level"], "40.75");
+        assert!(target.get("entry_key").is_none());
+        assert!(update["accounts"][1]["positions"][0]
+            .get("adaptive_tp1")
+            .is_none());
+        for key in ["card_html", "html"] {
+            assert!(update["accounts"][0]["positions"][0][key]
+                .as_str()
+                .unwrap()
+                .contains("40.75"));
+            assert!(!update["accounts"][1]["positions"][0][key]
+                .as_str()
+                .unwrap()
+                .contains("40.75"));
+        }
+        for (key, value) in [
+            ("id", json!(12)),
+            ("kind", json!("pending_entry")),
+            ("symbol_id", json!(10)),
+            ("side", json!("buy")),
+            ("strategy", Value::Null),
+            ("entry", json!(42.1)),
+            ("volume", json!(2)),
+            ("take_profit", json!(39.)),
+            ("stop_loss", Value::Null),
+        ] {
+            let mut other = json!({"accounts":[book(7)]});
+            other["accounts"][0]["objects"][0][key] = value;
+            attach_tp1(&mut other, &live);
+            assert!(
+                other["accounts"][0]["objects"][0]["adaptive_tp1"].is_null(),
+                "{key}"
+            );
+        }
+        let mut missing = json!({"accounts":[book(7)]});
+        missing["accounts"][0]["evidence_complete"] = json!(false);
+        attach_tp1(&mut missing, &live);
+        assert!(missing["accounts"][0]["objects"][0]
+            .get("adaptive_tp1")
+            .is_none());
+        crate::trading::beat(&live, 7, |l| {
+            l.adaptive_tp1.get_mut(&11).unwrap()["until"] = json!(now);
+        });
+        let mut expired = json!({"accounts":[book(7)]});
+        attach_tp1(&mut expired, &live);
+        assert_eq!(
+            expired["accounts"][0]["objects"][0]["adaptive_tp1"],
+            json!({"state":"pending"})
+        );
+        let obj = &mut r["accounts"][0]["objects"][0];
+        obj["adaptive_tp1"]["until"] = json!(now);
+        assert!(!tp1_html(obj).contains("40.75"));
+        obj["adaptive_tp1"]["state"] = json!("recorded");
+        assert!(tp1_html(obj).contains("Close recorded"));
+        assert!(!tp1_html(obj).contains("40.75"));
+    }
 
     fn headers(value: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();

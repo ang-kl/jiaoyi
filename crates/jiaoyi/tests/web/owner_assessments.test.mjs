@@ -236,6 +236,47 @@ test('price direction uses a newer comparable exit-side quote, never entry price
   assert.equal(priceDirection({...before, bid: ''}, after).direction, 'unknown');
 });
 
+test('an adaptive target vanishes on its own deadline while a refresh is pending', async () => {
+  const timer = clock();
+  const originalNow = Date.now;
+  const start = Date.parse('2026-05-01T12:04:59Z');
+  Date.now = () => start + timer.now();
+  const panel = {
+    textContent: 'Ask ≤ 40.75',
+    dataset: {tp1Until: new Date(start + 1000).toISOString()},
+    removeAttribute: key => {
+      assert.equal(key, 'data-tp1-until');
+      delete panel.dataset.tp1Until;
+    },
+  };
+  const row = {
+    dataset: {positionKey: '9:1', marketOpenUntil: new Date(start + 60000).toISOString()},
+    classList: {contains: () => false, remove: () => {}},
+    querySelector: key => key === '[data-tp1-until]' && panel.dataset.tp1Until ? panel : null,
+  };
+  const doc = {
+    visibilityState: 'visible', hasFocus: () => true, addEventListener: () => {},
+    querySelectorAll: () => [row],
+    getElementById: () => ({textContent: '', closest: () => null}),
+  };
+  const win = {
+    setTimeout: timer.set, clearTimeout: timer.clear, addEventListener: () => {},
+    fetch: () => new Promise(() => {}),
+  };
+  let updater;
+  try {
+    updater = startOwnerPage(doc, win);
+    await timer.advance(999);
+    assert.match(panel.textContent, /40\.75/);
+    await timer.advance(1);
+    assert.match(panel.textContent, /Waiting for fresh review/);
+    assert.equal(panel.dataset.tp1Until, undefined);
+  } finally {
+    updater?.stop();
+    Date.now = originalNow;
+  }
+});
+
 // Exercise the actual page's window gate, not a separately modelled canPoll.
 async function boundaryPage(replyWindow) {
   const timer = clock();

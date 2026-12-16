@@ -54,7 +54,7 @@ On reconciliation, including startup and after execution, check
 `trading_decisions` for `s1_protection` by account and position. Inspect
 `detail.stop_loss`, `detail.broker_tp`, `detail.target_status` and the expected
 prices. Legacy positions have no frozen plan. The default audit reports observed
-protection. The separate Demo review below is the only retrofit.
+protection. The two private batches below can add a software TP1 to specific existing positions.
 
 - `trailing_only_no_target_plan` indicates a position without a target plan or a broker TP.
 - `single_tp1_verified` indicates a full-volume broker TP1.
@@ -119,6 +119,39 @@ Inspect `s1_protection`, `s1_tp1_review`, `tp1` and `tp1_refused` in
 `trading_decisions`. A review or submission alone does not prove a fill.
 Reconcile `strategy1_fills` against broker deals. The existing unique
 `s1-tp1:<opening key>` prevents a second attempt after persistence.
+
+## Reviewed Live positions (18801)
+
+The separate `JIAOYI_LIVE_S1_TP1_18801` variable selects just the reviewed
+EURUSD and ETHUSD shorts. The trimmed JSON must match the Live SHA-256.
+Keep it private. Apply or remove it at session startup independently of
+the Demo setting. The Live review checks the designated account ID, login,
+Live trade grant, broker, USD currency and hedged full-access account. It
+also checks the exact instrument name and ID, position, side, fill, volume,
+stop and contract grid. A new position in either symbol cannot inherit a
+reviewed target.
+
+The five-minute review above uses the FX distance column for both symbols,
+including ETHUSD. It uses fee evidence from the position's own account.
+Each position must be exactly one broker minimum. At the target a fresh
+ask at or below TP1 can trigger a full exit. There is no size left for
+TP2. A changed minimum, existing broker target or uncertain close prevents
+another close request. The broker stop and normal trailing remain in place.
+
+## Read the owner dashboard
+
+On the authenticated **Open trades** cards, **Jiaoyi TP1** shows the
+executable side and level, trend, lots to close, full or partial close,
+and the review deadline in Singapore time. **Broker TP** shows the
+broker field separately. A pending or held review has no active level.
+A recorded close requires checking execution history. A target expires
+even when the next refresh stalls.
+
+Where the private machine profile disables HTML, the authenticated
+`/owner/setup-assessments` and `/owner/live-positions` responses carry
+`adaptive_tp1` for matched positions. The dashboard reads the same in-memory
+plan as the strategy. It cannot place orders or refresh the broker book.
+The public summary omits the plan.
 
 ## Reproduce locally
 

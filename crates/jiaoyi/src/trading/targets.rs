@@ -1,5 +1,5 @@
-//! Optional Strategy 1 exits. Opening plans are immutable. The reviewed
-//! Demo batch only applies to positions with no opening plan.
+//! Optional Strategy 1 exits. Opening plans are immutable. Each reviewed
+//! batch only applies to positions with no opening plan.
 pub(super) mod reviewed;
 use super::*;
 use jiaoyi_core::settings::{Scope, Snapshot};
@@ -137,6 +137,9 @@ pub(super) async fn audit(
     book: &mut Book,
     syms: &HashMap<i64, Sym>,
 ) -> anyhow::Result<Vec<Audit>> {
+    if let Some(desk) = &book.reviews {
+        desk.retain_owned(&book.own);
+    }
     if book.own.is_empty() {
         return Ok(Vec::new());
     }
@@ -185,8 +188,26 @@ pub(super) async fn audit(
             .filter(|_| matches!(plan, Some((None, _))));
         let state = if let Some(ticket) = review {
             let attempted = matches!(plan, Some((_, true))) || closed.contains(&o.position_id);
-            reviewed::attach(ticket, o, sym, attempted, &mut detail)
+            let state = reviewed::attach(ticket, o, sym, attempted, &mut detail);
+            if let Some(desk) = &book.reviews {
+                desk.publish(
+                    o,
+                    if attempted {
+                        "recorded"
+                    } else if o.review.is_none() {
+                        "held"
+                    } else if o.tp1.is_some() {
+                        "reviewed"
+                    } else {
+                        "pending"
+                    },
+                );
+            }
+            state
         } else {
+            if let Some(desk) = &book.reviews {
+                desk.forget(o.position_id);
+            }
             o.review = None;
             o.tp1 = None;
             match plan {
@@ -337,6 +358,12 @@ pub(super) async fn manage(
     };
     let ledger = TimedLedger::new(ctx.pool, Some(r.version));
     let name = Some(sym.name.as_str());
+    let publish = |state| {
+        if let Some(desk) = book.reviews.as_ref().filter(|_| o.review.is_some()) {
+            desk.publish(o, state);
+        }
+    };
+    publish("checking");
     match gate::send_s1_partial(
         ctx.session,
         ctx.allowlist,
@@ -348,6 +375,7 @@ pub(super) async fn manage(
     .await
     {
         Ok(sent) => {
+            publish("recorded");
             book.sent.insert(sent.client_msg_id.clone(), key.clone());
             d.note(
                 name,
@@ -386,6 +414,7 @@ pub(super) async fn manage(
             Ok(true)
         }
         Err(SendError::Refused(e)) => {
+            publish("held");
             d.note(name, "tp1_refused", &e.reason, detail).await;
             // Re-arm only after the next broker reconciliation finds no
             // durable intent. A refusal must never silence the trailing stop.

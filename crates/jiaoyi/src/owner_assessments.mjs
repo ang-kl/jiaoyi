@@ -98,7 +98,15 @@ export function startOwnerPage(doc, win) {
   });
   let expiryTimer = null;
   const clearExpiry = () => { if (expiryTimer !== null) win.clearTimeout(expiryTimer); expiryTimer = null; };
+  function hideTarget(row) {
+    const panel = row.querySelector('[data-tp1-until]');
+    if (panel) {
+      panel.textContent = 'Jiaoyi TP1 · Waiting for fresh review';
+      panel.removeAttribute('data-tp1-until');
+    }
+  }
   function pauseRow(row, message) {
+    hideTarget(row);
     row.classList.remove('position-live');
     const direction = row.querySelector('[data-price-direction]');
     if (direction) {
@@ -114,6 +122,12 @@ export function startOwnerPage(doc, win) {
     let next = Infinity;
     let expired = false;
     for (const row of rows()) {
+      const panel = row.querySelector('[data-tp1-until]');
+      if (panel) {
+        const end = Date.parse(panel.dataset.tp1Until);
+        if (!isActive() || !Number.isFinite(end) || end <= now) hideTarget(row);
+        else next = Math.min(next, end);
+      }
       if (!row.classList.contains('position-live')) continue;
       const until = Date.parse(row.dataset.liveUntil);
       if (!isActive() || !Number.isFinite(until) || until <= now) {
@@ -228,6 +242,7 @@ export function startOwnerPage(doc, win) {
   win.addEventListener('blur', updater.stop);
   win.addEventListener('pagehide', updater.stop);
   win.addEventListener('pageshow', updater.sync);
+  expireIndicators();
   updater.sync();
   return updater;
 }
