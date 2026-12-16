@@ -33,6 +33,7 @@ fn ticket() -> Ticket {
             max_close: 600,
             stop_e5: 9_700_000,
             target_e5: 10_300_000,
+            prior_volume: None,
         },
         ACCOUNT,
     )
@@ -40,6 +41,123 @@ fn ticket() -> Ticket {
 
 fn window() -> DateTime<Utc> {
     DateTime::from_timestamp(Utc::now().timestamp().div_euclid(300) * 300, 0).unwrap()
+}
+
+fn fill() -> FirstFill {
+    FirstFill {
+        position: 77,
+        symbol: "EURUSD".into(),
+        volume: 600,
+        price_e5: 10_200_000,
+    }
+}
+
+#[test]
+fn tp2_requires_a_separate_demo_batch_and_the_exact_prior_fill() {
+    let mut t = ticket();
+    assert!(second_tickets("[]", &[t.clone()]).is_none());
+    for bad in [
+        FirstFill {
+            position: 78,
+            ..fill()
+        },
+        FirstFill {
+            symbol: "AUDUSD".into(),
+            ..fill()
+        },
+        FirstFill {
+            price_e5: 9_900_000,
+            ..fill()
+        },
+        FirstFill {
+            volume: 0,
+            ..fill()
+        },
+        FirstFill {
+            volume: 700,
+            ..fill()
+        },
+        FirstFill {
+            volume: 900,
+            ..fill()
+        },
+    ] {
+        assert!(t.residual(bad).is_none());
+    }
+    let second = t.residual(fill()).unwrap();
+    assert!(second.prior_matches(900, 600, 102.));
+    assert!(!second.prior_matches(800, 600, 102.));
+    assert!(!second.prior_matches(900, 600, 102.00001));
+    assert!(!second.prior_matches(900, 500, 102.));
+    assert!(!second.prior_matches(900, 600, f64::NAN));
+    assert!(second.residual(fill()).is_none());
+    assert!(second.matches(77, Side::Buy, Some(100.), 300, Some(98.)));
+    assert!(!second.matches(77, Side::Buy, Some(100.), 400, Some(98.)));
+    t.1 = LIVE_ACCOUNT;
+    assert!(t.residual(fill()).is_none());
+    t.1 = ACCOUNT;
+    t.0.symbol = "USDJPY".into();
+    assert!(t
+        .residual(FirstFill {
+            symbol: "USDJPY".into(),
+            ..fill()
+        })
+        .is_none());
+}
+
+#[test]
+fn terminal_review_requires_incremental_profit_full_size_and_net_cost_coverage() {
+    for buy in [true, false] {
+        let mut t = ticket();
+        t.0.buy = buy;
+        let d = if buy { 1. } else { -1. };
+        let side = if buy { Side::Buy } else { Side::Sell };
+        t.0.stop_e5 = if buy { 9_700_000 } else { 10_300_000 };
+        let second = t
+            .residual(FirstFill {
+                price_e5: if buy { 10_200_000 } else { 9_800_000 },
+                ..fill()
+            })
+            .unwrap();
+        let plan = |offset, fraction, fee| {
+            second.plan(
+                "s1:test",
+                GRID,
+                second.floor() + d * offset,
+                100. - d,
+                fraction,
+                window(),
+                fee,
+                COST,
+            )
+        };
+        assert!(plan(0., 1., 0.).is_none());
+        assert!(plan(-0.01, 1., 0.).is_none());
+        assert!(plan(0.5, 0.5, 0.).is_none());
+        assert!(plan(0.5, 1., 10.).is_none());
+        let mut part = plan(0.5, 1., 0.).unwrap();
+        assert_eq!(part.key(), "s1-tp2:s1:test");
+        assert_eq!(part.volume, 300);
+        assert_eq!(part.volume, part.total);
+        assert!(part.broker_target().is_none());
+        assert!(!part.in_range(side, part.first - 0.01, part.first + 0.01));
+        assert!(part.in_range(side, part.first, part.first));
+        let S1Protection::Reviewed(p) = &part.terminal else {
+            panic!()
+        };
+        let mut position = pb::ProtoOaPosition {
+            position_id: 77,
+            stop_loss: Some(100. - d),
+            money_digits: Some(2),
+            ..Default::default()
+        };
+        assert!(p.matches(&part, side, &position));
+        position.take_profit = Some(104.);
+        assert!(!p.matches(&part, side, &position));
+        position.take_profit = None;
+        part.volume = 200;
+        assert!(!p.matches(&part, side, &position));
+    }
 }
 
 #[test]
@@ -280,7 +398,7 @@ fn live_short_cannot_cross_accounts_change_grid_or_inherit_a_demo_ticket() {
 }
 
 #[derive(Default)]
-struct Log(Mutex<Vec<String>>);
+struct Log(Mutex<Vec<String>>, i64);
 
 impl Ledger for Log {
     fn admission_namespace(&self) -> String {
@@ -298,7 +416,7 @@ impl Ledger for Log {
             entry_key: "s1:test".into(),
             symbol_id: 22,
             side: Side::Buy,
-            remaining_volume: 900,
+            remaining_volume: self.1,
         })
     }
     async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
@@ -316,6 +434,16 @@ impl Ledger for Log {
 
 #[tokio::test]
 async fn writer_checks_broker_protection_and_closes_once_leaving_the_stop() {
+    writer_case(false).await;
+}
+
+#[tokio::test]
+async fn writer_closes_only_the_residual_and_cannot_send_twice_after_reconnect() {
+    writer_case(true).await;
+}
+
+async fn writer_case(second: bool) {
+    let current = if second { 300 } else { 900 };
     let position = pb::ProtoOaPosition {
         position_id: 77,
         position_status: 1,
@@ -324,7 +452,7 @@ async fn writer_checks_broker_protection_and_closes_once_leaving_the_stop() {
         money_digits: Some(2),
         trade_data: pb::ProtoOaTradeData {
             symbol_id: 22,
-            volume: 900,
+            volume: current,
             trade_side: 1,
             label: Some("jiaoyi-s1".into()),
             ..Default::default()
@@ -359,7 +487,13 @@ async fn writer_checks_broker_protection_and_closes_once_leaving_the_stop() {
     let mut spots = conn.spot_events();
     s.subscribe_spots(&[22]).await.unwrap();
     spots.recv().await.unwrap();
-    let ledger = Log::default();
+    let ledger = Log(Mutex::new(Vec::new()), current);
+    let ticket = if second {
+        ticket().residual(fill()).unwrap()
+    } else {
+        ticket()
+    };
+    let fraction = if second { 1. } else { 1. / 3. };
     let policy = Policy {
         edge: Ok(()),
         max_risk: f64::INFINITY,
@@ -372,8 +506,8 @@ async fn writer_checks_broker_protection_and_closes_once_leaving_the_stop() {
         side: Side::Buy,
         cost: None,
         signal: Signal::S1Partial(
-            ticket()
-                .plan("s1:test", GRID, 103., 99., 1. / 3., window(), 0., COST)
+            ticket
+                .plan("s1:test", GRID, 103., 99., fraction, window(), 0., COST)
                 .unwrap(),
         ),
         expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
@@ -408,12 +542,23 @@ async fn writer_checks_broker_protection_and_closes_once_leaving_the_stop() {
     assert!(ledger.0.lock().unwrap().is_empty());
     positions.lock().unwrap()[0] = position.clone();
     send(guard()).await.unwrap();
-    assert_eq!(positions.lock().unwrap()[0].trade_data.volume, 600);
-    assert_eq!(positions.lock().unwrap()[0].stop_loss, Some(99.));
+    if second {
+        assert!(positions.lock().unwrap().is_empty());
+    } else {
+        assert_eq!(positions.lock().unwrap()[0].trade_data.volume, 600);
+        assert_eq!(positions.lock().unwrap()[0].stop_loss, Some(99.));
+    }
     // Simulate stale broker state after reconnect. Durable intent wins.
-    positions.lock().unwrap()[0] = position;
+    *positions.lock().unwrap() = vec![position];
     assert!(send(guard()).await.is_err());
-    assert_eq!(*ledger.0.lock().unwrap(), ["s1-tp1:s1:test"]);
+    assert_eq!(
+        *ledger.0.lock().unwrap(),
+        [if second {
+            "s1-tp2:s1:test"
+        } else {
+            "s1-tp1:s1:test"
+        }]
+    );
     let sent = log.lock().unwrap();
     assert_eq!(sent.closes.len(), 1);
     assert_eq!(sent.closes[0].volume, 300);

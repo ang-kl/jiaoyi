@@ -161,18 +161,16 @@ pub(super) async fn audit(
             )
         })
         .collect();
-    let closed = if book.reviews.is_some() {
+    let closed = if let Some(desk) = &book.reviews {
         let ids: Vec<_> = book.own.keys().copied().collect();
-        sqlx::query_scalar::<_, i64>(
-            "SELECT DISTINCT position_id FROM trading_intents
-            WHERE account_id=$1 AND kind='close' AND position_id=ANY($2)",
-        )
-        .bind(account)
-        .bind(&ids)
-        .fetch_all(pool)
-        .await?
+        let residuals: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&id| desk.ticket(id).is_some_and(|t| t.is_tp2()))
+            .collect();
+        reviewed::close_history(pool, account, &ids, &residuals).await?
     } else {
-        Vec::new()
+        HashMap::new()
     };
     let mut reports = Vec::new();
     for o in book.own.values_mut() {
@@ -187,8 +185,24 @@ pub(super) async fn audit(
             .and_then(|desk| desk.ticket(o.position_id))
             .filter(|_| matches!(plan, Some((None, _))));
         let state = if let Some(ticket) = review {
-            let attempted = matches!(plan, Some((_, true))) || closed.contains(&o.position_id);
-            let state = reviewed::attach(ticket, o, sym, attempted, &mut detail);
+            let history = closed
+                .get(&o.position_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let attempted = if ticket.is_tp2() {
+                let key = format!("s1-tp2:{}", o.entry_key);
+                history.iter().any(|r| r.get::<&str, _>("close_key") == key)
+            } else {
+                matches!(plan, Some((_, true))) || !history.is_empty()
+            };
+            let state =
+                if ticket.is_tp2() && !attempted && !reviewed::verified_first(ticket, o, history) {
+                    o.tp1 = None;
+                    o.review = None;
+                    "demo_tp2_tp1_receipt_unverified_or_other_close"
+                } else {
+                    reviewed::attach(ticket, o, sym, attempted, &mut detail)
+                };
             if let Some(desk) = &book.reviews {
                 desk.publish(
                     o,
@@ -285,7 +299,7 @@ fn evaluate(
     "tp2_verified_tp1_armed"
 }
 
-/// Only a fresh executable quote can trigger TP1. The gate verifies the
+/// Only a fresh executable quote can trigger an exit. The gate verifies the
 /// latest broker position and rechecks the quote after taking the writer lock.
 pub(super) async fn manage(
     ctx: &Ctx<'_, '_>,
@@ -312,7 +326,7 @@ pub(super) async fn manage(
     let account = ctx.session.account().id();
     let conn = ctx.session.connection();
     let Some(part) = &o.tp1 else { return Ok(false) };
-    // The common path is a quote outside the TP1 band. Avoid constructing
+    // The common path is a quote outside the target band. Avoid constructing
     // a full refusal receipt for every such tick.
     let quote = if part.broker_target().is_some() {
         conn.quote_snapshot(account, sym.id)
@@ -349,8 +363,11 @@ pub(super) async fn manage(
         return Ok(false);
     }
     let key = part.key();
-    let detail = json!({"entry_key":key,"open_entry_key":o.entry_key,"position_id":o.position_id,
-        "tp1":part.first,"tp2":part.broker_target(),"volume":part.volume,"bid":bid,"ask":ask});
+    let second = part.is_tp2();
+    let kind = if second { "tp2" } else { "tp1" };
+    let mut detail = json!({"entry_key":key,"open_entry_key":o.entry_key,"position_id":o.position_id,
+        "tp2":part.broker_target(),"volume":part.volume,"bid":bid,"ask":ask});
+    detail[kind] = json!(part.first);
     let r = rules(ctx.pool, account, ctx.env).await?;
     let policy = Policy {
         edge: edge_gate(ctx.pool, &r).await?,
@@ -379,7 +396,7 @@ pub(super) async fn manage(
             book.sent.insert(sent.client_msg_id.clone(), key.clone());
             d.note(
                 name,
-                "tp1",
+                kind,
                 &format!(
                     "position {} {} close {}: {:?}",
                     o.position_id,
@@ -397,7 +414,7 @@ pub(super) async fn manage(
             let fill = FillOf {
                 account_id: account,
                 key: &key,
-                kind: "tp1",
+                kind,
                 symbol: &sym.name,
                 side: o.side,
                 position_id: Some(o.position_id),
@@ -415,7 +432,13 @@ pub(super) async fn manage(
         }
         Err(SendError::Refused(e)) => {
             publish("held");
-            d.note(name, "tp1_refused", &e.reason, detail).await;
+            d.note(
+                name,
+                if second { "tp2_refused" } else { "tp1_refused" },
+                &e.reason,
+                detail,
+            )
+            .await;
             // Re-arm only after the next broker reconciliation finds no
             // durable intent. A refusal must never silence the trailing stop.
             o.tp1 = None;

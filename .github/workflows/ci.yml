@@ -10,7 +10,8 @@ jobs:
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:16
+        # Same official Postgres image, independent of the hosted runner's Hub login.
+        image: mirror.gcr.io/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -69,6 +70,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: build the deploy image
+        # These Dockerfiles use only public images. Isolate pulls from runner credentials.
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
         run: docker build --tag jiaoyi:ci .
 
   engineering:
@@ -78,6 +82,9 @@ jobs:
       - name: test the unattended coordinator
         run: python3 -m unittest discover -s ops/engineering/tests -v
       - name: build the separate engineering image
+        # These Dockerfiles use only public images. Isolate pulls from runner credentials.
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/public-docker
         run: docker build --tag jiaoyi-engineering:ci ops/engineering
       - name: exercise worker identity and recovery mechanics in its image
         run: docker run --rm jiaoyi-engineering:ci python3 /app/smoke_image.py

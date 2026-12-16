@@ -101,7 +101,8 @@ export function startOwnerPage(doc, win) {
   function hideTarget(row) {
     const panel = row.querySelector('[data-tp1-until]');
     if (panel) {
-      panel.textContent = 'Jiaoyi TP1 · Waiting for fresh review';
+      const stage = panel.dataset.targetStage === 'TP2' ? 'TP2' : 'TP1';
+      panel.textContent = 'Jiaoyi ' + stage + ' · Waiting for fresh review';
       panel.removeAttribute('data-tp1-until');
     }
   }
