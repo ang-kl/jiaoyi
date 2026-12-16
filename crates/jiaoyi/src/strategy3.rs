@@ -4948,6 +4948,13 @@ pub async fn run_session_with_policy(
     }
     let enabled = entry_policy.fast_breakouts(env, account_id);
     let crypto = entry_policy.rolling_crypto_enabled(env, account_id);
+    let cash_recross = entry_policy.cash_recross(
+        env,
+        account_id,
+        std::env::var("JIAOYI_LIVE_CASH_RECROSS_ACCOUNT_ID")
+            .ok()
+            .as_deref(),
+    );
     let (orb_symbols, orb_metadata) =
         tokio::sync::watch::channel(opening_range::feed_symbols(&t.syms));
     let (orb_tx, orb_events) = tokio::sync::mpsc::channel(64);
@@ -4988,6 +4995,7 @@ pub async fn run_session_with_policy(
         orb_tx,
         evidence_tx,
         crypto,
+        cash_recross,
         offset,
         Utc::now,
     );
@@ -5007,6 +5015,7 @@ pub async fn run_session_with_policy(
         opening_range_enabled = entry_policy.fast_breakouts(env, account_id),
         fast_symbols_with_broker_limits = ?fast_symbols,
         rolling_crypto_enabled = crypto,
+        live_cash_recross_enabled = cash_recross,
         fast_execution_revision = 18629,
         fast_observation_policy = "asia_cash_and_rolling_crypto_18621",
         "opening range session policy"

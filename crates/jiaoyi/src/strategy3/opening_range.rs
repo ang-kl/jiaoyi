@@ -118,6 +118,9 @@ impl Trader<'_, '_> {
                 .connection()
                 .conversion_status(self.account_id());
         }
+        if let Some(original) = &event.recross_of {
+            detail["recross_of"] = json!(original);
+        }
         let signal_id = event.signal_id(self.account_id());
         if let Some(id) = &signal_id {
             detail["signal_id"] = json!(id);
@@ -126,6 +129,7 @@ impl Trader<'_, '_> {
             account = self.account_id(),
             symbol = name,
             signal_id = signal_id.as_deref(),
+            recross_of = event.recross_of.as_deref(),
             broker_outcome = detail["outcome"]["outcome"].as_str(),
             reason,
             slippage = ?detail.get("slippage"),
@@ -192,6 +196,7 @@ impl Trader<'_, '_> {
             detected,
             side,
             revision: source_revision,
+            recross_of: _,
         } = event;
         let (setup, quote, deadline) = match signal {
             Ok(s) => s,

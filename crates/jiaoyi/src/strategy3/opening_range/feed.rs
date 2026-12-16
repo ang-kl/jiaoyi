@@ -1,4 +1,5 @@
 mod markouts;
+mod recross;
 use super::*;
 use tokio::{
     sync::{broadcast, mpsc, watch},
@@ -23,6 +24,7 @@ pub(in crate::strategy3) struct FeedEvent {
     pub(super) detected: Instant,
     pub(super) side: Option<Dir>,
     pub(super) revision: Option<u64>,
+    pub(super) recross_of: Option<String>,
     pub(super) signal: Result<(Setup, Quote, Instant), &'static str>,
 }
 
@@ -197,6 +199,7 @@ impl Detector {
             detected: Instant::now(),
             side,
             revision: None,
+            recross_of: None,
             signal: result.map(|s| (s, q, Instant::now() + Duration::from_millis(remaining))),
         })
     }
@@ -261,6 +264,7 @@ impl Detector {
                         detected: Instant::now(),
                         side: None,
                         revision: None,
+                        recross_of: None,
                         signal: Err(if gap {
                             "quote_stream_lagged"
                         } else {
@@ -284,10 +288,12 @@ pub(in crate::strategy3) async fn run_feed(
     events: mpsc::Sender<FeedEvent>,
     evidence: mpsc::Sender<Evidence>,
     crypto: bool,
+    cash_recross: bool,
     offset: chrono::Duration,
     wall_now: impl Fn() -> DateTime<Utc>,
 ) -> anyhow::Result<()> {
     let mut detector = Detector::default();
+    let mut pending = HashMap::<i64, recross::Candidate>::new();
     let mut quotes = HashMap::<i64, Quote>::new();
     let mut markouts = markouts::Markouts::new(account, &evidence);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
@@ -306,6 +312,7 @@ pub(in crate::strategy3) async fn run_feed(
                 continue;
             }
         };
+        let checked = Instant::now();
         let now = wall_now() + offset;
         let decisions = match item {
             Some(Ok(receipt)) => {
@@ -314,7 +321,8 @@ pub(in crate::strategy3) async fn run_feed(
                     continue;
                 }
                 let symbols = symbols.borrow();
-                let Some((name, digits, _)) = symbols.get(&ev.symbol_id) else {
+                let Some(metadata @ (name, digits, _)) = symbols.get(&ev.symbol_id) else {
+                    pending.remove(&ev.symbol_id);
                     continue;
                 };
                 let ms = (receipt.received_at + offset).timestamp_millis();
@@ -325,6 +333,7 @@ pub(in crate::strategy3) async fn run_feed(
                     ask_ms: 0,
                 });
                 if ms < q.at() {
+                    pending.remove(&ev.symbol_id);
                     continue;
                 }
                 if let Some(b) = ev.bid {
@@ -336,31 +345,62 @@ pub(in crate::strategy3) async fn run_feed(
                     q.ask_ms = ms;
                 }
                 markouts.observe(ev.symbol_id, name, *digits, *q, now);
-                // The detector consumes its only attempt before returning a spread
-                // veto. Keep the prior range for quote-only follow-up.
+                // Only the original detector can establish a pre-admission spread veto.
+                // Markouts observe that first crossing and never supply order data.
                 let bounds = detector
                     .cash
                     .get(&ev.symbol_id)
                     .and_then(OpeningRange::observed_bounds);
-                let Some(mut event) =
-                    detector.observe(ev.symbol_id, name, *digits, *q, now, crypto)
-                else {
+                let id = ev.symbol_id;
+                let event = if let Some(mut first) =
+                    detector.observe(id, name, *digits, *q, now, crypto)
+                {
+                    first.received = Some(receipt.received_instant);
+                    first.revision = Some(revision());
+                    markouts.start(&first, *q, *digits, bounds);
+                    pending.remove(&id);
+                    if cash_recross {
+                        if let Some(c) =
+                            recross::Candidate::after_veto(account, &first, metadata, bounds, *q)
+                        {
+                            pending.insert(id, c);
+                        }
+                    }
+                    first
+                } else if let Some(candidate) = pending.get_mut(&id) {
+                    let Some(outcome) = candidate.observe(metadata, *q, now, checked, revision())
+                    else {
+                        continue;
+                    };
+                    // Consume before queueing. Even a refusal in admission or at
+                    // the writer cannot rearm this session.
+                    pending.remove(&id);
+                    match outcome {
+                        Ok(mut event) => {
+                            event.received = Some(receipt.received_instant);
+                            event
+                        }
+                        Err(reason) => {
+                            tracing::info!(account, symbol=%name, reason, "cash ORB recross ended");
+                            continue;
+                        }
+                    }
+                } else {
                     continue;
                 };
-                event.received = Some(receipt.received_instant);
-                event.revision = Some(revision());
-                markouts.start(&event, *q, *digits, bounds);
                 vec![event]
             }
             Some(Err(broadcast::error::RecvError::Closed)) => anyhow::bail!("ORB spot feed closed"),
             Some(Err(broadcast::error::RecvError::Lagged(_))) => {
                 markouts.advance(now, Some("quote_stream_lagged"));
+                pending.clear();
                 quotes.clear();
                 stops.send_replace(HashMap::new());
                 detector.finish(&symbols.borrow(), now.timestamp_millis(), true)
             }
             None => {
                 markouts.advance(now, None);
+                pending.retain(|_, c| !c.expired(now));
                 // Do this on the existing one-second timer, never per quote.
                 let symbols = symbols.borrow();
                 let previews = symbols
@@ -394,6 +434,15 @@ mod tests {
 
     #[tokio::test]
     async fn markouts_follow_both_sides_of_a_detector_veto_while_actor_waits() {
+        play_crossings(false).await;
+    }
+
+    #[tokio::test]
+    async fn cash_recross_emits_one_new_candidate_only_for_a_detector_spread_veto() {
+        play_crossings(true).await;
+    }
+
+    async fn play_crossings(enabled: bool) {
         let open: DateTime<Utc> = "2026-11-05T14:30:00Z".parse().unwrap();
         let clock = AtomicI64::new(open.timestamp_millis());
         let (spots, reader) = broadcast::channel(16);
@@ -401,7 +450,7 @@ mod tests {
             (1, ("XAUUSD".to_owned(), 2, 1)),
             (2, ("XAGUSD".to_owned(), 3, 1)),
         ]));
-        let (sender, mut events) = mpsc::channel(2);
+        let (sender, mut events) = mpsc::channel(if enabled { 3 } else { 2 });
         let (tx, mut evidence) = mpsc::channel(8);
         let reader = run_feed(
             || 42,
@@ -412,6 +461,7 @@ mod tests {
             sender,
             tx,
             false,
+            enabled,
             chrono::Duration::zero(),
             || DateTime::from_timestamp_millis(clock.load(Ordering::SeqCst)).unwrap(),
         );
@@ -444,12 +494,15 @@ mod tests {
             }
             inject(300_000, 9, 1, Some(101_002_000), Some(101_003_000)).await;
             inject(300_000, 9, 2, Some(99_800_000), Some(99_999_000)).await;
-            // Entry queue is now full. Neither the actor nor the evidence writer is polled.
+            // Neither the actor nor the evidence writer is polled.
             // Tightening outside is not a recross. Require an inside book,
-            // then one new crossing. The full order channel stays untouched.
+            // then one new crossing. In observation mode the order channel stays untouched.
             inject(300_100, 9, 2, Some(99_998_000), Some(99_999_000)).await;
             inject(300_200, 9, 2, Some(100_001_000), Some(100_002_000)).await;
             inject(300_300, 9, 2, Some(99_997_000), Some(99_998_000)).await;
+            // A further round trip cannot create an additional attempt.
+            inject(300_400, 9, 2, Some(100_001_000), Some(100_002_000)).await;
+            inject(300_500, 9, 2, Some(99_997_000), Some(99_998_000)).await;
             inject(304_999, 9, 1, Some(90_000_000), Some(91_000_000)).await;
             inject(305_000, 8, 1, Some(70_000_000), Some(71_000_000)).await;
             inject(305_000, 9, 2, Some(99_000_000), None).await; // stale ask
@@ -464,6 +517,26 @@ mod tests {
             assert!(buy.signal.is_ok());
             assert_eq!(sell.signal.unwrap_err(), "spread_over_quarter_r");
             assert_eq!(buy.revision, Some(42));
+            assert!(buy.recross_of.is_none() && sell.recross_of.is_none());
+            if enabled {
+                let retry = events.try_recv().unwrap();
+                assert_eq!(retry.recross_of, sell.signal_id(9));
+                assert_ne!(retry.signal_id(9), sell.signal_id(9));
+                assert_eq!(retry.revision, Some(42));
+                assert_eq!(retry.id, sell.id);
+                assert_eq!(retry.session, sell.session);
+                let (s, q, deadline) = retry.signal.unwrap();
+                assert_eq!(s.side, Dir::Sell);
+                assert_eq!(q.at(), open.timestamp_millis() + 300_300);
+                assert_eq!(s.entry, 99_997_000);
+                assert_eq!((s.low, s.high), (100_000_000, 101_001_000));
+                assert_eq!(deadline - retry.detected, Duration::from_millis(2_000));
+                assert_eq!(s.execution_price(q.bid, q.ask), Ok(q.bid));
+                assert_eq!(
+                    s.execution_price(q.bid - 100, q.ask),
+                    Err("price_beyond_entry_bound")
+                );
+            }
             for event in [&buy, &sell] {
                 let x = evidence.try_recv().unwrap();
                 assert_eq!(x.kind, "opening_range_crossing");
@@ -616,6 +689,7 @@ mod tests {
             watch::channel(HashMap::new()).0,
             sender,
             evidence,
+            false,
             false,
             chrono::Duration::zero(),
             || DateTime::from_timestamp_millis(clock_ms.load(Ordering::SeqCst)).unwrap(),
