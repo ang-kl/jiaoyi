@@ -138,9 +138,40 @@ ask at or below TP1 can trigger a full exit. There is no size left for
 TP2. A changed minimum, existing broker target or uncertain close prevents
 another close request. The broker stop and normal trailing remain in place.
 
+## Adaptive TP2 for five reviewed Demo remainders (18803)
+
+This optional software exit covers the previously reviewed AUDUSD, EURUSD,
+GBPUSD, NZDUSD and USDCAD Demo positions. It cannot select another position
+in those instruments. The remaining positions in the TP1 batch, new openings,
+Live accounts and manual positions keep their existing management.
+
+- Migration 29 adds the TP2 fill type. The feature is off by default. The
+  original Demo TP1 file and the separately sealed `JIAOYI_DEMO_S1_TP2_18803`
+  receipt file must both match at session startup. Keep both private.
+- Require the exact owned opening, one completed TP1 fill at the reviewed
+  price and size, and the exact broker remainder. Any extra close intent
+  blocks another exit. Missing proof, changed protection or an existing broker
+  target prevents arming. Existing stops and trailing stay in place.
+- On a new watch take the more favourable of the TP1 fill and the fresh
+  executable quote. Add the FX distance above for a long or subtract it
+  for a short. Round outward to a broker tick. Use the same five-minute
+  reviews and trend transitions as TP1. A reached target cannot be extended
+  on the next consecutive review. After an interruption require a new move.
+- Require a positive estimate on the remainder after the existing commission,
+  adverse slippage and negative swap allowances. Exclude profits already
+  taken. Actual fills can slip. A fresh bid triggers a long exit and a fresh
+  ask triggers a short exit. Request the full verified remainder once.
+- Check `s1_protection`, `s1_tp2_review`, `tp2` and `tp2_refused` against
+  fills and actual deals. The durable key `s1-tp2:<opening key>` is separate
+  from TP1. An uncertain or cancelled attempt after persistence requires
+  reconciliation. Reconnecting cannot repeat the close.
+- Removing the TP2 variable and restarting the session disables this watch.
+  The prior TP1 intent still blocks repeating TP1. Removing a variable
+  cannot reverse an executed close.
+
 ## Read the owner dashboard
 
-On the authenticated **Open trades** cards, **Jiaoyi TP1** shows the
+On the authenticated **Open trades** cards, **Jiaoyi TP1** or **Jiaoyi TP2** shows the
 executable side and level, trend, lots to close, full or partial close,
 and the review deadline in Singapore time. **Broker TP** shows the
 broker field separately. A pending or held review has no active level.
@@ -149,7 +180,7 @@ even when the next refresh stalls.
 
 Where the private machine profile disables HTML, the authenticated
 `/owner/setup-assessments` and `/owner/live-positions` responses carry
-`adaptive_tp1` for matched positions. The dashboard reads the same in-memory
+`adaptive_tp1` or `adaptive_tp2` for matched positions. The dashboard reads the same in-memory
 plan as the strategy. It cannot place orders or refresh the broker book.
 The public summary omits the plan.
 

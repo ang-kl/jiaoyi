@@ -5,12 +5,23 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Only the two batch digests go into Git. Account positions, entry prices, volumes,
+// Only the batch digests go into Git. Account positions, entry prices, volumes,
 // protective stops and the reviewed TP1 levels stay in private configuration.
 pub const LIVE_ACCOUNT: i64 = 43_002_148;
 const LIVE_LOGIN: i64 = 1_251_442;
 const LIVE_DIGEST: &str = "109ec11016e6101488810a0a347e69d1e0f6de3fd444f33cd986572d68648367";
 const DIGEST: &str = "56bccde1f379cc13530d6631188cd69855976c1efc1df3efc799f543c90b96e5";
+
+const RESIDUAL_DIGEST: &str = "53da67aaa10f73a35dba4aab2d49fb0a79e593956b962553e359af24ca1948ed";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FirstFill {
+    position: i64,
+    symbol: String,
+    volume: i64,
+    price_e5: i64,
+}
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +35,9 @@ struct Row {
     max_close: i64,
     stop_e5: i64,
     target_e5: i64,
+    // Only derived from the second sealed batch, never from a TP1 file.
+    #[serde(skip)]
+    prior_volume: Option<i64>,
 }
 
 /// No public constructor or deserializer. A single modified row invalidates
@@ -37,6 +51,29 @@ pub fn tickets(raw: &str) -> Option<[Ticket; 8]> {
 
 pub fn live_tickets(raw: &str) -> Option<[Ticket; 2]> {
     decode(raw, LIVE_DIGEST, LIVE_ACCOUNT)
+}
+
+/// Intersect the five reviewed TP1 receipts with the original Demo tickets.
+/// A digest identifies the batch. Reconciliation must also prove the actual
+/// fill in the account ledger before a residual can be armed.
+pub fn second_tickets(raw: &str, originals: &[Ticket]) -> Option<Vec<Ticket>> {
+    let raw = raw.trim();
+    if format!("{:x}", Sha256::digest(raw.as_bytes())) != RESIDUAL_DIGEST {
+        return None;
+    }
+    let fills: [FirstFill; 5] = serde_json::from_str(raw).ok()?;
+    let mut result = Vec::new();
+    for fill in fills {
+        let old = originals.iter().find(|t| t.position() == fill.position)?;
+        if result
+            .iter()
+            .any(|t: &Ticket| t.position() == fill.position)
+        {
+            return None;
+        }
+        result.push(old.residual(fill)?);
+    }
+    Some(result)
 }
 
 fn decode<const N: usize>(raw: &str, digest: &str, account: i64) -> Option<[Ticket; N]> {
@@ -115,6 +152,10 @@ pub struct Protection {
 }
 
 impl Protection {
+    pub(super) fn is_tp2(&self) -> bool {
+        self.ticket.is_tp2()
+    }
+
     pub(super) fn account(&self) -> i64 {
         self.ticket.account()
     }
@@ -163,6 +204,7 @@ impl Protection {
                 p.stop_loss,
             )
             && part.volume <= self.ticket.0.max_close
+            && (!self.is_tp2() || (part.volume == part.total && part.first != self.ticket.floor()))
             && self.ticket.favourable(part.first, self.ticket.floor())
             && p.stop_loss
                 .is_some_and(|s| self.ticket.favourable(s, self.stop))
@@ -171,6 +213,43 @@ impl Protection {
 }
 
 impl Ticket {
+    fn residual(&self, fill: FirstFill) -> Option<Self> {
+        let mut row = self.0.clone();
+        if self.account() != ACCOUNT
+            || self.is_tp2()
+            || !matches!(
+                self.symbol(),
+                "AUDUSD" | "EURUSD" | "GBPUSD" | "NZDUSD" | "USDCAD"
+            )
+            || row.position != fill.position
+            || row.symbol != fill.symbol
+            || fill.volume <= 0
+            || fill.volume > row.max_close
+            || fill.volume >= row.volume
+            || fill.price_e5 <= 0
+            || fill.price_e5 == row.entry_e5
+            || (fill.price_e5 > row.entry_e5) != row.buy
+        {
+            return None;
+        }
+        row.prior_volume = Some(fill.volume);
+        row.volume -= fill.volume;
+        row.max_close = row.volume;
+        row.target_e5 = fill.price_e5;
+        Some(Self(row, ACCOUNT))
+    }
+
+    pub fn is_tp2(&self) -> bool {
+        self.0.prior_volume.is_some()
+    }
+
+    pub fn prior_matches(&self, opened: i64, closed: i64, fill: f64) -> bool {
+        self.account() == ACCOUNT
+            && self.0.prior_volume == Some(closed)
+            && opened.checked_sub(closed) == Some(self.0.volume)
+            && (fill - self.floor()).abs() < 1e-10
+    }
+
     pub fn account(&self) -> i64 {
         self.1
     }
@@ -234,6 +313,11 @@ impl Ticket {
         charges: Charges,
     ) -> Option<S1Partial> {
         let row = &self.0;
+        let valid_fraction = if self.is_tp2() {
+            fraction == 1. && first != self.floor()
+        } else {
+            (0.25..=0.75).contains(&fraction)
+        };
         let legal =
             |v: i64| v >= limits.min && v % limits.step == 0 && limits.max.is_none_or(|m| v <= m);
         if limits.min <= 0
@@ -246,7 +330,7 @@ impl Ticket {
                 && (limits.min != row.volume || row.max_close != row.volume || row.buy))
             || !fee_per_unit.is_finite()
             || fee_per_unit < 0.
-            || !(0.25..=0.75).contains(&fraction)
+            || !valid_fraction
             || !first.is_finite()
             || first <= 0.
             || !self.favourable(first, self.floor())

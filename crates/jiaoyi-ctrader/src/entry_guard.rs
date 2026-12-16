@@ -387,7 +387,11 @@ impl EntryGuard {
                         })
                     {
                         return Err(fail(
-                            "S1_TP1_REVIEW_EXPIRED",
+                            if p.is_tp2() {
+                                "S1_TP2_REVIEW_EXPIRED"
+                            } else {
+                                "S1_TP1_REVIEW_EXPIRED"
+                            },
                             "wrong account, stale review or quote predating the five-minute window",
                         ));
                     }

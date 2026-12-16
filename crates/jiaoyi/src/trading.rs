@@ -884,7 +884,7 @@ pub(crate) async fn historical_strategy_position(
 struct FillOf<'s> {
     account_id: i64,
     key: &'s str,
-    /// `open`, `tp1` or `trail`.
+    /// Opening order, TP1, TP2 or trailing amendment.
     kind: &'s str,
     symbol: &'s str,
     /// Held direction for exits and amendments, order side for entries.
@@ -913,7 +913,7 @@ async fn record_fill(
 ) -> Result<bool, jiaoyi_store::sqlx::Error> {
     let s = crate::fills::summarize(sent, f.position_id, f.volume);
     // An open's latency runs to its fill; an amend's to its answer.
-    let answered_at = if matches!(f.kind, "open" | "tp1") {
+    let answered_at = if matches!(f.kind, "open" | "tp1" | "tp2") {
         s.filled_at
     } else {
         s.answered_at
@@ -939,7 +939,7 @@ async fn record_fill(
             decision_price: f.decision_price,
             fill_price: s.price,
             slippage: crate::fills::slippage(
-                if f.kind == "tp1" {
+                if matches!(f.kind, "tp1" | "tp2") {
                     crate::fills::exit_side(f.side)
                 } else {
                     f.side

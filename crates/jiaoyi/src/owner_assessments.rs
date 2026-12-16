@@ -289,9 +289,12 @@ pub(crate) fn attach_tp1(report: &mut Value, live: &crate::trading::LivenessMap)
             {
                 // The owner API and rendered cards share one expiring view.
                 // Keep internal join keys out of the dashboard payload.
-                object["adaptive_tp1"] = if row["state"] == "reviewed"
-                    && review_until(row).is_some()
-                {
+                let key = if row["stage"] == "tp2" {
+                    "adaptive_tp2"
+                } else {
+                    "adaptive_tp1"
+                };
+                object[key] = if row["state"] == "reviewed" && review_until(row).is_some() {
                     serde_json::json!({"state":"reviewed","level":row["level"],"trend":row["trend"],
                         "lots":row["lots"],"full":row["full"],"until":row["until"]})
                 } else if row["state"] == "reviewed" {
@@ -311,7 +314,11 @@ fn review_until(plan: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
 }
 
 fn tp1_html(object: &Value) -> String {
-    let plan = &object["adaptive_tp1"];
+    let (stage, plan) = if let Some(plan) = object.get("adaptive_tp2") {
+        ("TP2", plan)
+    } else {
+        ("TP1", &object["adaptive_tp1"])
+    };
     let label = match plan["state"].as_str() {
         Some("recorded") => "Close recorded · check execution history",
         Some("checking") => "Checking close",
@@ -330,7 +337,7 @@ fn tp1_html(object: &Value) -> String {
                     "Partial close"
                 };
                 return format!(
-                    r#"<div class="tp1-panel" data-tp1-until="{}"><b>Jiaoyi TP1 · {}</b><strong>{exit} {}</strong><span>{close} · {} lots</span><small>Software exit · review ends {} SGT</small></div>"#,
+                    r#"<div class="tp1-panel" data-tp1-until="{}" data-target-stage="{stage}"><b>Jiaoyi {stage} · {}</b><strong>{exit} {}</strong><span>{close} · {} lots</span><small>Software exit · review ends {} SGT</small></div>"#,
                     text(&plan["until"]),
                     text(&plan["trend"]),
                     text(&plan["level"]),
@@ -344,7 +351,7 @@ fn tp1_html(object: &Value) -> String {
         }
         _ => return String::new(),
     };
-    format!(r#"<div class="tp1-panel"><b>Jiaoyi TP1</b><span>{label}</span></div>"#)
+    format!(r#"<div class="tp1-panel"><b>Jiaoyi {stage}</b><span>{label}</span></div>"#)
 }
 
 /// All positions remain visible in the initial owner snapshot, independently
@@ -509,8 +516,10 @@ pub fn live_positions(report: &Value) -> Value {
             if valid {
                 row["html"] = Value::String(position_row(account, object));
                 row["card_html"] = Value::String(position_card(account, object));
-                if let Some(plan) = object.get("adaptive_tp1") {
-                    row["adaptive_tp1"] = plan.clone();
+                for key in ["adaptive_tp1", "adaptive_tp2"] {
+                    if let Some(plan) = object.get(key) {
+                        row[key] = plan.clone();
+                    }
                 }
             }
             row
@@ -573,6 +582,27 @@ mod tests {
         crate::trading::beat(&live, 7, |l| {
             l.adaptive_tp1.insert(11, plan.clone());
         });
+        let mut terminal = plan.clone();
+        terminal["stage"] = json!("tp2");
+        crate::trading::beat(&live, 9, |l| {
+            l.adaptive_tp1.insert(11, terminal);
+        });
+        let mut second = json!({"accounts":[book(9)]});
+        attach_tp1(&mut second, &live);
+        let updates = live_positions(&second);
+        let row = &updates["accounts"][0]["positions"][0];
+        assert_eq!(row["adaptive_tp2"]["level"], "40.75");
+        assert!(row.get("adaptive_tp1").is_none());
+        assert!(row["adaptive_tp2"].get("entry_key").is_none());
+        assert!(row["card_html"]
+            .as_str()
+            .unwrap()
+            .contains("Jiaoyi TP2 · Strong"));
+        assert!(row["html"]
+            .as_str()
+            .unwrap()
+            .contains("data-target-stage=\"TP2\""));
+        assert!(!home_card(&second, &Value::Null, false).contains("40.75"));
         let mut r = json!({"accounts":[book(7),book(8)]});
         attach_tp1(&mut r, &live);
         let html = home_card(&r, &Value::Null, true);

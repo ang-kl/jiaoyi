@@ -1,4 +1,4 @@
-//! Two independently sealed batches of open S1 positions. Historical work runs
+//! Independently sealed batches of open S1 positions. Historical work runs
 //! alongside the account loop. The quote path only polls a bounded mailbox.
 use super::*;
 use anyhow::{ensure, Context};
@@ -7,6 +7,7 @@ use jiaoyi_ctrader::messages::ProtoOaTrendbarPeriod::M5;
 use tokio::sync::{mpsc, oneshot};
 
 const LIVE_VAR: &str = "JIAOYI_LIVE_S1_TP1_18801";
+const RESIDUAL_VAR: &str = "JIAOYI_DEMO_S1_TP2_18803";
 const DEMO_VAR: &str = "JIAOYI_DEMO_S1_TP1_18798";
 
 pub(in crate::trading) struct Desk {
@@ -40,6 +41,9 @@ impl Desk {
     pub(super) fn publish(&self, o: &Own, state: &'static str) {
         let mut view = json!({"state":state, "entry_key":o.entry_key, "symbol_id":o.symbol_id,
             "entry":o.entry,"side":o.side, "volume":o.volume});
+        if self.ticket(o.position_id).is_some_and(Ticket::is_tp2) {
+            view["stage"] = json!("tp2");
+        }
         if state == "reviewed" {
             let (Some(part), Some(w)) = (&o.tp1, &o.review) else {
                 return;
@@ -85,10 +89,32 @@ pub(in crate::trading) fn desk(
                 Environment::Demo => sealed::tickets(s).map(Vec::from),
                 Environment::Live => sealed::live_tickets(s).map(Vec::from),
             });
-            let Some(tickets) = tickets else {
+            let Some(mut tickets) = tickets else {
                 tracing::warn!(account, "unrecognised S1 TP1 file, trailing unchanged");
                 return None;
             };
+            if env == Environment::Demo {
+                if let Some(raw) = std::env::var_os(RESIDUAL_VAR) {
+                    if let Some(batch) = raw
+                        .to_str()
+                        .and_then(|s| sealed::second_tickets(s, &tickets))
+                    {
+                        for target in batch {
+                            if let Some(old) = tickets
+                                .iter_mut()
+                                .find(|t| t.position() == target.position())
+                            {
+                                *old = target;
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            account,
+                            "unrecognised Demo TP2 file, original TP1 and trailing unchanged"
+                        );
+                    }
+                }
+            }
             Some(Desk {
                 account,
                 live: live.clone(),
@@ -117,6 +143,56 @@ pub(in crate::trading) struct Watch {
     last: Option<(DateTime<Utc>, Trend, f64)>,
 }
 
+/// Reuse the reconciliation read for prior close intents. Keep every
+/// uncertain or unrelated close, even one with no corresponding fill.
+pub(super) async fn close_history(
+    pool: &PgPool,
+    account: i64,
+    ids: &[i64],
+    residuals: &[i64],
+) -> Result<HashMap<i64, Vec<sqlx::postgres::PgRow>>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT c.position_id, c.entry_key AS close_key, i.entry_key AS open_key,
+                i.symbol_id, i.side, i.volume AS opened, f.symbol, f.volume AS closed, f.fill_price
+         FROM trading_intents c
+         LEFT JOIN strategy1_fills f ON c.position_id=ANY($3)
+              AND f.entry_key=c.entry_key AND f.account_id=c.account_id
+              AND f.position_id=c.position_id AND f.volume=c.volume
+              AND f.kind='tp1' AND f.outcome='filled' AND f.label=$4
+              AND f.answered_at IS NOT NULL AND f.fill_price IS NOT NULL
+         LEFT JOIN trading_intents i ON i.entry_key=f.detail->>'open_entry_key'
+              AND c.entry_key='s1-tp1:' || i.entry_key AND i.account_id=c.account_id
+              AND i.kind='open' AND i.s1_take_profit IS NULL AND i.volume>f.volume
+              AND i.side=f.side AND i.symbol_id IS NOT NULL
+         WHERE c.account_id=$1 AND c.kind='close' AND c.position_id=ANY($2)",
+    )
+    .bind(account)
+    .bind(ids)
+    .bind(residuals)
+    .bind(LABEL)
+    .fetch_all(pool)
+    .await?;
+    let mut result = HashMap::new();
+    for r in rows {
+        result
+            .entry(r.get("position_id"))
+            .or_insert_with(Vec::new)
+            .push(r);
+    }
+    Ok(result)
+}
+
+/// A smaller broker position alone cannot prove a completed TP1. The
+/// opening join requires a matching, filled close and non-null quantities.
+pub(super) fn verified_first(ticket: &Ticket, o: &Own, history: &[sqlx::postgres::PgRow]) -> bool {
+    let [row] = history else { return false };
+    row.get::<Option<&str>, _>("open_key") == Some(o.entry_key.as_str())
+        && row.get::<i64, _>("symbol_id") == o.symbol_id
+        && row.get::<&str, _>("side") == o.side.as_str()
+        && row.get::<&str, _>("symbol") == ticket.symbol()
+        && ticket.prior_matches(row.get("opened"), row.get("closed"), row.get("fill_price"))
+}
+
 pub(super) fn attach(
     ticket: &Ticket,
     o: &mut Own,
@@ -125,8 +201,11 @@ pub(super) fn attach(
     detail: &mut Value,
 ) -> &'static str {
     let live = ticket.account() == LIVE_ACCOUNT;
+    let second = ticket.is_tp2();
     let hold = if attempted {
-        Some(if live {
+        Some(if second {
+            "demo_tp2_close_already_recorded"
+        } else if live {
             "live_tp1_close_already_recorded"
         } else {
             "demo_tp1_close_already_recorded"
@@ -139,7 +218,9 @@ pub(super) fn attach(
         || !ticket.matches(o.position_id, o.side, o.entry, o.volume, o.stop)
         || o.charges.is_none()
     {
-        Some(if live {
+        Some(if second {
+            "demo_tp2_position_or_protection_changed"
+        } else if live {
             "live_tp1_position_or_protection_changed"
         } else {
             "demo_tp1_position_or_protection_changed"
@@ -160,13 +241,17 @@ pub(super) fn attach(
         last: None,
     });
     if let Some(part) = &o.tp1 {
-        detail["tp1"] = json!(part.first);
-        detail["tp1_volume"] = json!(part.volume);
-        if live {
+        detail[if second { "tp2" } else { "tp1" }] = json!(part.first);
+        detail[if second { "tp2_volume" } else { "tp1_volume" }] = json!(part.volume);
+        if second {
+            "demo_tp2_armed"
+        } else if live {
             "live_tp1_armed"
         } else {
             "demo_tp1_armed"
         }
+    } else if second {
+        "demo_tp2_waiting_for_review"
     } else if live {
         "live_tp1_waiting_for_review"
     } else {
@@ -272,11 +357,11 @@ async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<(
     let env = match id {
         LIVE_ACCOUNT => Environment::Live,
         demo::ACCOUNT => Environment::Demo,
-        _ => anyhow::bail!("unrecognised TP1 account"),
+        _ => anyhow::bail!("unrecognised reviewed S1 account"),
     };
     ensure!(
         jiaoyi_store::account_environment(pool, id).await? == Some(env),
-        "TP1 account environment mismatch"
+        "reviewed S1 account environment mismatch"
     );
     let token = jiaoyi_store::load_token(pool)
         .await?
@@ -290,7 +375,7 @@ async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<(
             Environment::Demo => crate::demo_batch::demo_grant(&grant),
             Environment::Live => sealed::live_grant(&grant),
         },
-        "unverified TP1 trading grant"
+        "unverified reviewed S1 trading grant"
     );
     let t = session.trader().await?;
     sealed::verify_account(id, &t).map_err(anyhow::Error::msg)?;
@@ -303,7 +388,7 @@ async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<(
                 .await?
                 .iter()
                 .any(|a| a.asset_id == t.deposit_asset_id && a.name == "USD"),
-        "unverified TP1 login, broker or currency"
+        "unverified reviewed S1 login, broker or currency"
     );
     Ok(())
 }
@@ -342,7 +427,7 @@ async fn observed_fee(
 async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyhow::Result<Review> {
     ensure!(
         job.ticket.account() == session.account().id() && job.ticket.instrument_matches(job.id),
-        "TP1 ticket mismatch"
+        "reviewed ticket mismatch"
     );
     let list = session.cached_symbols_list().await?;
     let mut found = list.symbol.iter().filter(|s| {
@@ -472,6 +557,13 @@ pub(super) async fn refresh(
     let now = Utc::now();
     let end = DateTime::from_timestamp(now.timestamp().div_euclid(300) * 300, 0).unwrap();
     let name = Some(sym.name.as_str());
+    let second = w.ticket.is_tp2();
+    let kind = if second {
+        "s1_tp2_review"
+    } else {
+        "s1_tp1_review"
+    };
+    let label = if second { "TP2" } else { "TP1" };
     if w.requested != Some(end) {
         o.tp1 = None;
         w.prepared = None;
@@ -509,7 +601,7 @@ pub(super) async fn refresh(
                 desk.publish(o, "held");
                 d.note(
                     name,
-                    "s1_tp1_review",
+                    kind,
                     &format!("position {} review unavailable: {e}", o.position_id),
                     json!({"position_id":o.position_id,"reviewed_at":end}),
                 )
@@ -553,20 +645,26 @@ pub(super) async fn refresh(
         .last
         .filter(|(at, _, _)| *at + chrono::Duration::minutes(5) == end)
         .map(|(_, old, p)| (old, p));
-    let Some(first) = price(
-        o.side,
-        w.ticket.floor(),
-        exit,
-        weight * factor * r.atr,
-        grid.digits,
-        r.trend,
-        prior,
-    ) else {
+    let distance = weight * factor * r.atr;
+    // A residual needs a fresh move beyond BOTH the actual TP1 fill and
+    // the executable quote. The existing continuous-review rule still
+    // honours an already reached target before considering extensions.
+    let floor = if second {
+        w.ticket.floor() + sign(o.side) * distance
+    } else {
+        w.ticket.floor()
+    };
+    let fraction = if second { 1. } else { fraction };
+    let Some(first) = price(o.side, floor, exit, distance, grid.digits, r.trend, prior) else {
         return;
     };
-    let detail = json!({"position_id":o.position_id,"reviewed_at":end,"trend":format!("{:?}",r.trend),
+    let mut detail = json!({"position_id":o.position_id,"reviewed_at":end,"trend":format!("{:?}",r.trend),
         "atr15":r.atr,"requested_fraction":fraction,"fee_per_unit":r.fee,"fee_source":r.fee_source,"stop":stop,
-        "exit_quote":exit,"tp1":first,"broker_tp":null});
+        "exit_quote":exit,"broker_tp":null});
+    detail[if second { "tp2" } else { "tp1" }] = json!(first);
+    if second {
+        detail["tp1_fill"] = json!(w.ticket.floor());
+    }
     o.tp1 = w.ticket.plan(
         &o.entry_key,
         grid,
@@ -580,20 +678,20 @@ pub(super) async fn refresh(
     let reason = if let Some(part) = &o.tp1 {
         w.last = Some((end, r.trend, first));
         format!(
-            "position {} {:?} TP1 {} volume {} fee_source={}",
+            "position {} {:?} {label} {} volume {} fee_source={}",
             o.position_id, r.trend, first, part.volume, r.fee_source
         )
     } else {
         format!(
-            "position {} no legal covered TP1 size within cap",
+            "position {} no legal covered {label} size within cap",
             o.position_id
         )
     };
     w.prepared = None;
     desk.publish(o, if o.tp1.is_some() { "reviewed" } else { "held" });
-    let mut detail = detail;
-    detail["tp1_volume"] = json!(o.tp1.as_ref().map(|p| p.volume));
-    d.note(name, "s1_tp1_review", &reason, detail).await;
+    detail[if second { "tp2_volume" } else { "tp1_volume" }] =
+        json!(o.tp1.as_ref().map(|p| p.volume));
+    d.note(name, kind, &reason, detail).await;
 }
 
 #[cfg(test)]
@@ -601,6 +699,42 @@ mod tests {
     use super::*;
     use jiaoyi_ctrader::DailyBar;
     use Trend::{Mixed, Strong, Weak};
+
+    #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
+    async fn close_history_preserves_uncertainty_and_only_links_proven_first_fills(pool: PgPool) {
+        let account = demo::ACCOUNT;
+        sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,symbol_id,side,volume,max_risk)
+            SELECT $1, 's1:'||n, 'open','open',NULL,10,'sell',900,0 FROM generate_series(1,5) n
+            UNION ALL SELECT $1, 's1-tp1:s1:'||n, 'close','close',n,NULL,NULL,300,0 FROM generate_series(1,5) n")
+            .bind(account).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO strategy1_fills(account_id,entry_key,label,prereg_hash,kind,symbol,position_id,side,outcome,sent_at,answered_at,fill_price,volume,detail)
+            SELECT $1,'s1-tp1:s1:'||n,'jiaoyi-s1','test','tp1','EURUSD',n,'sell',
+                   CASE WHEN n=2 THEN 'unconfirmed' ELSE 'filled' END,now(),now(),1.10,
+                   CASE WHEN n=3 THEN 200 ELSE 300 END, jsonb_build_object('open_entry_key','s1:'||n)
+            FROM generate_series(1,4) n")
+            .bind(account).execute(&pool).await.unwrap();
+        let ids = [1, 2, 3, 4, 5];
+        let history = close_history(&pool, account, &ids, &[1, 2, 3, 5])
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 5);
+        for id in ids {
+            let key = history[&id][0].get::<Option<&str>, _>("open_key");
+            assert_eq!(key, (id == 1).then_some("s1:1"));
+        }
+        assert!(close_history(&pool, LIVE_ACCOUNT, &ids, &[])
+            .await
+            .unwrap()
+            .is_empty());
+        sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+            VALUES ($1,'s1-tp2:s1:1','uncertain','close',1,600,0)")
+            .bind(account).execute(&pool).await.unwrap();
+        let after = close_history(&pool, account, &ids, &[1]).await.unwrap();
+        assert_eq!(after[&1].len(), 2);
+        assert!(after[&1]
+            .iter()
+            .any(|r| r.get::<&str, _>("close_key") == "s1-tp2:s1:1"));
+    }
 
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
     async fn only_own_opening_fills_extend_observed_fees(pool: PgPool) {

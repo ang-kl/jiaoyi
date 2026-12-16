@@ -1246,7 +1246,7 @@ pub struct S1Partial {
 }
 
 /// Ordinary plans require the existing broker TP2. Only the reviewed
-/// positions can have a software TP1 with no broker target.
+/// positions can have a software exit with no broker target.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum S1Protection {
@@ -1262,8 +1262,13 @@ impl S1Partial {
         }
     }
 
+    pub fn is_tp2(&self) -> bool {
+        matches!(&self.terminal, S1Protection::Reviewed(p) if p.is_tp2())
+    }
+
     pub fn key(&self) -> String {
-        format!("s1-tp1:{}", self.open_key)
+        let stage = if self.is_tp2() { "tp2" } else { "tp1" };
+        format!("s1-{stage}:{}", self.open_key)
     }
 
     /// The broker owns the terminal target. Do not request a partial
@@ -1331,10 +1336,10 @@ pub async fn send_s1_partial<L: Ledger>(
     wait: Duration,
 ) -> Result<Sent, SendError> {
     let crate::entry_guard::Signal::S1Partial(part) = &guard.signal else {
-        return refuse("missing S1 TP1 guard").map_err(Into::into);
+        return refuse("missing S1 target guard").map_err(Into::into);
     };
     if guard.account_id != session.account().id() {
-        return refuse("S1 TP1 account mismatch").map_err(Into::into);
+        return refuse("S1 target account mismatch").map_err(Into::into);
     }
     if let S1Protection::Reviewed(plan) = &part.terminal {
         if guard.account_id != plan.account() {
@@ -1705,8 +1710,10 @@ async fn send_inner<L: Ledger>(
                             && o.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
                     })
                 {
-                    return refuse("S1 TP1 ownership, size, protection or closing order changed")
-                        .map_err(Into::into);
+                    return refuse(
+                        "S1 target ownership, size, protection or closing order changed",
+                    )
+                    .map_err(Into::into);
                 }
                 session
                     .connection()
