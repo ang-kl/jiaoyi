@@ -801,7 +801,7 @@ async fn dispatch_policy_benchmark(pool: PgPool) {
     for (label, offset, account_delay, ledger_delay, prepared, repetitions) in scenarios {
         for repetition in 0..repetitions {
             // Only this sqlx test's disposable isolated database is reset.
-            sqlx::raw_sql("TRUNCATE strategy3_orders,strategy3_fills,trading_intents,trading_events,trading_decisions;")
+            sqlx::raw_sql("TRUNCATE strategy3_orders,strategy3_fills,day_budget_reservations,trading_intents,trading_events,trading_decisions;")
                 .execute(&pool).await.unwrap();
             sqlx::query("UPDATE dispatch_bench_control SET ledger_delay_ms=$1")
                 .bind(ledger_delay)
