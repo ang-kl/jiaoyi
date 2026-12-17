@@ -438,16 +438,15 @@ async fn automatic_detects_silent_loss_with_no_ticks_and_does_not_use_stale_quot
     assert!(log.lock().unwrap().amends.is_empty());
 }
 
-#[sqlx::test(migrator = "store::MIGRATOR")]
-async fn automatic_preserves_explicit_split_and_restores_only_its_terminal(pool: PgPool) {
-    let mut f = designated(&pool, Environment::Demo).await;
+async fn open_split(pool: &PgPool) -> FakeBroker {
+    let f = designated(pool, Environment::Demo).await;
     for (key, value) in [
         ("trading.s1_tp1_pct_r", 60),
         ("trading.s1_tp2_pct_r", 125),
         ("trading.s1_tp1_close_pct", 40),
     ] {
         settings::change(
-            &pool,
+            pool,
             key,
             Some(DESIGNATED),
             Some(json!(value)),
@@ -457,11 +456,17 @@ async fn automatic_preserves_explicit_split_and_restores_only_its_terminal(pool:
         .await
         .unwrap();
     }
-    let initial = trade(&pool, &f, 2, Environment::Demo).await;
+    let initial = trade(pool, &f, 2, Environment::Demo).await;
     assert_eq!(
         initial.lock().unwrap().orders[0].relative_take_profit,
         Some(15_000_000)
     );
+    f
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn automatic_preserves_explicit_split_and_restores_only_its_terminal(pool: PgPool) {
+    let mut f = open_split(&pool).await;
     f.positions.lock().unwrap()[0].take_profit = None;
     restart_quotes(&mut f);
     let log = trade(&pool, &f, 5, Environment::Demo).await;
@@ -473,6 +478,67 @@ async fn automatic_preserves_explicit_split_and_restores_only_its_terminal(pool:
         .await
         .iter()
         .any(|(_, m)| m.contains("tp2_verified_tp1_armed native=native_final_tp_verified")));
+}
+
+async fn missing_tp2_after_partial(pool: &PgPool) -> FakeBroker {
+    let mut f = open_split(pool).await;
+    f.quotes.insert(ETH, vec![q(3684., 3686.)]);
+    let log = trade(pool, &f, 3, Environment::Demo).await;
+    let count = log.lock().unwrap().closes.len();
+    assert_eq!(count, 1, "{:?}", history(pool).await);
+    {
+        let mut pos = f.positions.lock().unwrap();
+        assert_eq!(pos[0].trade_data.volume, 3);
+        assert_eq!(pos[0].take_profit.take(), Some(3761.));
+    }
+    restart_quotes(&mut f);
+    f
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn automatic_repairs_missing_tp2_after_proven_tp1_once(pool: PgPool) {
+    let f = missing_tp2_after_partial(&pool).await;
+    let stop = f.positions.lock().unwrap()[0].stop_loss;
+    // A settled partial must never re-arm TP1. Restore the frozen terminal
+    // even when the active configuration subsequently changes.
+    settings::change(
+        &pool,
+        "trading.s1_tp2_pct_r",
+        Some(DESIGNATED),
+        Some(json!(140)),
+        "test",
+        "change",
+    )
+    .await
+    .unwrap();
+    let repair = trade(&pool, &f, 4, Environment::Demo).await;
+    let seen = repair.lock().unwrap().clone();
+    assert!(seen.orders.is_empty() && seen.closes.is_empty());
+    assert_eq!(seen.amends.len(), 1, "{:?}", history(&pool).await);
+    assert_eq!(
+        (seen.amends[0].stop_loss, seen.amends[0].take_profit),
+        (stop, Some(3761.))
+    );
+    let again = trade(&pool, &f, 3, Environment::Demo).await;
+    let after = again.lock().unwrap().clone();
+    assert!(after.orders.is_empty() && after.closes.is_empty() && after.amends.is_empty());
+    assert_eq!(f.positions.lock().unwrap()[0].trade_data.volume, 3);
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn automatic_tp2_repair_is_held_for_a_second_close_intent(pool: PgPool) {
+    let f = missing_tp2_after_partial(&pool).await;
+    let id = f.positions.lock().unwrap()[0].position_id;
+    sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+        VALUES($1,'uncertain-second-close','new','close',$2,1,0)")
+        .bind(DESIGNATED).bind(id).execute(&pool).await.unwrap();
+    let log = trade(&pool, &f, 4, Environment::Demo).await;
+    let seen = log.lock().unwrap().clone();
+    assert!(seen.orders.is_empty() && seen.closes.is_empty() && seen.amends.is_empty());
+    assert!(history(&pool)
+        .await
+        .iter()
+        .any(|(k, reason)| k == "s1_tp_repair_held" && reason.contains("remainder unverified")));
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]

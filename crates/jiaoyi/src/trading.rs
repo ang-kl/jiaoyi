@@ -1756,28 +1756,30 @@ async fn reconcile(
     // if the count stayed constant. Other strategies and manual rows are read only.
     let statuses: HashMap<_, _> = protection
         .iter()
-        .filter_map(|a| {
-            Some((
-                a.detail["position_id"].as_i64()?,
-                a.detail["target_status"].as_str()?,
-            ))
-        })
+        .filter_map(|a| Some((a.detail["position_id"].as_i64()?, &a.detail)))
         .collect();
     let positions: Vec<_> = res
         .position
         .iter()
         .map(|p| {
-            let status = statuses.get(&p.position_id).copied().unwrap_or(
+            let detail = statuses.get(&p.position_id);
+            let status = detail.and_then(|d| d["target_status"].as_str()).unwrap_or(
                 match p.trade_data.label.as_deref() {
                     Some(LABEL) => "authority_unverified",
                     Some("jiaoyi-s3") => "s3_observed",
                     _ => "external_observed",
                 },
             );
-            json!({"position":p.position_id,"symbol_id":p.trade_data.symbol_id,
+            let mut snapshot = json!({"position":p.position_id,"symbol_id":p.trade_data.symbol_id,
             "symbol":syms.get(&p.trade_data.symbol_id).map(|s|&s.name),
             "tp":p.take_profit,"sl_present":p.stop_loss.is_some_and(|v|v.is_finite() && v>0.),
-            "status":status})
+            "status":status});
+            for key in ["close_receipt", "recovery_hold"] {
+                if let Some(value) = detail.and_then(|d| d[key].as_str()) {
+                    snapshot[key] = json!(value);
+                }
+            }
+            snapshot
         })
         .collect();
     tracing::info!(account=account_id,as_of=%book_requested_at, count=positions.len(), positions=%serde_json::Value::Array(positions),"cTrader protection snapshot");

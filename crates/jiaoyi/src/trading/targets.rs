@@ -176,7 +176,8 @@ async fn opening_plans(
     include_legacy: bool,
 ) -> Result<HashMap<String, Opening>, sqlx::Error> {
     let rows = sqlx::query("SELECT i.entry_key, i.symbol_id, i.side, i.volume, i.relative_stop, i.s1_take_profit,
-        EXISTS (SELECT FROM trading_intents c WHERE c.entry_key='s1-tp1:' || i.entry_key) AS attempted,
+        EXISTS (SELECT FROM trading_intents c WHERE c.account_id=i.account_id
+            AND c.entry_key='s1-tp1:' || i.entry_key) AS attempted,
         n.entry_key IS NOT NULL AS native_attempt, n.position_id AS native_position,
         n.take_profit AS native_target, n.stop_price AS native_stop, n.s1_take_profit AS native_plan,
         (SELECT bool_or(e.kind IN ('REFUSED_BEFORE_SEND','ORDER_REJECTED','ORDER_ERROR'))
@@ -269,10 +270,6 @@ pub(super) async fn audit(
             } else {
                 plan.is_some_and(|p| p.attempted) || !history.is_empty()
             };
-            let cancellation = (ticket.account() == gate::reviewed::LIVE_ACCOUNT
-                && ticket.symbol() == "ETHUSD")
-                .then(|| reviewed::cancellation(history, &o.entry_key, o.volume))
-                .flatten();
             let status = attempted.then(|| {
                 let stage = if ticket.is_tp2() { "tp2" } else { "tp1" };
                 let primary = format!("s1-{stage}:{}", o.entry_key);
@@ -289,6 +286,20 @@ pub(super) async fn audit(
                     .unwrap_or("uncertain")
             });
             detail["close_receipt"] = json!(status);
+            let cancellation = if ticket.account() == gate::reviewed::LIVE_ACCOUNT
+                && ticket.symbol() == "ETHUSD"
+                && status == Some("cancelled")
+            {
+                match reviewed::cancellation_check(history, &o.entry_key, o.volume) {
+                    Ok(order) => Some(order),
+                    Err(reason) => {
+                        detail["recovery_hold"] = json!(reason);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             let native = plan
                 .and_then(|p| p.native.as_ref())
                 .map_or(native::State::Absent, |r| r.inspect(o));
@@ -389,13 +400,17 @@ pub(super) async fn audit(
             .and_then(Value::as_str)
             .map(|status| format!(" close_receipt={status}"))
             .unwrap_or_default();
+        let hold = detail["recovery_hold"]
+            .as_str()
+            .map(|reason| format!(" recovery_hold={reason}"))
+            .unwrap_or_default();
         let observed = o
             .broker_tp
             .map_or_else(|| "none".to_owned(), |tp| tp.to_string());
         reports.push(Audit {
             symbol: sym.map(|s| s.name.clone()),
             reason: format!(
-                "position {} SL={sl} TP={state}{native}{receipt} broker_tp={observed}",
+                "position {} SL={sl} TP={state}{native}{receipt}{hold} broker_tp={observed}",
                 o.position_id
             ),
             detail,
@@ -530,20 +545,26 @@ pub(super) async fn manage(
     let mut detail = json!({"entry_key":key,"open_entry_key":o.entry_key,"position_id":o.position_id,
         "tp2":part.broker_target(),"volume":part.volume,"bid":bid,"ask":ask});
     detail[kind] = json!(part.first);
-    if let Some(order) = part.cancelled_order() {
-        let history = reviewed::close_history(ctx.pool, account, &[o.position_id], &[]).await?;
-        let current = history
-            .get(&o.position_id)
-            .and_then(|rows| reviewed::cancellation(rows, &o.entry_key, o.volume));
-        if current != Some(order) {
+    if second || part.cancelled_order().is_some() {
+        let Some(desk) = &book.reviews else {
+            return Ok(false);
+        };
+        if !reviewed::current_history(ctx, o, desk).await? {
             o.review = None;
             o.tp1 = None;
-            if let Some(desk) = &book.reviews {
-                desk.publish(o, "uncertain");
-            }
-            return Ok(false);
+            desk.publish(o, "uncertain");
+            d.note(
+                Some(&sym.name),
+                if second { "tp2_refused" } else { "tp1_refused" },
+                "close history changed, reconciling",
+                detail,
+            )
+            .await;
+            return Ok(true);
         }
-        detail["recovery_of_cancelled_order"] = json!(order);
+        if let Some(order) = part.cancelled_order() {
+            detail["recovery_of_cancelled_order"] = json!(order);
+        }
     }
     let r = rules(ctx.pool, account, ctx.env).await?;
     let policy = Policy {

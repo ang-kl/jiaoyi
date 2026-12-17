@@ -176,6 +176,14 @@ pub(super) async fn close_history(
                 receipt.detail->>'open_entry_key' AS receipt_open,
                 receipt.symbol AS receipt_symbol,
                 ev.filled, ev.has_partial, ev.some_fill, ev.cancelled, ev.refused, ev.rejected,
+                ev.clean, ev.order_count,
+                (receipt.kind='tp1' AND receipt.outcome='filled'
+                 AND receipt.detail->>'client_msg_id'=c.client_msg_id
+                 AND receipt.answered_at IS NOT NULL AND receipt.volume=c.volume
+                 AND receipt.fill_price>0 AND receipt.fill_price<'Infinity'::float8
+                 AND ev.exact_fill AND ev.executed=c.volume AND ev.order_count<=1
+                 AND abs(ev.proceeds/nullif(ev.executed,0)-receipt.fill_price)<1e-8) AS settled,
+                ev.fill_symbol, receipt.side AS receipt_side,
                 CASE WHEN ev.clean AND ev.cancelled AND ev.order_count=1
                       AND receipt.kind='tp1' AND receipt.outcome='rejected'
                       AND receipt.detail->>'client_msg_id'=c.client_msg_id
@@ -194,6 +202,21 @@ pub(super) async fn close_history(
                    bool_or(e.kind IN ('ORDER_REJECTED','ORDER_ERROR','ERROR_RES','ORDER_EXPIRED')) AS rejected,
                    count(DISTINCT e.order_id) AS order_count,
                    max(e.order_id) FILTER (WHERE e.kind='ORDER_CANCELLED') AS cancel_id,
+                   min(e.symbol_id) FILTER (WHERE e.deal_id IS NOT NULL) AS fill_symbol,
+                   sum(e.volume) FILTER (WHERE e.deal_id IS NOT NULL) AS executed,
+                   sum(e.volume*e.price) FILTER (WHERE e.deal_id IS NOT NULL) AS proceeds,
+                   (count(*) FILTER (WHERE e.kind='ORDER_FILLED')=1
+                    AND count(DISTINCT e.symbol_id) FILTER (WHERE e.deal_id IS NOT NULL)=1
+                    AND count(e.deal_id)=count(DISTINCT e.deal_id)
+                    AND bool_and((e.client_msg_id=c.client_msg_id AND
+                      CASE WHEN e.kind IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED')
+                           THEN e.deal_id IS NULL AND coalesce(e.volume,0)=0
+                              AND (e.position_id IS NULL OR e.position_id=c.position_id)
+                           ELSE e.kind IN ('ORDER_PARTIAL_FILL','ORDER_FILLED')
+                              AND e.position_id=c.position_id AND e.deal_id>0
+                              AND e.symbol_id>0 AND e.volume>0 AND e.price>0
+                              AND e.side=CASE receipt.side WHEN 'buy' THEN 'sell' WHEN 'sell' THEN 'buy' END
+                      END) IS TRUE)) AS exact_fill,
                    bool_and(e.client_msg_id IS NOT DISTINCT FROM c.client_msg_id
                      AND (e.position_id IS NULL OR e.position_id=c.position_id)
                      AND e.kind IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED','ORDER_CANCELLED')
@@ -227,6 +250,25 @@ pub(super) async fn close_history(
     Ok(result)
 }
 
+// Check the TP1 receipt against its own correlated deals. Neither the
+// requested quantity nor the new position volume alone proves settlement.
+pub(super) fn settled_partial(
+    rows: &[sqlx::postgres::PgRow],
+    open: &str,
+    symbol: i64,
+    side: Side,
+    closed: i64,
+) -> bool {
+    let [row] = rows else { return false };
+    closed > 0
+        && row.get::<&str, _>("close_key") == format!("s1-tp1:{open}")
+        && row.get::<Option<&str>, _>("receipt_open") == Some(open)
+        && row.get::<Option<&str>, _>("receipt_side") == Some(side.as_str())
+        && row.get::<Option<i64>, _>("fill_symbol") == Some(symbol)
+        && row.get::<Option<i64>, _>("executed") == Some(closed)
+        && row.get::<Option<bool>, _>("settled") == Some(true)
+}
+
 /// A smaller broker position alone cannot prove a completed TP1. The
 /// opening join requires a matching, filled close and non-null quantities.
 pub(super) fn verified_first(ticket: &Ticket, o: &Own, history: &[sqlx::postgres::PgRow]) -> bool {
@@ -236,6 +278,14 @@ pub(super) fn verified_first(ticket: &Ticket, o: &Own, history: &[sqlx::postgres
         && row.get::<&str, _>("side") == o.side.as_str()
         && row.get::<&str, _>("symbol") == ticket.symbol()
         && ticket.prior_matches(row.get("opened"), row.get("closed"), row.get("fill_price"))
+        && (ticket.symbol() != "USDJPY"
+            || settled_partial(
+                history,
+                &o.entry_key,
+                o.symbol_id,
+                o.side,
+                row.get("closed"),
+            ))
 }
 
 /// A durable intent alone is never proof of a fill. Late execution events
@@ -273,15 +323,72 @@ pub(super) fn cancellation(
     open: &str,
     volume: i64,
 ) -> Option<i64> {
-    let [r] = history else { return None };
-    (r.get::<&str, _>("close_key") == format!("s1-tp1:{open}")
-        && r.get::<Option<&str>, _>("receipt_open") == Some(open)
-        && r.get::<Option<&str>, _>("receipt_symbol") == Some("ETHUSD")
-        && r.get::<Option<i64>, _>("requested") == Some(volume)
-        && close_state(r) == "cancelled")
-        .then(|| r.get::<Option<i64>, _>("cancel_id"))
-        .flatten()
+    cancellation_check(history, open, volume).ok()
+}
+
+// A matching local receipt only permits the separate broker history check.
+// Give the owner the failed check without publishing raw messages or order IDs.
+pub(super) fn cancellation_check(
+    history: &[sqlx::postgres::PgRow],
+    open: &str,
+    volume: i64,
+) -> Result<i64, &'static str> {
+    let [r] = history else {
+        return Err("expected_one_close");
+    };
+    if r.get::<&str, _>("close_key") != format!("s1-tp1:{open}")
+        || r.get::<Option<&str>, _>("receipt_open") != Some(open)
+        || r.get::<Option<&str>, _>("receipt_symbol") != Some("ETHUSD")
+    {
+        return Err("unmatched_close_receipt");
+    }
+    if r.get::<Option<i64>, _>("requested") != Some(volume) {
+        return Err("close_size_changed");
+    }
+    if close_state(r) != "cancelled" || r.get::<Option<bool>, _>("clean") != Some(true) {
+        return Err("conflicting_close_events");
+    }
+    if r.get::<i64, _>("order_count") != 1 {
+        return Err("expected_one_broker_order");
+    }
+    r.get::<Option<i64>, _>("cancel_id")
         .filter(|id| *id > 0)
+        .ok_or("uncorrelated_cancellation")
+}
+
+// Use the same receipt check for a reviewed terminal and a software exit.
+// A late deal or a second intent can arrive after the periodic audit.
+pub(super) async fn current_history(
+    ctx: &Ctx<'_, '_>,
+    o: &Own,
+    desk: &Desk,
+) -> anyhow::Result<bool> {
+    let account = ctx.session.account().id();
+    let Some(part) = &o.tp1 else { return Ok(false) };
+    let Some(ticket) = desk.ticket(o.position_id) else {
+        return Ok(false);
+    };
+    // Recheck all close intents, not just the last fill. A cancellation is
+    // eligible only via the existing broker-proven zero-fill exception.
+    let id = [o.position_id];
+    let history = close_history(
+        ctx.pool,
+        account,
+        &id,
+        if ticket.is_tp2() { &id } else { &[] },
+    )
+    .await?;
+    let rows = history
+        .get(&o.position_id)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    Ok(if ticket.is_tp2() {
+        verified_first(ticket, o, rows)
+    } else if let Some(order) = part.cancelled_order() {
+        cancellation(rows, &o.entry_key, o.volume) == Some(order)
+    } else {
+        rows.is_empty()
+    })
 }
 
 pub(super) fn attach(
@@ -911,7 +1018,7 @@ pub(super) async fn refresh(
             w.native = o
                 .tp1
                 .as_ref()
-                .and_then(|p| mode.prepare(p, stop, r.min_tp_points));
+                .and_then(|p| mode.prepare(p, stop, r.min_tp_points, o.side, distance));
             detail["native_candidate"] = json!(w.native.as_ref().map(|n| n.price()));
             if w.native.is_none() {
                 tracing::warn!(account=desk.account,symbol=%sym.name,
@@ -974,6 +1081,14 @@ mod tests {
             assert_eq!(close_state(&rows[&id][0]), state);
         }
         assert_eq!(cancellation(&rows[&1], "s1:1", 100), Some(101));
+        assert_eq!(
+            cancellation_check(&rows[&1], "s1:1", 99),
+            Err("close_size_changed")
+        );
+        assert_eq!(
+            cancellation_check(&rows[&1], "other", 100),
+            Err("unmatched_close_receipt")
+        );
         assert_eq!(cancellation(&rows[&1], "s1:1", 99), None);
         assert_eq!(cancellation(&rows[&3], "s1:3", 100), None);
         sqlx::query("INSERT INTO trading_events(account_id,entry_key,client_msg_id,position_id,order_id,payload_type,kind,deal_id,volume,raw,received_at)
@@ -986,8 +1101,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(close_state(&rows[&1][0]), "partial");
+        assert_eq!(
+            cancellation_check(&rows[&1], "s1:1", 100),
+            Err("conflicting_close_events")
+        );
+        assert_eq!(
+            cancellation_check(&rows[&5], "s1:5", 100),
+            Err("expected_one_close")
+        );
         assert_eq!(cancellation(&rows[&1], "s1:1", 100), None);
         assert_eq!(cancellation(&rows[&5], "s1:5", 100), None);
+    }
+
+    #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
+    async fn only_correlated_complete_tp1_deals_can_release_a_remainder(pool: PgPool) {
+        let id = demo::ACCOUNT;
+        sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+            SELECT $1,'s1-tp1:s1:'||n,'msg'||n,'close',n,300,0 FROM generate_series(1,9) n")
+            .bind(id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO strategy1_fills(account_id,entry_key,label,prereg_hash,kind,symbol,position_id,side,outcome,sent_at,answered_at,fill_price,volume,detail)
+            SELECT $1,'s1-tp1:s1:'||n,'jiaoyi-s1','test','tp1','USDJPY',n,'buy',
+                   CASE WHEN n=2 THEN 'unconfirmed' ELSE 'filled' END,now(),now(),102.,300,
+                   jsonb_build_object('open_entry_key','s1:'||n,'client_msg_id','msg'||n)
+            FROM generate_series(1,9) n").bind(id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO trading_events(account_id,entry_key,client_msg_id,position_id,symbol_id,order_id,payload_type,kind,deal_id,side,price,volume,raw,received_at)
+            SELECT $1,'s1-tp1:s1:'||n,'msg'||n,n,10,100+n,2126,'ORDER_PARTIAL_FILL',10*n,'sell',100.,100,''::bytea,now()
+            FROM generate_series(1,9) n
+            UNION ALL
+            SELECT $1,'s1-tp1:s1:'||n,CASE n WHEN 3 THEN 'other' ELSE 'msg'||n END,
+                   n,10,100+n,2126,'ORDER_FILLED',10*n+1,CASE n WHEN 4 THEN 'buy' ELSE 'sell' END,
+                   CASE n WHEN 5 THEN 100. ELSE 103. END,CASE n WHEN 6 THEN 199 ELSE 200 END,''::bytea,now()
+            FROM generate_series(1,8) n").bind(id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO trading_events(account_id,entry_key,client_msg_id,position_id,order_id,payload_type,kind,raw,received_at)
+            VALUES ($1,'s1-tp1:s1:7','msg7',7,107,2126,'ORDER_CANCELLED',''::bytea,now())")
+            .bind(id).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+            VALUES ($1,'another','pending','close',8,100,0)")
+            .bind(id).execute(&pool).await.unwrap();
+        let rows = close_history(&pool, id, &(1..=9).collect::<Vec<_>>(), &[])
+            .await
+            .unwrap();
+        for n in 1..=9 {
+            assert_eq!(
+                settled_partial(&rows[&n], &format!("s1:{n}"), 10, Side::Buy, 300),
+                n == 1,
+                "case {n}"
+            );
+        }
+        assert!(!settled_partial(&rows[&1], "s1:1", 10, Side::Sell, 300));
+        assert!(!settled_partial(&rows[&1], "s1:1", 11, Side::Buy, 300));
+        assert!(!settled_partial(&rows[&1], "s1:1", 10, Side::Buy, 200));
     }
 
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
