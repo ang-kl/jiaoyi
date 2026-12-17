@@ -246,7 +246,9 @@ the JSON format. Its identifiers and prices are test values.
   zero. Missing or unsupported units, an invalid price grid, or an
   incompatible reviewed size leave the normal software review in control.
 - The gate checks current authority, trade direction, entry, size, costs,
-  login, competing orders and stop. It refuses an existing TP. It carries
+  login, competing orders and stop. It refuses an existing TP or a linked
+  protection order with an unknown or conflicting stop price or conflicting
+  stop options. It carries
   the exact stop and its broker options into the SLTP request. The writer
   checks the current account revision and fresh broker-dated bid and ask
   again. A crossed stop or reached first target disqualifies the amendment.

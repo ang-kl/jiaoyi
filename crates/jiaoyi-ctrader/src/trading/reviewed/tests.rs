@@ -700,6 +700,14 @@ async fn writer_case(second: bool, native: bool) {
     positions.lock().unwrap()[0] = position.clone();
     if native {
         let tp = if second { 104. } else { 106. };
+        let stop_order = pb::ProtoOaOrder {
+            order_type: pb::ProtoOaOrderType::StopLossTakeProfit as i32,
+            position_id: Some(77),
+            stop_loss: Some(99.),
+            trailing_stop_loss: Some(false),
+            stop_trigger_method: Some(2),
+            ..Default::default()
+        };
         for order in [
             pb::ProtoOaOrder {
                 order_type: pb::ProtoOaOrderType::Market as i32,
@@ -713,11 +721,39 @@ async fn writer_case(second: bool, native: bool) {
                 take_profit: Some(tp + 1.),
                 ..Default::default()
             },
+            pb::ProtoOaOrder {
+                stop_loss: Some(99.5),
+                ..stop_order.clone()
+            },
+            pb::ProtoOaOrder {
+                stop_price: Some(99.5),
+                ..stop_order.clone()
+            },
+            pb::ProtoOaOrder {
+                stop_loss: None,
+                relative_stop_loss: Some(50_000),
+                ..stop_order.clone()
+            },
+            pb::ProtoOaOrder {
+                trailing_stop_loss: Some(true),
+                ..stop_order.clone()
+            },
+            pb::ProtoOaOrder {
+                trade_data: pb::ProtoOaTradeData {
+                    guaranteed_stop_loss: Some(false),
+                    ..Default::default()
+                },
+                ..stop_order.clone()
+            },
+            pb::ProtoOaOrder {
+                stop_trigger_method: Some(3),
+                ..stop_order.clone()
+            },
         ] {
             *linked.lock().unwrap() = vec![order];
             assert!(attach(native_guard()).await.is_err());
         }
-        linked.lock().unwrap().clear();
+        *linked.lock().unwrap() = vec![stop_order];
         // Even a favourable stop revision must not be rolled back.
         positions.lock().unwrap()[0].stop_loss = Some(99.5);
         assert!(attach(native_guard()).await.is_err());

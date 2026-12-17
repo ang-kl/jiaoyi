@@ -1,6 +1,6 @@
 //! A reviewed S1 exit can place one *terminal* TP. The price of a partial
 //! exit must never become a broker instruction to close the whole position.
-use super::{DateTime, S1Partial, S1Protection, Serialize, Side, Utc};
+use super::{pb, DateTime, S1Partial, S1Protection, Serialize, Side, Utc};
 
 pub(super) fn beyond(side: Side, first: f64, tp: f64, digits: i32) -> bool {
     let ticks = tp * 10_f64.powi(digits);
@@ -96,6 +96,39 @@ impl NativeTarget {
 
     pub fn key(&self) -> String {
         format!("s1-native-tp:{}", self.part.open_key)
+    }
+
+    // An SLTP amendment replaces both sides. A linked order can reflect a
+    // newer stop or target than the position. Require an unambiguous stop
+    // at the same price before carrying the position's protection forward.
+    pub(crate) fn conflicts(
+        &self,
+        order: &pb::ProtoOaOrder,
+        protection: &pb::ProtoOaAmendPositionSltpReq,
+    ) -> bool {
+        if order.position_id != Some(self.part.position_id) {
+            return false;
+        }
+        order.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
+            || order.take_profit.is_some()
+            || order.relative_take_profit.is_some()
+            || order.limit_price.is_some()
+            || order.stop_loss.or(order.stop_price).is_none()
+            || order.stop_loss.is_some_and(|s| s != self.stop)
+            || order.stop_price.is_some_and(|s| s != self.stop)
+            || order
+                .trailing_stop_loss
+                .is_some_and(|flag| flag != protection.trailing_stop_loss.unwrap_or(false))
+            || order
+                .trade_data
+                .guaranteed_stop_loss
+                .is_some_and(|flag| flag != protection.guaranteed_stop_loss.unwrap_or(false))
+            || order.stop_trigger_method.is_some_and(|method| {
+                method
+                    != protection
+                        .stop_loss_trigger_method
+                        .unwrap_or(pb::ProtoOaOrderTriggerMethod::Trade as i32)
+            })
     }
 
     pub(crate) fn clear(&self, side: Side, bid: f64, ask: f64) -> bool {

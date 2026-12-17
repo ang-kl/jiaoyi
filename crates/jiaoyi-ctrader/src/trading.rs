@@ -1783,13 +1783,7 @@ async fn send_inner<L: Ledger>(
                     || p.stop_loss != Some(*new_stop)
                     || target.stop != *new_stop
                     || !target.part.matches(g, &authority, p)
-                    || rec.order.iter().any(|o| {
-                        o.position_id == Some(*position_id)
-                            && (o.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
-                                || o.take_profit.is_some()
-                                || o.relative_take_profit.is_some()
-                                || o.limit_price.is_some())
-                    })
+                    || rec.order.iter().any(|o| target.conflicts(o, &protection))
                 {
                     return refuse(
                         "S1 native target ownership, size, protection or closing order changed",
