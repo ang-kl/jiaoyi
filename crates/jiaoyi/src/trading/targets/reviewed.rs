@@ -537,7 +537,7 @@ fn session_trend(
     Some((state, a))
 }
 
-async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<()> {
+pub(super) async fn verify(pool: &PgPool, session: &AccountSession<'_>) -> anyhow::Result<()> {
     let id = session.account().id();
     let env = match id {
         LIVE_ACCOUNT => Environment::Live,

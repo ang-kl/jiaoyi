@@ -300,6 +300,14 @@ pub trait Ledger {
         account_id: i64,
         position_id: i64,
     ) -> impl Future<Output = Result<bool, String>> + Send;
+    /// Require a second, independent read of the frozen terminal and competing
+    /// actions. A generic ledger cannot opt into automatic TP repair.
+    fn confirm_s1_target(
+        &self,
+        _target: &reviewed::OpeningTarget,
+    ) -> impl Future<Output = Result<(), String>> + Send {
+        async { Err("no S1 opening target evidence".into()) }
+    }
     /// Current lifecycle authority. Historical ownership alone is insufficient.
     fn management_authority(
         &self,
@@ -1374,10 +1382,7 @@ pub async fn send_s1_native<L: Ledger>(
     let crate::entry_guard::Signal::S1Native(target) = &guard.signal else {
         return refuse("missing S1 native target guard").map_err(Into::into);
     };
-    let S1Protection::Reviewed(plan) = &target.part.terminal else {
-        return refuse("missing reviewed S1 plan").map_err(Into::into);
-    };
-    if guard.account_id != session.account().id() || guard.account_id != plan.account() {
+    if guard.account_id != session.account().id() || Some(guard.account_id) != target.account() {
         return refuse("S1 native target account mismatch").map_err(Into::into);
     }
     let trader = session.trader().await.map_err(|_| Refused {
@@ -1392,7 +1397,7 @@ pub async fn send_s1_native<L: Ledger>(
         return refuse("native TP requires a verified Pepperstone account").map_err(Into::into);
     }
     let cmd = Command::AttachS1Target {
-        position_id: target.part.position_id,
+        position_id: target.position_id(),
         side: guard.side,
         stop: target.stop,
     };
@@ -1716,14 +1721,9 @@ async fn send_inner<L: Ledger>(
                 }
                 .into());
             }
-            let rec = if matches!(cmd, Command::AttachS1Target { .. }) {
-                // Include protection orders: a linked TP may already be
-                // present even when the position field is lagging.
-                session.margin_book().await
-            } else {
-                session.reconcile().await
-            }
-            .map_err(|e| Refused {
+            // Both commands replace the whole SLTP pair. Check linked orders
+            // too, since the position snapshot can lag a broker-side edit.
+            let rec = session.margin_book().await.map_err(|e| Refused {
                 reason: format!("the open positions are unreadable ({e}): no amend"),
             })?;
             let Some(p) = rec.position.iter().find(|p| p.position_id == *position_id) else {
@@ -1782,7 +1782,7 @@ async fn send_inner<L: Ledger>(
                     || p.take_profit.is_some()
                     || p.stop_loss != Some(*new_stop)
                     || target.stop != *new_stop
-                    || !target.part.matches(g, &authority, p)
+                    || !target.matches(g, &authority, p)
                     || rec.order.iter().any(|o| target.conflicts(o, &protection))
                 {
                     return refuse(
@@ -1796,6 +1796,12 @@ async fn send_inner<L: Ledger>(
                     .map_err(|e| Refused {
                         reason: e.to_string(),
                     })?;
+                if let Some(opening) = target.opening() {
+                    ledger
+                        .confirm_s1_target(opening)
+                        .await
+                        .map_err(|reason| Refused { reason })?;
+                }
                 protection.take_profit = Some(target.price);
             } else {
                 if let Some(cur) = p.stop_loss {
@@ -1809,7 +1815,28 @@ async fn send_inner<L: Ledger>(
                         )).map_err(Into::into);
                     }
                 }
-                protection.take_profit = p.take_profit.filter(|t| t.is_finite() && *t > 0.0);
+                if p.take_profit.is_some_and(|tp| !tp.is_finite() || tp <= 0.)
+                    || rec.order.iter().any(|o| {
+                        if o.position_id != Some(*position_id)
+                            || o.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
+                        {
+                            return false;
+                        }
+                        let tp = o.take_profit.or(o.limit_price);
+                        (o.relative_take_profit.is_some() && tp.is_none())
+                            || o.take_profit.is_some_and(|v| Some(v) != p.take_profit)
+                            || o.limit_price.is_some_and(|v| Some(v) != p.take_profit)
+                            || o.stop_price.is_some_and(|v| Some(v) != p.stop_loss)
+                            || o.stop_loss.is_some_and(|v| Some(v) != p.stop_loss)
+                            || (tp.is_none() && o.stop_price.or(o.stop_loss).is_none())
+                    })
+                {
+                    return refuse(
+                        "broker protection changed or unclear: reconcile before trailing",
+                    )
+                    .map_err(Into::into);
+                }
+                protection.take_profit = p.take_profit;
             }
         }
         Command::Close {

@@ -955,7 +955,10 @@ async fn a_position_this_program_did_not_open_is_never_amended_or_closed() {
 async fn an_amend_carries_the_take_profit_and_passes_the_brokers_own_stop() {
     // cTrader's amend REPLACES the protection: a stop-only amend would
     // delete a take-profit (Strategy 3 sets one). The fake replaces too.
-    let f = fake();
+    let f = FakeBroker {
+        pending_entries: Some(Default::default()),
+        ..fake()
+    };
     let (conn, log) = f.clone().spawn();
     let s = session_on(&conn).await;
     let ledger = MemLedger::default();
@@ -971,13 +974,39 @@ async fn an_amend_carries_the_take_profit_and_passes_the_brokers_own_stop() {
     )
     .await
     .unwrap();
-    f.positions.lock().unwrap()[0].take_profit = Some(3500.0);
+    let child = f.pending_entries.as_ref().unwrap();
+    child.lock().unwrap().push(pb::ProtoOaOrder {
+        position_id: Some(1001),
+        order_type: 4, // STOP_LOSS_TAKE_PROFIT
+        limit_price: Some(3500.),
+        ..Default::default()
+    });
     let amend = |current: f64, new: f64| Command::AmendStop {
         position_id: 1001,
         side: Side::Buy,
         current_stop: Some(current),
         new_stop: new,
     };
+    // A lagging position without the linked target must not clear it.
+    for tp in [None, Some(3600.)] {
+        f.positions.lock().unwrap()[0].take_profit = tp;
+        let result = send(
+            &s,
+            &allow(),
+            &ledger,
+            &on(),
+            amend(2716.43, 2800.),
+            "lag",
+            wait,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(SendError::Refused(ref e)) if e.reason.contains("protection changed")),
+            "{result:?}"
+        );
+    }
+    assert!(log.lock().unwrap().amends.is_empty());
+    f.positions.lock().unwrap()[0].take_profit = Some(3500.);
     let sent = send(
         &s,
         &allow(),

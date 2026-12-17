@@ -58,6 +58,15 @@ async fn loaded(pool: &PgPool) {
 /// The same for these symbols: (id, name, class, quote asset id), each with
 /// digits 2 and a minimum and step of 1 cent. Assets: 1 USD, 3 JPY.
 async fn loaded_with(pool: &PgPool, syms: &[(i64, &str, AssetClass, i64)]) {
+    loaded_for(pool, DEMO, Environment::Demo, syms).await
+}
+
+async fn loaded_for(
+    pool: &PgPool,
+    account: i64,
+    env: Environment,
+    syms: &[(i64, &str, AssetClass, i64)],
+) {
     settings::change(
         pool,
         "trading.margin_level_floor_pct",
@@ -68,10 +77,8 @@ async fn loaded_with(pool: &PgPool, syms: &[(i64, &str, AssetClass, i64)]) {
     )
     .await
     .unwrap();
-    store::upsert_account(pool, DEMO, Environment::Demo)
-        .await
-        .unwrap();
-    let run = store::start_run(pool, DEMO).await.unwrap();
+    store::upsert_account(pool, account, env).await.unwrap();
+    let run = store::start_run(pool, account).await.unwrap();
     let mut listed = Vec::new();
     for (id, name, class, quote) in syms {
         let s = ProtoOaSymbol {
@@ -84,14 +91,14 @@ async fn loaded_with(pool: &PgPool, syms: &[(i64, &str, AssetClass, i64)]) {
         };
         store::upsert_symbol(
             pool,
-            &loader::symbol_row(DEMO, name, *class, Some(true), &s, Utc::now()),
+            &loader::symbol_row(account, name, *class, Some(true), &s, Utc::now()),
         )
         .await
         .unwrap();
         store::record_resolution(
             pool,
             run,
-            DEMO,
+            account,
             name,
             *class,
             &Resolution::Resolved { symbol_id: *id },
@@ -118,7 +125,7 @@ async fn loaded_with(pool: &PgPool, syms: &[(i64, &str, AssetClass, i64)]) {
     store::history::record_account_snapshot(
         pool,
         &store::history::AccountSnapshot {
-            account_id: DEMO,
+            account_id: account,
             trader_login: None,
             deposit_asset_id: 1,
             balance: 100_244,
@@ -247,13 +254,13 @@ async fn trade_with_policy(
     policy: jiaoyi::config::EntryPolicy,
 ) -> std::sync::Arc<std::sync::Mutex<jiaoyi_ctrader::testkit::FakeLog>> {
     let (conn, log) = f.clone().spawn();
-    let session = loader::authorise(pool, &conn, &broker(), &permitted())
+    let list = Allowlist::parse(Some(&f.account_id.to_string())).unwrap();
+    let session = loader::authorise(pool, &conn, &broker(), &list.permit(f.account_id).unwrap())
         .await
         .unwrap();
     let mut ends = conn.session_ends();
     let (trigger, mut stop) = shutdown::channel();
-    let mut d = trading::decisions(pool, DEMO);
-    let list = allowlist();
+    let mut d = trading::decisions(pool, f.account_id);
     tokio::select! {
         r = trading::run_session_with_policy(pool, &list, env, &session, &mut d, live, &mut ends, &mut stop, Duration::from_secs(300), policy) => {
             r.unwrap();

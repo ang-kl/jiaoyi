@@ -16,8 +16,8 @@
 //! stop is 3 × ATR(20) (Wilder, completed days) from the fill, sent as the
 //! order's relative stop; it trails 3 × ATR behind the best bid (ask for
 //! shorts) since the fill and only ever moves in the trade's favour, at
-//! most one amend per `trading.trail_amend_secs`. The default has no fixed
-//! target. An explicit per-account plan adds staged exits to new entries.
+//! most one amend per `trading.trail_amend_secs`. Designated accounts use
+//! a fill-relative broker target unless the owner configured another policy.
 //!
 //! Size: `trading.risk_pct` of fresh equity (the broker's balance plus its
 //! unrealized P&L), floored to the step; below the broker minimum it is
@@ -177,7 +177,7 @@ pub async fn rules(pool: &PgPool, account_id: i64, env: Environment) -> anyhow::
         order_wait_secs: i("trading.order_wait_secs")?.max(1) as u64,
         retry_secs: i("trading.retry_secs")?.max(1) as u64,
         paused: i(crate::limits::S1.pause_key)? == 1,
-        targets: targets::configured(&s, account_id),
+        targets: targets::configured(&s, account_id, env),
     })
 }
 
@@ -687,6 +687,15 @@ impl Ledger for TimedLedger<'_> {
         self.inner
             .record_margin(account_id, symbol_id, receipt)
             .await
+    }
+
+    async fn confirm_s1_target(
+        &self,
+        target: &gate::reviewed::OpeningTarget,
+    ) -> Result<(), String> {
+        targets::repair::confirm(self.inner.pool, target)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
@@ -1248,6 +1257,8 @@ struct Pending {
 #[derive(Default)]
 struct Book {
     reviews: Option<targets::reviewed::Desk>,
+    auto_targets: bool,
+    repairs: HashMap<i64, gate::reviewed::OpeningTarget>,
     entry_retry_at: HashMap<i64, DateTime<Utc>>,
     own: HashMap<i64, Own>,
     /// Unresolved opens, by entry key.
@@ -1532,6 +1543,11 @@ async fn reconcile(
     let revision = session.connection().entry_revision(account_id);
     let book_requested_at = Utc::now();
     let res = session.reconcile().await?;
+    let present: HashSet<i64> = res.position.iter().map(|p| p.position_id).collect();
+    anyhow::ensure!(
+        present.len() == res.position.len() && present.iter().all(|id| *id > 0),
+        "ambiguous cTrader position inventory"
+    );
     if ctx.env == Environment::Live && revision == session.connection().entry_revision(account_id) {
         // S1's ownership admission uses positions. Only a current broker book can clear the block.
         let external: HashSet<_> = res
@@ -1547,7 +1563,6 @@ async fn reconcile(
             crate::human_alerts::cleared(ctx.env, account_id, "S1", &sym.name);
         }
     }
-    let present: HashSet<i64> = res.position.iter().map(|p| p.position_id).collect();
     let mut previous: HashSet<i64> = book.own.keys().copied().collect();
     if let Some(queue) = &book.recovery {
         previous.extend(queue.tracked());
@@ -1589,6 +1604,7 @@ async fn reconcile(
             "side": Side::from_proto(p.trade_data.trade_side).map(|s| s.as_str()),
             "volume": p.trade_data.volume,
             "label": p.trade_data.label,
+            "stop_loss":p.stop_loss, "take_profit":p.take_profit,
         })
     };
     // Strategy 1's own unresolved opens (Strategy 3 reconciles its own).
@@ -1644,8 +1660,6 @@ async fn reconcile(
                 let mut detail = ext(p);
                 detail["management_authority"] = json!("unverified");
                 detail["reason"] = json!(reason);
-                detail["stop_loss"] = json!(p.stop_loss);
-                detail["take_profit"] = json!(p.take_profit);
                 external.push(detail);
                 if let Some(recovery) = &book.recovery {
                     recovery.enqueue(p);
@@ -1672,20 +1686,10 @@ async fn reconcile(
         // The broker wins.
         e.stop = p.stop_loss;
         e.broker_tp = p.take_profit;
-        if book
-            .reviews
-            .as_ref()
-            .and_then(|desk| desk.ticket(p.position_id))
-            .is_some()
-        {
-            e.charges = gate::reviewed::Charges::read(p);
-            // Missing current VWAP must not inherit a cached match.
-            e.entry = p.price;
-        }
+        // A missing current VWAP must never inherit a cached match for an exit.
+        e.entry = p.price;
+        e.charges = gate::reviewed::Charges::read(p);
         e.volume = p.trade_data.volume;
-        if p.price.is_some() {
-            e.entry = p.price;
-        }
     }
     book.own.retain(|id, _| seen.contains(id));
     book.pending.clear();
@@ -1746,8 +1750,39 @@ async fn reconcile(
         .await?;
         released.push(u.entry_key);
     }
+    let protection = targets::audit(ctx, book, syms).await?;
+    // Decisions are deduplicated. Emit a fresh, complete inventory separately so
+    // a vanished position, replacement ID or protection change is observable even
+    // if the count stayed constant. Other strategies and manual rows are read only.
+    let statuses: HashMap<_, _> = protection
+        .iter()
+        .filter_map(|a| {
+            Some((
+                a.detail["position_id"].as_i64()?,
+                a.detail["target_status"].as_str()?,
+            ))
+        })
+        .collect();
+    let positions: Vec<_> = res
+        .position
+        .iter()
+        .map(|p| {
+            let status = statuses.get(&p.position_id).copied().unwrap_or(
+                match p.trade_data.label.as_deref() {
+                    Some(LABEL) => "authority_unverified",
+                    Some("jiaoyi-s3") => "s3_observed",
+                    _ => "external_observed",
+                },
+            );
+            json!({"position":p.position_id,"symbol_id":p.trade_data.symbol_id,
+            "symbol":syms.get(&p.trade_data.symbol_id).map(|s|&s.name),
+            "tp":p.take_profit,"sl_present":p.stop_loss.is_some_and(|v|v.is_finite() && v>0.),
+            "status":status})
+        })
+        .collect();
+    tracing::info!(account=account_id,as_of=%book_requested_at, count=positions.len(), positions=%serde_json::Value::Array(positions),"cTrader protection snapshot");
     Ok(Reconciled {
-        protection: targets::audit(pool, account_id, book, syms).await?,
+        protection,
         own: book.own.len(),
         pending: book.pending.len(),
         external,
@@ -1994,6 +2029,7 @@ pub async fn run_session_with_policy(
     let (reviews, jobs) = targets::reviewed::desk(env, account_id, deposit.as_deref(), live);
     let mut book = Book {
         reviews,
+        auto_targets: targets::designated(account_id, env),
         grace: grace_of(&r0),
         recovery: Some(recovery_queue),
         ..Book::default()
@@ -2005,6 +2041,7 @@ pub async fn run_session_with_policy(
         session,
         env,
     };
+    let (mut repairs, prepare_repairs) = targets::repair::queue(pool, session);
     let mut execs = conn.executions();
     let rec = reconcile(&ctx, &syms, &mut book).await?;
     note_reconcile(d, rec).await;
@@ -2023,8 +2060,13 @@ pub async fn run_session_with_policy(
     .await?;
     let mut spots = conn.spot_events();
     session.subscribe_spots(&ids).await?;
+    // The broker inventory is shared across strategies. Bound the time until
+    // a silent protection change is observed without shortening the reservation
+    // grace for unresolved opens or changing the account's maintenance cadence.
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(r0.reconcile_secs));
+    reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     reconcile_tick.tick().await;
+    let mut protection_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut levels_tick = tokio::time::interval(levels_refresh);
     levels_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     levels_tick.tick().await;
@@ -2069,6 +2111,10 @@ pub async fn run_session_with_policy(
                         }
                     }
                 }
+                Some(job) = repairs.ready.recv() => {
+                    fast_monitor::observe(live, account_id, "target_readback",
+                        targets::repair::apply(&ctx,d,&syms,&mut book,job)).await?;
+                }
                 _ = exits.tick() => {
                     fast_monitor::observe(live,account_id,"registered_exits",async {
                         let ids:HashSet<i64>=book.own.values().map(|p|p.symbol_id).collect();
@@ -2077,6 +2123,7 @@ pub async fn run_session_with_policy(
                                 manage_positions(&ctx,d,&syms,sym,&mut book,trail_amend_secs,true,Utc::now()).await?;
                             }
                         }
+                        repairs.poll(&ctx,&syms,&book);
                         fast_monitor::exit_check_completed(live,account_id,book.own.len(),book.pending.len());
                         Ok::<(),anyhow::Error>(())
                     }).await?;
@@ -2088,7 +2135,17 @@ pub async fn run_session_with_policy(
                         }
                     }
                 }
+                _ = tokio::time::sleep_until(protection_deadline), if book.auto_targets && r0.reconcile_secs>30 => {
+                    fast_monitor::observe(live,account_id,"reconcile",async {
+                        let rec=reconcile(&ctx,&syms,&mut book).await?;
+                        note_reconcile(d,rec).await;
+                        beat(live, account_id, |l| l.last_reconcile_run_at = Some(Utc::now()));
+                        Ok::<(),anyhow::Error>(())
+                    }).await?;
+                    protection_deadline=tokio::time::Instant::now()+Duration::from_secs(30);
+                }
                 _ = reconcile_tick.tick() => {
+                    protection_deadline=tokio::time::Instant::now()+Duration::from_secs(30);
                     fast_monitor::observe(live, account_id, "reconcile", async {
                     let r = rules(pool, account_id, env).await?;
                     d.version = Some(r.version);
@@ -2120,14 +2177,19 @@ pub async fn run_session_with_policy(
                         // of any size is read from the broker at once, adopted and
                         // trailed; an end of an unresolved open frees its risk
                         // (Codex rounds 1 and 2 on #14).
-                        if let Some(late) = server_event(pool, account_id, &m, &book.sent).await? {
-                            let fill = ts::FILL_KINDS.contains(&late.kind.as_str());
-                            let end = ts::END_KINDS.contains(&late.kind.as_str());
-                            if late.new && (fill || (end && book.pending.contains_key(&late.entry_key))) {
-                                let rec = reconcile(&ctx, &syms, &mut book).await?;
-                                note_reconcile(d, rec).await;
-                                beat(live, account_id, |l| l.last_reconcile_run_at = Some(Utc::now()));
-                            }
+                        let late=server_event(pool, account_id, &m, &book.sent).await?;
+                        // Unsolicited closes and protection edits have no local
+                        // entry key. Never infer the new state from the event alone.
+                        let changed = late.as_ref().map_or_else(
+                            || book.auto_targets && gate::decode_execution(account_id,&m).is_some_and(|e|
+                                e.position_id.is_some() && (ts::FILL_KINDS.contains(&e.kind.as_str()) || e.kind=="ORDER_REPLACED")),
+                            |e|e.new && (ts::FILL_KINDS.contains(&e.kind.as_str()) ||
+                               (ts::END_KINDS.contains(&e.kind.as_str()) && book.pending.contains_key(&e.entry_key))
+                               || e.entry_key.starts_with("s1-native-tp:")));
+                        if changed {
+                            let rec = reconcile(&ctx, &syms, &mut book).await?;
+                            note_reconcile(d, rec).await;
+                            beat(live, account_id, |l| l.last_reconcile_run_at = Some(Utc::now()));
                         }
                         Ok::<(), anyhow::Error>(())
                         }).await?;
@@ -2174,6 +2236,7 @@ pub async fn run_session_with_policy(
     tokio::select! {
         result = &mut management => result,
         _ = &mut recovery_worker => anyhow::bail!("the authority recovery channel closed"),
+        _ = prepare_repairs => anyhow::bail!("S1 target preparation channel closed"),
         _ = targets::reviewed::worker(pool, session, jobs) => unreachable!(),
     }
 }

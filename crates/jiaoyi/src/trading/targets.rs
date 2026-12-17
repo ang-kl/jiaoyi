@@ -1,6 +1,7 @@
-//! Optional Strategy 1 exits. Opening plans are immutable. Each reviewed
+//! Strategy 1 broker targets and optional staged exits. Opening plans are immutable. Each reviewed
 //! batch only applies to positions with no opening plan.
 mod native;
+pub(super) mod repair;
 pub(super) mod reviewed;
 use super::*;
 use jiaoyi_core::settings::{Scope, Snapshot};
@@ -12,15 +13,30 @@ const LAST: &str = "trading.s1_tp2_pct_r";
 const SPLIT: &str = "trading.s1_tp1_close_pct";
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub(super) struct Targets {
-    first: i64,
-    last: i64,
-    split: i64,
+pub(super) enum Targets {
+    // A single full-size terminal at the original risk distance. Never
+    // invent a partial-close fraction from the absence of owner settings.
+    Automatic,
+    Staged { first: i64, last: i64, split: i64 },
 }
 
-pub(super) fn configured(s: &Snapshot, account: i64) -> Result<Option<Targets>, String> {
+pub(super) fn designated(account: i64, env: Environment) -> bool {
+    matches!(
+        (env, account),
+        (Environment::Live, gate::reviewed::LIVE_ACCOUNT) | (Environment::Demo, demo::ACCOUNT)
+    )
+}
+
+pub(super) fn configured(
+    s: &Snapshot,
+    account: i64,
+    env: Environment,
+) -> Result<Option<Targets>, String> {
     let scoped = |key| s.scope_of(key) == Some(Scope::Account(account));
-    if !scoped(SPLIT) || s.integer(SPLIT)? == 0 {
+    if !scoped(SPLIT) {
+        return Ok(designated(account, env).then_some(Targets::Automatic));
+    }
+    if s.integer(SPLIT)? == 0 {
         return Ok(None);
     }
     if !scoped(FIRST) || !scoped(LAST) {
@@ -30,7 +46,7 @@ pub(super) fn configured(s: &Snapshot, account: i64) -> Result<Option<Targets>, 
     if first <= 0 || first >= last || !(1..100).contains(&split) {
         return Err("S1 targets require 0 < TP1 < TP2 and a 1-99% partial close".into());
     }
-    Ok(Some(Targets { first, last, split }))
+    Ok(Some(Targets::Staged { first, last, split }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, serde::Deserialize)]
@@ -69,18 +85,31 @@ impl Targets {
             i64::try_from((scaled + unit - 1) / unit * i128::from(tick))
                 .map_err(|_| "S1 target distance overflow")
         };
-        let first_e5 = distance(self.first)?;
+        let Self::Staged { first, last, split } = *self else {
+            let distance = distance(100)?;
+            let plan = Plan {
+                first_e5: distance,
+                broker_e5: distance,
+                volume,
+                partial: None,
+                digits: l.digits,
+            };
+            plan.prices(side, price)
+                .ok_or("S1 target outside positive price range")?;
+            return Ok(plan);
+        };
+        let first_e5 = distance(first)?;
         let steps = volume / l.step;
         let min_steps = (l.min - 1) / l.step + 1;
         let (partial, broker_e5) = if steps / 2 < min_steps {
             // Exactly one broker TP. Never increase size to manufacture a split.
             (None, first_e5)
         } else {
-            let target = distance(self.last)?;
+            let target = distance(last)?;
             if target <= first_e5 {
                 return Err("S1 targets coincide at broker precision");
             }
-            let n = (i128::from(steps) * i128::from(self.split) / 100) as i64;
+            let n = (i128::from(steps) * i128::from(split) / 100) as i64;
             let close = n.min(steps - min_steps);
             if close < min_steps {
                 return Err("S1 requested TP1 portion falls below broker minimum");
@@ -131,6 +160,10 @@ pub(super) struct Audit {
 }
 
 struct Opening {
+    symbol_id: Option<i64>,
+    side: Option<String>,
+    volume: Option<i64>,
+    stop_distance: Option<i64>,
     plan: Option<Value>,
     attempted: bool,
     native: Option<native::Record>,
@@ -142,7 +175,7 @@ async fn opening_plans(
     keys: &[String],
     include_legacy: bool,
 ) -> Result<HashMap<String, Opening>, sqlx::Error> {
-    let rows = sqlx::query("SELECT i.entry_key, i.s1_take_profit,
+    let rows = sqlx::query("SELECT i.entry_key, i.symbol_id, i.side, i.volume, i.relative_stop, i.s1_take_profit,
         EXISTS (SELECT FROM trading_intents c WHERE c.entry_key='s1-tp1:' || i.entry_key) AS attempted,
         n.entry_key IS NOT NULL AS native_attempt, n.position_id AS native_position,
         n.take_profit AS native_target, n.stop_price AS native_stop, n.s1_take_profit AS native_plan,
@@ -162,6 +195,10 @@ async fn opening_plans(
             (
                 r.get("entry_key"),
                 Opening {
+                    symbol_id: r.get("symbol_id"),
+                    side: r.get("side"),
+                    volume: r.get("volume"),
+                    stop_distance: r.get("relative_stop"),
                     plan: r.get("s1_take_profit"),
                     attempted: r.get("attempted"),
                     native: native::Record::from_row(&r),
@@ -174,19 +211,30 @@ async fn opening_plans(
 // Bounded reads per nonempty reconciliation. A durable close intent includes
 // uncertain and partial results, even if the process lost the reply.
 pub(super) async fn audit(
-    pool: &PgPool,
-    account: i64,
+    ctx: &Ctx<'_, '_>,
     book: &mut Book,
     syms: &HashMap<i64, Sym>,
 ) -> anyhow::Result<Vec<Audit>> {
     if let Some(desk) = &book.reviews {
         desk.retain_owned(&book.own);
     }
+    book.repairs.clear();
     if book.own.is_empty() {
         return Ok(Vec::new());
     }
+    let pool = ctx.pool;
+    let account = ctx.session.account().id();
+    let repair_enabled = book.auto_targets
+        && book.own.values().any(|o| o.broker_tp.is_none())
+        && matches!(rules(pool, account, ctx.env).await?.targets, Ok(Some(_)));
     let keys: Vec<_> = book.own.values().map(|o| o.entry_key.clone()).collect();
-    let plans = opening_plans(pool, account, &keys, book.reviews.is_some()).await?;
+    let plans = opening_plans(
+        pool,
+        account,
+        &keys,
+        book.reviews.is_some() || book.auto_targets,
+    )
+    .await?;
     let closed = if let Some(desk) = &book.reviews {
         let ids: Vec<_> = book.own.keys().copied().collect();
         let residuals: Vec<_> = ids
@@ -210,7 +258,7 @@ pub(super) async fn audit(
             .as_ref()
             .and_then(|desk| desk.ticket(o.position_id))
             .filter(|_| plan.is_some_and(|p| p.plan.is_none()));
-        let state = if let Some(ticket) = review {
+        let mut state = if let Some(ticket) = review {
             let history = closed
                 .get(&o.position_id)
                 .map(Vec::as_slice)
@@ -284,17 +332,47 @@ pub(super) async fn audit(
             }
             o.review = None;
             o.tp1 = None;
-            match plan.and_then(|p| p.plan.as_ref().map(|v| (v, p.attempted))) {
-                None if o.broker_tp.is_some() => "existing_broker_target",
-                None => "trailing_only_no_target_plan",
-                Some((raw, attempted)) => match serde_json::from_value::<Plan>(raw.clone()) {
-                    Ok(plan) => {
-                        evaluate(o, sym.and_then(|s| s.limits), plan, attempted, &mut detail)
-                    }
+            let limits = sym.and_then(|s| s.limits);
+            let record = plan.and_then(|p| p.native.as_ref()).map(|r| r.inspect(o));
+            if let Some(state) = record {
+                detail["native_status"] = json!(state.label());
+            }
+            match (
+                record,
+                plan.and_then(|p| p.plan.as_ref().map(|v| (v, p.attempted))),
+            ) {
+                (Some(native::State::Hold(reason)), _) => reason,
+                (Some(native::State::Declined), _) => "native_tp_declined",
+                (Some(state), None) => state.label(),
+                (_, Some((raw, attempted))) => match serde_json::from_value::<Plan>(raw.clone()) {
+                    Ok(plan) => evaluate(o, limits, plan, attempted, &mut detail),
                     Err(_) => "unreadable_target_plan",
                 },
+                (_, None) if o.broker_tp.is_some() => "existing_broker_target",
+                _ => "trailing_only_no_target_plan",
             }
         };
+        if book.auto_targets
+            && review.is_none()
+            && o.broker_tp.is_none()
+            && matches!(
+                state,
+                "broker_target_missing" | "trailing_only_no_target_plan"
+            )
+        {
+            if !repair_enabled {
+                detail["repair"] = json!("target_policy_disabled_or_invalid");
+            } else if let Some(proof) =
+                plan.and_then(|p| repair::candidate(account, o, sym?.limits?, p))
+            {
+                state = "broker_target_missing";
+                detail["repair"] = json!("awaiting_fresh_quote_and_checks");
+                detail["expected_broker_tp"] = json!(proof.terminal);
+                book.repairs.insert(o.position_id, proof);
+            } else {
+                detail["repair"] = json!("opening_volume_stop_or_contract_unverified");
+            }
+        }
         let sl = if o.stop.is_some_and(|p| p.is_finite() && p > 0.0) {
             "present"
         } else {
@@ -311,10 +389,13 @@ pub(super) async fn audit(
             .and_then(Value::as_str)
             .map(|status| format!(" close_receipt={status}"))
             .unwrap_or_default();
+        let observed = o
+            .broker_tp
+            .map_or_else(|| "none".to_owned(), |tp| tp.to_string());
         reports.push(Audit {
             symbol: sym.map(|s| s.name.clone()),
             reason: format!(
-                "position {} SL={sl} TP={state}{native}{receipt}",
+                "position {} SL={sl} TP={state}{native}{receipt} broker_tp={observed}",
                 o.position_id
             ),
             detail,
@@ -556,11 +637,32 @@ mod tests {
         max: None,
         digits: 3,
     };
-    const EXAMPLE: Targets = Targets {
+    const EXAMPLE: Targets = Targets::Staged {
         first: 50,
         last: 100,
         split: 50,
     };
+
+    #[test]
+    fn automatic_targets_are_scoped_and_use_the_actual_fx_fill() {
+        assert!(!designated(gate::reviewed::LIVE_ACCOUNT, Environment::Demo));
+        assert!(!designated(demo::ACCOUNT, Environment::Live));
+        assert!(!designated(123, Environment::Live));
+        let fx = VolumeLimits { digits: 5, ..LOT };
+        let plan = Targets::Automatic
+            .plan(2301, 500_000, fx, Side::Sell, Some(1.27255))
+            .unwrap();
+        assert_eq!(plan.partial, None);
+        assert_eq!(
+            plan.prices(Side::Sell, Some(1.27253)),
+            Some((1.24952, 1.24952))
+        );
+        assert_eq!(
+            plan.prices(Side::Buy, Some(1.27253)),
+            Some((1.29554, 1.29554))
+        );
+        assert_eq!(plan.prices(Side::Buy, None), None);
+    }
 
     #[test]
     fn staged_prices_round_outward_and_size_rounds_down_on_both_sides() {
@@ -591,9 +693,10 @@ mod tests {
         let single = plan(10_000, 100_000).unwrap();
         assert_eq!(single.partial, None);
         assert_eq!(single.broker_e5, single.first_e5);
-        let small = Targets {
+        let small = Targets::Staged {
             split: 10,
-            ..EXAMPLE
+            first: 50,
+            last: 100,
         };
         assert!(small
             .plan(10_000, 200_000, LOT, Side::Buy, Some(100.))
