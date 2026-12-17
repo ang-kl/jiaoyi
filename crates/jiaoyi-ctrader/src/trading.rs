@@ -28,6 +28,8 @@
 //!      broker's own, read fresh (`ProtoOAReconcileReq`); the position's
 //!      take-profit is carried, because cTrader's amend REPLACES the
 //!      protection and a stop-only amend would delete it;
+//!    - reviewed S1 target attachment: the broker stop is unchanged, the
+//!      existing TP must be absent and the guarded terminal must be ahead;
 //!    - close: the position is one this program opened;
 //! 4. the intent is persisted (a unique entry key: an intent already recorded
 //!    is never sent again, after a restart included). A failing ledger means
@@ -169,6 +171,12 @@ pub enum Command {
         current_stop: Option<f64>,
         new_stop: f64,
     },
+    /// Only valid with the matching reviewed exit guard.
+    AttachS1Target {
+        position_id: i64,
+        side: Side,
+        stop: f64,
+    },
     /// Close an owned position.
     Close { position_id: i64, volume: i64 },
 }
@@ -177,7 +185,8 @@ impl Command {
     fn kind(&self) -> &'static str {
         match self {
             Command::Open { .. } => "open",
-            Command::AmendStop { .. } => "amend_stop",
+            // Both use cTrader's replace-SLTP frame. The key distinguishes them.
+            Command::AmendStop { .. } | Command::AttachS1Target { .. } => "amend_stop",
             Command::Close { .. } => "close",
         }
     }
@@ -207,8 +216,8 @@ pub struct Intent {
     pub volume: Option<i64>,
     pub relative_stop: Option<i64>,
     pub stop_price: Option<f64>,
-    /// An amend's take-profit: the position's own, read fresh, carried so the
-    /// amend (which replaces the protection) does not delete it.
+    /// The existing target carried through a trail, or a newly attached
+    /// reviewed terminal target. A cTrader amendment replaces both fields.
     pub take_profit: Option<f64>,
     /// The risk recomputed by the gate, in the deposit currency.
     pub risk: Option<f64>,
@@ -695,8 +704,13 @@ async fn check<L: Ledger>(
         Command::AmendStop {
             position_id,
             side,
-            current_stop,
             new_stop,
+            ..
+        }
+        | Command::AttachS1Target {
+            position_id,
+            side,
+            stop: new_stop,
         } => {
             match ledger.owns_position(account_id, *position_id).await {
                 Ok(true) => {}
@@ -710,7 +724,11 @@ async fn check<L: Ledger>(
             if !new_stop.is_finite() || *new_stop <= 0.0 {
                 return refuse("the new stop is not a price");
             }
-            if let Some(cur) = current_stop {
+            if let Command::AmendStop {
+                current_stop: Some(cur),
+                ..
+            } = cmd
+            {
                 let favourable = match side {
                     Side::Buy => *new_stop > *cur,
                     Side::Sell => *new_stop < *cur,
@@ -744,12 +762,12 @@ async fn check<L: Ledger>(
     }
 }
 
-/// The frame for a command. `take_profit`: an amend's, carried from the position.
+/// Protection fields are read from the same broker snapshot as the stop.
 fn frame(
     account_id: i64,
     cmd: &Command,
     entry_key: &str,
-    take_profit: Option<f64>,
+    protection: pb::ProtoOaAmendPositionSltpReq,
 ) -> (u32, Vec<u8>) {
     match cmd {
         Command::Open {
@@ -782,6 +800,11 @@ fn frame(
             position_id,
             new_stop,
             ..
+        }
+        | Command::AttachS1Target {
+            position_id,
+            stop: new_stop,
+            ..
         } => (
             Oa::ProtoOaAmendPositionSltpReq as u32,
             pb::ProtoOaAmendPositionSltpReq {
@@ -789,10 +812,7 @@ fn frame(
                 ctid_trader_account_id: account_id,
                 position_id: *position_id,
                 stop_loss: Some(*new_stop),
-                // An amend replaces the position's protection: the
-                // take-profit it holds is sent again, or it would be deleted.
-                take_profit,
-                ..Default::default()
+                ..protection
             }
             .encode_to_vec(),
         ),
@@ -1251,14 +1271,14 @@ pub struct S1Partial {
 #[serde(untagged)]
 pub enum S1Protection {
     Broker(f64),
-    Reviewed(reviewed::Protection),
+    Reviewed(Box<reviewed::Protection>),
 }
 
 impl S1Partial {
     pub fn broker_target(&self) -> Option<f64> {
-        match self.terminal {
-            S1Protection::Broker(price) => Some(price),
-            S1Protection::Reviewed(_) => None,
+        match &self.terminal {
+            S1Protection::Broker(price) => Some(*price),
+            S1Protection::Reviewed(proof) => proof.broker_tp,
         }
     }
 
@@ -1341,6 +1361,56 @@ impl S1Partial {
     }
 }
 
+/// Send a single SLTP amendment. The answer alone is never evidence of
+/// protection. The caller reconciles again, including on an uncertain result.
+pub async fn send_s1_native<L: Ledger>(
+    session: &AccountSession<'_>,
+    allowlist: &Allowlist,
+    ledger: &L,
+    policy: &Policy,
+    guard: &EntryGuard,
+    wait: Duration,
+) -> Result<Sent, SendError> {
+    let crate::entry_guard::Signal::S1Native(target) = &guard.signal else {
+        return refuse("missing S1 native target guard").map_err(Into::into);
+    };
+    let S1Protection::Reviewed(plan) = &target.part.terminal else {
+        return refuse("missing reviewed S1 plan").map_err(Into::into);
+    };
+    if guard.account_id != session.account().id() || guard.account_id != plan.account() {
+        return refuse("S1 native target account mismatch").map_err(Into::into);
+    }
+    let trader = session.trader().await.map_err(|_| Refused {
+        reason: "cannot verify broker login for native TP".into(),
+    })?;
+    reviewed::verify_account(guard.account_id, &trader).map_err(|reason| Refused { reason })?;
+    if !trader
+        .broker_name
+        .as_deref()
+        .is_some_and(|n| n.to_ascii_lowercase().contains("pepperstone"))
+    {
+        return refuse("native TP requires a verified Pepperstone account").map_err(Into::into);
+    }
+    let cmd = Command::AttachS1Target {
+        position_id: target.part.position_id,
+        side: guard.side,
+        stop: target.stop,
+    };
+    send_inner(
+        session,
+        allowlist,
+        ledger,
+        policy,
+        cmd,
+        &target.key(),
+        wait,
+        Some(guard),
+        None,
+        None,
+    )
+    .await
+}
+
 /// Use the same authority, durable intent and writer as any other close.
 pub async fn send_s1_partial<L: Ledger>(
     session: &AccountSession<'_>,
@@ -1415,7 +1485,10 @@ pub async fn send_entry_with_orb_inputs<L: Ledger>(
     guard: &EntryGuard,
     warm: Option<&orb::PreparedOrb>,
 ) -> Result<Sent, SendError> {
-    if matches!(guard.signal, crate::entry_guard::Signal::S1Partial(_)) {
+    if matches!(
+        guard.signal,
+        crate::entry_guard::Signal::S1Partial(_) | crate::entry_guard::Signal::S1Native(_)
+    ) {
         return refuse("a partial exit cannot authorize an entry").map_err(Into::into);
     }
     if let Some(warm) = warm {
@@ -1539,7 +1612,7 @@ async fn send_inner<L: Ledger>(
         None
     };
     let mut day_budget_proof = None;
-    let mut take_profit = None;
+    let mut protection = pb::ProtoOaAmendPositionSltpReq::default();
     let mut coholding_guard = None;
     match &cmd {
         Command::Open { .. } => {
@@ -1625,9 +1698,14 @@ async fn send_inner<L: Ledger>(
             side,
             new_stop,
             ..
+        }
+        | Command::AttachS1Target {
+            position_id,
+            side,
+            stop: new_stop,
         } => {
-            // The position as the broker holds it now: its stop must be
-            // passed in the trade's favour, and its take-profit is carried.
+            // A trail must improve the current stop and carry its TP.
+            // A native target must preserve the exact broker stop.
             let authority = ledger
                 .management_authority(account_id, *position_id)
                 .await
@@ -1638,7 +1716,14 @@ async fn send_inner<L: Ledger>(
                 }
                 .into());
             }
-            let rec = session.reconcile().await.map_err(|e| Refused {
+            let rec = if matches!(cmd, Command::AttachS1Target { .. }) {
+                // Include protection orders: a linked TP may already be
+                // present even when the position field is lagging.
+                session.margin_book().await
+            } else {
+                session.reconcile().await
+            }
+            .map_err(|e| Refused {
                 reason: format!("the open positions are unreadable ({e}): no amend"),
             })?;
             let Some(p) = rec.position.iter().find(|p| p.position_id == *position_id) else {
@@ -1667,21 +1752,71 @@ async fn send_inner<L: Ledger>(
                 }
                 .into());
             }
-            if let Some(cur) = p.stop_loss {
-                let favourable = match side {
-                    Side::Buy => *new_stop > cur,
-                    Side::Sell => *new_stop < cur,
-                };
-                if !favourable {
-                    return Err(Refused {
-                        reason: format!(
-                            "stop {new_stop} does not move in the trade's favour from the broker's {cur}: refused"
-                        ),
-                    }
-                    .into());
-                }
+            if rec.ctid_trader_account_id != account_id
+                || rec
+                    .position
+                    .iter()
+                    .filter(|p| p.position_id == *position_id)
+                    .count()
+                    != 1
+            {
+                return refuse("ambiguous broker position or account mismatch").map_err(Into::into);
             }
-            take_profit = p.take_profit.filter(|t| t.is_finite() && *t > 0.0);
+            protection.guaranteed_stop_loss =
+                p.guaranteed_stop_loss.or(p.trade_data.guaranteed_stop_loss);
+            protection.trailing_stop_loss = p.trailing_stop_loss;
+            protection.stop_loss_trigger_method = p.stop_loss_trigger_method;
+            if matches!(cmd, Command::AttachS1Target { .. }) {
+                let Some(
+                    g @ EntryGuard {
+                        signal: crate::entry_guard::Signal::S1Native(target),
+                        ..
+                    },
+                ) = guard
+                else {
+                    return refuse("missing S1 native target guard").map_err(Into::into);
+                };
+                if g.account_id != account_id
+                    || g.side != *side
+                    || target.key() != entry_key
+                    || p.take_profit.is_some()
+                    || p.stop_loss != Some(*new_stop)
+                    || target.stop != *new_stop
+                    || !target.part.matches(g, &authority, p)
+                    || rec.order.iter().any(|o| {
+                        o.position_id == Some(*position_id)
+                            && (o.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
+                                || o.take_profit.is_some()
+                                || o.relative_take_profit.is_some()
+                                || o.limit_price.is_some())
+                    })
+                {
+                    return refuse(
+                        "S1 native target ownership, size, protection or closing order changed",
+                    )
+                    .map_err(Into::into);
+                }
+                session
+                    .connection()
+                    .validate_entry_guard(g)
+                    .map_err(|e| Refused {
+                        reason: e.to_string(),
+                    })?;
+                protection.take_profit = Some(target.price);
+            } else {
+                if let Some(cur) = p.stop_loss {
+                    let favourable = match side {
+                        Side::Buy => *new_stop > cur,
+                        Side::Sell => *new_stop < cur,
+                    };
+                    if !favourable {
+                        return refuse(format!(
+                            "stop {new_stop} does not move in the trade's favour from the broker's {cur}: refused"
+                        )).map_err(Into::into);
+                    }
+                }
+                protection.take_profit = p.take_profit.filter(|t| t.is_finite() && *t > 0.0);
+            }
         }
         Command::Close {
             position_id,
@@ -1753,25 +1888,27 @@ async fn send_inner<L: Ledger>(
             _ => None,
         },
         position_id: match &cmd {
-            Command::AmendStop { position_id, .. } | Command::Close { position_id, .. } => {
-                Some(*position_id)
-            }
+            Command::AmendStop { position_id, .. }
+            | Command::AttachS1Target { position_id, .. }
+            | Command::Close { position_id, .. } => Some(*position_id),
             Command::Open { .. } => None,
         },
         side: match &cmd {
-            Command::Open { side, .. } | Command::AmendStop { side, .. } => Some(*side),
+            Command::Open { side, .. }
+            | Command::AmendStop { side, .. }
+            | Command::AttachS1Target { side, .. } => Some(*side),
             Command::Close { .. } => None,
         },
         volume: match &cmd {
             Command::Open { volume, .. } | Command::Close { volume, .. } => Some(*volume),
-            Command::AmendStop { .. } => None,
+            Command::AmendStop { .. } | Command::AttachS1Target { .. } => None,
         },
         relative_stop: match &cmd {
             Command::Open { relative_stop, .. } => Some(*relative_stop),
             _ => None,
         },
         stop_price,
-        take_profit,
+        take_profit: protection.take_profit,
         risk,
         max_risk: policy.max_risk,
     };
@@ -1795,7 +1932,7 @@ async fn send_inner<L: Ledger>(
     orb::stage("intent_persisted");
     // Subscribe before writing, so no answer is missed.
     let mut rx = conn.executions();
-    let (pt, payload) = frame(account_id, &cmd, entry_key, take_profit);
+    let (pt, payload) = frame(account_id, &cmd, entry_key, protection);
     let written = if guard.is_some() {
         conn.send_guarded_trading_frame(pt, payload, client_msg_id.clone(), guard)
             .await
@@ -1848,7 +1985,9 @@ async fn send_inner<L: Ledger>(
             client_msg_id: Some(client_msg_id.clone()),
             entry_key: Some(entry_key.to_string()),
             payload_type: 0,
-            kind: if matches!(cmd, Command::Close { .. }) {
+            kind: if matches!(cmd, Command::AttachS1Target {..}) {
+                "S1_NATIVE_TP_VALIDATED_BEFORE_SEND"
+            } else if matches!(cmd, Command::Close { .. }) {
                 "TP1_VALIDATED_BEFORE_SEND"
             } else {
                 "ENTRY_VALIDATED_BEFORE_SEND"
@@ -1865,7 +2004,9 @@ async fn send_inner<L: Ledger>(
             stop_loss: None,
             label: None,
             error_code: None,
-            description: Some(if matches!(cmd, Command::Close { .. }) {
+            description: Some(if matches!(cmd, Command::AttachS1Target {..}) {
+                "Terminal TP amendment validated. Confirm both protection fields on broker readback."
+            } else if matches!(cmd, Command::Close { .. }) {
                 "TP1 validation passed. A separate broker receipt is required to confirm a fill."
             } else {
                 "final entry validation passed; this receipt does not establish a fill or edge"
@@ -1937,7 +2078,7 @@ async fn send_inner<L: Ledger>(
                     description: rec.description,
                 }
             }
-            (kind, Command::AmendStop { .. }) => {
+            (kind, Command::AmendStop { .. } | Command::AttachS1Target { .. }) => {
                 break Outcome::Amended {
                     kind: kind.to_string(),
                 }

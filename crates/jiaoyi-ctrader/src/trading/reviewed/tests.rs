@@ -559,21 +559,34 @@ impl Ledger for Log {
 
 #[tokio::test]
 async fn writer_checks_broker_protection_and_closes_once_leaving_the_stop() {
-    writer_case(false).await;
+    writer_case(false, false).await;
 }
 
 #[tokio::test]
 async fn writer_closes_only_the_residual_and_cannot_send_twice_after_reconnect() {
-    writer_case(true).await;
+    writer_case(true, false).await;
 }
 
-async fn writer_case(second: bool) {
+#[tokio::test]
+async fn native_split_preserves_protection_and_adaptive_partial() {
+    writer_case(false, true).await;
+}
+
+#[tokio::test]
+async fn native_full_uses_reviewed_remainder_without_a_market_close() {
+    writer_case(true, true).await;
+}
+
+async fn writer_case(second: bool, native: bool) {
     let current = if second { 300 } else { 900 };
     let position = pb::ProtoOaPosition {
         position_id: 77,
         position_status: 1,
         price: Some(100.),
         stop_loss: Some(99.),
+        guaranteed_stop_loss: Some(true),
+        stop_loss_trigger_method: Some(2),
+        trailing_stop_loss: Some(false),
         money_digits: Some(2),
         trade_data: pb::ProtoOaTradeData {
             symbol_id: 22,
@@ -589,6 +602,7 @@ async fn writer_case(second: bool) {
         trader: Some(pb::ProtoOaTrader {
             ctid_trader_account_id: ACCOUNT,
             trader_login: Some(crate::trading::demo::LOGIN),
+            broker_name: Some("Pepperstone".into()),
             account_type: Some(HEDGED),
             access_rights: Some(0),
             ..Default::default()
@@ -598,6 +612,7 @@ async fn writer_case(second: bool) {
         quotes: HashMap::from([(22, vec![(Some(10_300_000), Some(10_301_000))])]),
         ..Default::default()
     };
+    let linked = broker.pending_entries.clone().unwrap();
     let positions = broker.positions.clone();
     positions.lock().unwrap().push(position.clone());
     let (conn, log) = broker.spawn();
@@ -637,6 +652,20 @@ async fn writer_case(second: bool) {
         ),
         expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
     };
+    let native_guard = || {
+        let plan = ticket
+            .plan("s1:test", GRID, 104., 99., fraction, window(), 0., COST)
+            .unwrap();
+        let target = NativeTarget::new(&plan, 99., (!second).then_some(10_600_000), 10).unwrap();
+        EntryGuard {
+            signal: Signal::S1Native(target),
+            ..guard()
+        }
+    };
+    let attach = async |g| {
+        crate::trading::send_s1_native(&s, &allow, &ledger, &policy, &g, Duration::from_secs(1))
+            .await
+    };
     let send =
         async |g| send_s1_partial(&s, &allow, &ledger, &policy, &g, Duration::from_secs(1)).await;
     for changed in [
@@ -662,10 +691,104 @@ async fn writer_case(second: bool) {
     ] {
         positions.lock().unwrap()[0] = changed;
         assert!(send(guard()).await.is_err());
+        if native {
+            assert!(attach(native_guard()).await.is_err());
+        }
     }
     assert!(log.lock().unwrap().closes.is_empty());
     assert!(ledger.0.lock().unwrap().is_empty());
     positions.lock().unwrap()[0] = position.clone();
+    if native {
+        let tp = if second { 104. } else { 106. };
+        for order in [
+            pb::ProtoOaOrder {
+                order_type: pb::ProtoOaOrderType::Market as i32,
+                position_id: Some(77),
+                closing_order: Some(true),
+                ..Default::default()
+            },
+            pb::ProtoOaOrder {
+                order_type: pb::ProtoOaOrderType::StopLossTakeProfit as i32,
+                position_id: Some(77),
+                take_profit: Some(tp + 1.),
+                ..Default::default()
+            },
+        ] {
+            *linked.lock().unwrap() = vec![order];
+            assert!(attach(native_guard()).await.is_err());
+        }
+        linked.lock().unwrap().clear();
+        // Even a favourable stop revision must not be rolled back.
+        positions.lock().unwrap()[0].stop_loss = Some(99.5);
+        assert!(attach(native_guard()).await.is_err());
+        positions.lock().unwrap()[0].stop_loss = Some(99.);
+        let mut stale = native_guard();
+        stale.account_revision += 1;
+        assert!(attach(stale).await.is_err());
+        let mut changed = native_guard();
+        changed.account_id += 1;
+        assert!(attach(changed).await.is_err());
+        let bare = crate::trading::Command::AttachS1Target {
+            position_id: 77,
+            side: Side::Buy,
+            stop: 99.,
+        };
+        assert!(crate::trading::send(
+            &s,
+            &allow,
+            &ledger,
+            &policy,
+            bare,
+            "unbound",
+            Duration::from_secs(1)
+        )
+        .await
+        .is_err());
+        assert!(ledger.0.lock().unwrap().is_empty());
+        attach(native_guard()).await.unwrap();
+        let p = s.reconcile().await.unwrap().position.remove(0);
+        assert_eq!(
+            (p.stop_loss, p.take_profit, p.trade_data.volume),
+            (Some(99.), Some(tp), current)
+        );
+        let req = log.lock().unwrap().amends[0];
+        assert_eq!(
+            (
+                req.guaranteed_stop_loss,
+                req.stop_loss_trigger_method,
+                req.trailing_stop_loss
+            ),
+            (Some(true), Some(2), Some(false))
+        );
+        assert!(
+            send(guard()).await.is_err(),
+            "an unbound software exit must yield"
+        );
+        assert!(log.lock().unwrap().closes.is_empty());
+        // Even if a stale snapshot comes back with no TP, no second amend.
+        positions.lock().unwrap()[0] = position.clone();
+        assert!(attach(native_guard()).await.is_err());
+        assert_eq!(log.lock().unwrap().amends.len(), 1);
+        assert_eq!(*ledger.0.lock().unwrap(), ["s1-native-tp:s1:test"]);
+        positions.lock().unwrap()[0] = p;
+        if !second {
+            let mut g = guard();
+            let Signal::S1Partial(plan) = g.signal else {
+                unreachable!()
+            };
+            let plan = plan.with_verified_final(Side::Buy, tp).unwrap();
+            assert!(!plan.in_range(Side::Buy, tp, tp + 0.01));
+            g.signal = Signal::S1Partial(plan);
+            send(g).await.unwrap();
+            let p = s.reconcile().await.unwrap().position.remove(0);
+            assert_eq!(
+                (p.stop_loss, p.take_profit, p.trade_data.volume),
+                (Some(99.), Some(tp), 600)
+            );
+            assert_eq!(log.lock().unwrap().closes.len(), 1);
+        }
+        return;
+    }
     send(guard()).await.unwrap();
     if second {
         assert!(positions.lock().unwrap().is_empty());
@@ -688,4 +811,49 @@ async fn writer_case(second: bool) {
     assert_eq!(sent.closes.len(), 1);
     assert_eq!(sent.closes[0].volume, 300);
     assert!(sent.amends.is_empty());
+}
+
+#[test]
+fn native_partial_is_never_promoted_and_a_crossed_or_stale_review_is_not_sent() {
+    let at = window();
+    let part = ticket()
+        .plan("s1:test", GRID, 103., 99., 0.33, at, 0., COST)
+        .unwrap();
+    for raw in [None, Some(10_300_000), Some(10_200_000), Some(10_500_001)] {
+        assert!(NativeTarget::new(&part, 99., raw, 0).is_none());
+    }
+    assert!(NativeTarget::new(&part, 98., Some(10_500_000), 0).is_none());
+    let target = NativeTarget::new(&part, 99., Some(10_500_000), 0).unwrap();
+    assert!(target.clear(Side::Buy, 102., 102.01));
+    assert!(!target.clear(Side::Buy, 103., 103.01));
+    assert!(!target.clear(Side::Buy, 99., 99.01));
+    assert!(target.current(ACCOUNT, at, at));
+    assert!(!target.current(ACCOUNT, at, at - chrono::Duration::milliseconds(1)));
+    assert!(!target.current(ACCOUNT, at + chrono::Duration::minutes(5), at));
+    let mut live = ticket();
+    live.1 = LIVE_ACCOUNT;
+    live.0.buy = false;
+    live.0.symbol = "ETHUSD".into();
+    live.0.max_close = 900;
+    live.0.stop_e5 = 10_100_000;
+    live.0.target_e5 = 9_700_000;
+    let full = live
+        .plan(
+            "s1:test",
+            VolumeLimits { min: 900, ..GRID },
+            97.,
+            101.,
+            0.5,
+            at,
+            0.,
+            COST,
+        )
+        .unwrap();
+    assert!(NativeTarget::new(&full, 101., Some(9_600_000), 1).is_none());
+    let target = NativeTarget::new(&full, 101., None, 20).unwrap();
+    assert_eq!(target.price(), 97.);
+    assert!(target.clear(Side::Sell, 97.19, 97.2));
+    assert!(!target.clear(Side::Sell, 97.18, 97.19));
+    assert!(!target.clear(Side::Sell, 96.99, 97.));
+    assert!(!target.clear(Side::Sell, 100.99, 101.));
 }

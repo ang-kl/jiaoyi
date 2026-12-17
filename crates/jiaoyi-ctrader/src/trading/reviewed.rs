@@ -1,7 +1,10 @@
 //! A sealed, account-specific exception for pre-existing trailing-only S1
-//! positions. No broker TP may be added, replaced or removed by this path.
+//! positions. A separate opt-in can attach one native terminal target.
+//! The ordinary software exit can never add, replace or remove a broker TP.
+mod native;
 use super::{demo_wire::ACCOUNT, pb, S1Partial, S1Protection, Side, VolumeLimits};
 use chrono::{DateTime, Utc};
+pub use native::NativeTarget;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -152,6 +155,8 @@ pub struct Protection {
     pub reviewed_at: DateTime<Utc>,
     stop: f64,
     fee_per_unit: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) broker_tp: Option<f64>,
 }
 
 impl Protection {
@@ -199,7 +204,10 @@ impl Protection {
     }
 
     pub(super) fn matches(&self, part: &S1Partial, side: Side, p: &pb::ProtoOaPosition) -> bool {
-        p.take_profit.is_none()
+        p.take_profit == self.broker_tp
+            && self.broker_tp.is_none_or(|tp| {
+                part.volume < part.total && native::beyond(side, self.first, tp, self.grid.digits)
+            })
             && self.ticket.instrument_matches(p.trade_data.symbol_id)
             && part.first == self.first
             && part.limits == self.grid
@@ -452,6 +460,7 @@ impl Ticket {
             reviewed_at,
             stop,
             fee_per_unit,
+            broker_tp: None,
         };
         let cap = row.max_close / limits.step;
         let wanted = ((row.volume / limits.step) as f64 * fraction).round() as i64;
@@ -470,7 +479,7 @@ impl Ticket {
             volume,
             limits,
             first,
-            terminal: S1Protection::Reviewed(protection),
+            terminal: S1Protection::Reviewed(Box::new(protection)),
         })
     }
 }
