@@ -187,7 +187,8 @@ impl EntryState {
                 ));
             }
             self.broker_dated_quotes.get(&key)
-        } else if matches!(&guard.signal, crate::entry_guard::Signal::S1Partial(p) if p.broker_target().is_none())
+        } else if matches!(&guard.signal, crate::entry_guard::Signal::S1Native(_))
+            || matches!(&guard.signal, crate::entry_guard::Signal::S1Partial(p) if matches!(p.terminal, crate::trading::S1Protection::Reviewed(_)))
         {
             self.broker_dated_quotes.get(&key)
         } else {

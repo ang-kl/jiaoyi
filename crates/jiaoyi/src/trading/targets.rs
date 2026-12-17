@@ -1,5 +1,6 @@
 //! Optional Strategy 1 exits. Opening plans are immutable. Each reviewed
 //! batch only applies to positions with no opening plan.
+mod native;
 pub(super) mod reviewed;
 use super::*;
 use jiaoyi_core::settings::{Scope, Snapshot};
@@ -129,6 +130,47 @@ pub(super) struct Audit {
     pub detail: Value,
 }
 
+struct Opening {
+    plan: Option<Value>,
+    attempted: bool,
+    native: Option<native::Record>,
+}
+
+async fn opening_plans(
+    pool: &PgPool,
+    account: i64,
+    keys: &[String],
+    include_legacy: bool,
+) -> Result<HashMap<String, Opening>, sqlx::Error> {
+    let rows = sqlx::query("SELECT i.entry_key, i.s1_take_profit,
+        EXISTS (SELECT FROM trading_intents c WHERE c.entry_key='s1-tp1:' || i.entry_key) AS attempted,
+        n.entry_key IS NOT NULL AS native_attempt, n.position_id AS native_position,
+        n.take_profit AS native_target, n.stop_price AS native_stop, n.s1_take_profit AS native_plan,
+        (SELECT bool_or(e.kind IN ('REFUSED_BEFORE_SEND','ORDER_REJECTED','ORDER_ERROR'))
+            AND bool_and(e.kind IN ('REFUSED_BEFORE_SEND','ORDER_REJECTED','ORDER_ERROR',
+                                    'S1_NATIVE_TP_VALIDATED_BEFORE_SEND'))
+            FROM trading_events e WHERE e.account_id=i.account_id
+            AND e.client_msg_id=n.client_msg_id AND e.entry_key=n.entry_key) AS native_refused
+        FROM trading_intents i LEFT JOIN trading_intents n ON n.account_id=i.account_id
+            AND n.kind='amend_stop' AND n.entry_key='s1-native-tp:' || i.entry_key
+        WHERE i.account_id=$1 AND i.kind='open'
+            AND i.entry_key=ANY($2) AND (i.s1_take_profit IS NOT NULL OR $3)")
+        .bind(account).bind(keys).bind(include_legacy).fetch_all(pool).await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.get("entry_key"),
+                Opening {
+                    plan: r.get("s1_take_profit"),
+                    attempted: r.get("attempted"),
+                    native: native::Record::from_row(&r),
+                },
+            )
+        })
+        .collect())
+}
+
 // Bounded reads per nonempty reconciliation. A durable close intent includes
 // uncertain and partial results, even if the process lost the reply.
 pub(super) async fn audit(
@@ -144,23 +186,7 @@ pub(super) async fn audit(
         return Ok(Vec::new());
     }
     let keys: Vec<_> = book.own.values().map(|o| o.entry_key.clone()).collect();
-    let rows = sqlx::query("SELECT i.entry_key, i.s1_take_profit,
-        EXISTS (SELECT FROM trading_intents c WHERE c.entry_key='s1-tp1:' || i.entry_key) AS attempted
-        FROM trading_intents i WHERE i.account_id=$1 AND i.kind='open'
-            AND i.entry_key=ANY($2) AND (i.s1_take_profit IS NOT NULL OR $3)")
-        .bind(account).bind(&keys).bind(book.reviews.is_some()).fetch_all(pool).await?;
-    let plans: HashMap<String, _> = rows
-        .into_iter()
-        .map(|r| {
-            (
-                r.get("entry_key"),
-                (
-                    r.get::<Option<Value>, _>("s1_take_profit"),
-                    r.get::<bool, _>("attempted"),
-                ),
-            )
-        })
-        .collect();
+    let plans = opening_plans(pool, account, &keys, book.reviews.is_some()).await?;
     let closed = if let Some(desk) = &book.reviews {
         let ids: Vec<_> = book.own.keys().copied().collect();
         let residuals: Vec<_> = ids
@@ -178,12 +204,12 @@ pub(super) async fn audit(
         let plan = plans.get(&o.entry_key);
         let mut detail = json!({"position_id":o.position_id,"open_entry_key":o.entry_key,
             "side":o.side,"volume":o.volume,"entry":o.entry,"stop_loss":o.stop,
-            "broker_tp":o.broker_tp,"plan":plan.map(|x| &x.0)});
+            "broker_tp":o.broker_tp,"plan":plan.and_then(|x|x.plan.as_ref())});
         let review = book
             .reviews
             .as_ref()
             .and_then(|desk| desk.ticket(o.position_id))
-            .filter(|_| matches!(plan, Some((None, _))));
+            .filter(|_| plan.is_some_and(|p| p.plan.is_none()));
         let state = if let Some(ticket) = review {
             let history = closed
                 .get(&o.position_id)
@@ -193,7 +219,7 @@ pub(super) async fn audit(
                 let key = format!("s1-tp2:{}", o.entry_key);
                 history.iter().any(|r| r.get::<&str, _>("close_key") == key)
             } else {
-                matches!(plan, Some((_, true))) || !history.is_empty()
+                plan.is_some_and(|p| p.attempted) || !history.is_empty()
             };
             let cancellation = (ticket.account() == gate::reviewed::LIVE_ACCOUNT
                 && ticket.symbol() == "ETHUSD")
@@ -215,6 +241,10 @@ pub(super) async fn audit(
                     .unwrap_or("uncertain")
             });
             detail["close_receipt"] = json!(status);
+            let native = plan
+                .and_then(|p| p.native.as_ref())
+                .map_or(native::State::Absent, |r| r.inspect(o));
+            detail["native_status"] = json!(native.label());
             let state =
                 if ticket.is_tp2() && !attempted && !reviewed::verified_first(ticket, o, history) {
                     o.tp1 = None;
@@ -227,13 +257,16 @@ pub(super) async fn audit(
                         sym,
                         attempted && cancellation.is_none(),
                         cancellation,
+                        native,
                         &mut detail,
                     )
                 };
             if let Some(desk) = &book.reviews {
                 desk.publish(
                     o,
-                    if attempted && (cancellation.is_none() || o.tp1.is_none()) {
+                    if matches!(native, native::State::Hold(_)) {
+                        "native_unverified"
+                    } else if attempted && (cancellation.is_none() || o.tp1.is_none()) {
                         status.unwrap_or("uncertain")
                     } else if o.review.is_none() {
                         "held"
@@ -251,12 +284,12 @@ pub(super) async fn audit(
             }
             o.review = None;
             o.tp1 = None;
-            match plan {
-                None | Some((None, _)) if o.broker_tp.is_some() => "existing_broker_target",
-                None | Some((None, _)) => "trailing_only_no_target_plan",
-                Some((Some(raw), attempted)) => match serde_json::from_value::<Plan>(raw.clone()) {
+            match plan.and_then(|p| p.plan.as_ref().map(|v| (v, p.attempted))) {
+                None if o.broker_tp.is_some() => "existing_broker_target",
+                None => "trailing_only_no_target_plan",
+                Some((raw, attempted)) => match serde_json::from_value::<Plan>(raw.clone()) {
                     Ok(plan) => {
-                        evaluate(o, sym.and_then(|s| s.limits), plan, *attempted, &mut detail)
+                        evaluate(o, sym.and_then(|s| s.limits), plan, attempted, &mut detail)
                     }
                     Err(_) => "unreadable_target_plan",
                 },
@@ -268,6 +301,11 @@ pub(super) async fn audit(
             "missing"
         };
         detail["target_status"] = json!(state);
+        let native = detail["native_status"]
+            .as_str()
+            .filter(|s| *s != "no_native_intent" && *s != state)
+            .map(|s| format!(" native={s}"))
+            .unwrap_or_default();
         let receipt = detail
             .get("close_receipt")
             .and_then(Value::as_str)
@@ -275,7 +313,10 @@ pub(super) async fn audit(
             .unwrap_or_default();
         reports.push(Audit {
             symbol: sym.map(|s| s.name.clone()),
-            reason: format!("position {} SL={sl} TP={state}{receipt}", o.position_id),
+            reason: format!(
+                "position {} SL={sl} TP={state}{native}{receipt}",
+                o.position_id
+            ),
             detail,
         });
     }
@@ -360,17 +401,25 @@ pub(super) async fn manage(
     let Some(part) = &o.tp1 else { return Ok(false) };
     // The common path is a quote outside the target band. Avoid constructing
     // a full refusal receipt for every such tick.
-    let quote = if part.broker_target().is_some() {
+    let quote = if matches!(part.terminal, gate::S1Protection::Broker(_)) {
         conn.quote_snapshot(account, sym.id)
     } else {
         conn.broker_dated_quote_snapshot(account, sym.id)
     };
     let bid = quote.as_ref().and_then(|q| q.bid.map(|x| x.0));
     let ask = quote.as_ref().and_then(|q| q.ask.map(|x| x.0));
-    if !bid
-        .zip(ask)
-        .is_some_and(|(b, a)| part.in_range(o.side, b, a))
-    {
+    let Some((b, a)) = bid.zip(ask) else {
+        return Ok(false);
+    };
+    if !part.in_range(o.side, b, a) {
+        // Never delay an already due software exit in order to add a target.
+        // Consume at most one candidate per completed review. The durable
+        // intent, once written, prevents another send across restarts.
+        if let (Some(desk), Some(w)) = (&book.reviews, &mut o.review) {
+            if let Some(target) = w.native.take() {
+                return native::dispatch(ctx, d, sym, o, desk, target, &mut book.sent).await;
+            }
+        }
         return Ok(false);
     }
     let guard = EntryGuard {

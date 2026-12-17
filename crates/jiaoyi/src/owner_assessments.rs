@@ -284,7 +284,7 @@ pub(crate) fn attach_tp1(report: &mut Value, live: &crate::trading::LivenessMap)
                 && object["side"] == row["side"]
                 && object["volume"] == row["volume"]
                 && object["entry"] == row["entry"]
-                && object["take_profit"].is_null()
+                && object["take_profit"] == row["broker_tp"]
                 && object["stop_loss"].as_f64().is_some_and(|s| s > 0.)
             {
                 // The owner API and rendered cards share one expiring view.
@@ -320,6 +320,7 @@ fn tp1_html(object: &Value) -> String {
         ("TP1", &object["adaptive_tp1"])
     };
     let label = match plan["state"].as_str() {
+        Some("native_unverified") => "Broker TP unverified · check protection",
         Some("cancelled") => "Close cancelled · awaiting broker reconciliation",
         Some("rejected") => "Close rejected · review required",
         Some("unsent") => "Close refused before send",
@@ -588,6 +589,24 @@ mod tests {
         crate::trading::beat(&live, 7, |l| {
             l.adaptive_tp1.insert(11, plan.clone());
         });
+        // Show both levels only when the broker's final TP is exactly the
+        // one the adaptive partial review is bound to.
+        let mut partial = plan.clone();
+        partial["full"] = json!(false);
+        partial["broker_tp"] = json!(39.);
+        crate::trading::beat(&live, 8, |l| {
+            l.adaptive_tp1.insert(11, partial);
+        });
+        for tp in [Some(39.), Some(38.), None] {
+            let mut split = json!({"accounts":[book(8)]});
+            split["accounts"][0]["objects"][0]["take_profit"] = json!(tp);
+            attach_tp1(&mut split, &live);
+            let row = &split["accounts"][0]["objects"][0];
+            assert_eq!(row.get("adaptive_tp1").is_some(), tp == Some(39.));
+            if tp == Some(39.) {
+                assert!(tp1_html(row).contains("Partial close"));
+            }
+        }
         let mut terminal = plan.clone();
         terminal["stage"] = json!("tp2");
         crate::trading::beat(&live, 9, |l| {

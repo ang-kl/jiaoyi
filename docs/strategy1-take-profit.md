@@ -65,9 +65,9 @@ protection. The two private batches below can add a software TP1 to specific exi
 ## Reviewed Demo positions (18798)
 
 The trading service can monitor **one private batch of eight existing S1
-positions**. It never places entries or changes broker stop or target fields.
-cTrader can still show a blank TP. Jiaoyi must be online for this software
-exit. The broker continues to hold the existing stop.
+positions**. This batch alone never places entries or changes broker stop
+or target fields. Jiaoyi must be online for the software exit. cTrader
+can show a blank TP unless the separate native option below is active.
 
 - Activation is separate from merging. The service reads the private single-line
   JSON from `JIAOYI_DEMO_S1_TP1_18798` at session start. Keep the file out of
@@ -199,12 +199,88 @@ Live accounts and manual positions keep their existing management.
   The prior TP1 intent still blocks repeating TP1. Removing a variable
   cannot reverse an executed close.
 
+## Native targets for reviewed positions (18807)
+
+Loading the existing TP1 or TP2 files alone leaves broker targets unchanged.
+A separate private selection can add a single cTrader TP to a reviewed S1
+position. The broker can execute it during a Jiaoyi outage. The TP closes
+**all volume left on that position**, including a partial tranche that
+Jiaoyi missed while offline. A gap can change the execution price.
+
+| Selection | Eligible exit | What cTrader holds |
+| --- | --- | --- |
+| `reviewed_full` | A fresh review that permits the entire current size | The first qualifying TP1 or TP2 price, frozen on attachment |
+| `partial_then_final` | A Demo TP1 review for a legal partial size | A separately specified terminal price strictly beyond TP1 |
+
+With a split, Jiaoyi continues to adjust the partial TP1 inside the fixed
+broker TP. A price gap through the broker level suppresses the partial
+close. If a new review would put TP1 at or beyond the broker TP, the
+broker target stays in place and that partial review stands down.
+A full native target replaces active software management of that exit
+after verification. Normal stop trailing continues in both cases.
+
+### Private selection
+
+Use `JIAOYI_DEMO_S1_NATIVE_TP_18807` or `JIAOYI_LIVE_S1_NATIVE_TP_18807`
+at session start only for the positions and exit mode approved for that
+account. Both are off by default. The following synthetic example shows
+the JSON format. Its identifiers and prices are test values.
+
+```json
+[
+  {"position":77,"symbol":"EURUSD","stage":"tp1","target":{"mode":"partial_then_final","final_e5":120000}},
+  {"position":88,"symbol":"USDCAD","stage":"tp2","target":{"mode":"reviewed_full"}}
+]
+```
+
+- `final_e5` is an absolute price multiplied by 100,000. For example,
+  120000 means 1.20000. Only a split takes this field. An adaptive partial
+  price can never become a full-size TP through this selection.
+- Every row must match a position, symbol and stage in the account's
+  existing sealed batch. An unknown or duplicate row disables the selection.
+  Live accepts only full exits. A Demo TP2 still requires the separate
+  18803 batch and a verified TP1 receipt. The cancelled ETHUSD close still
+  requires the complete zero-fill proof. A new trade in the same symbol,
+  an owner-managed position or another login cannot inherit a selection.
+- The review needs the broker's minimum TP distance in points or an explicit
+  zero. Missing or unsupported units, an invalid price grid, or an
+  incompatible reviewed size leave the normal software review in control.
+- The gate checks current authority, trade direction, entry, size, costs,
+  login, competing orders and stop. It refuses an existing TP or a linked
+  protection order with an unknown or conflicting stop price or conflicting
+  stop options. It carries
+  the exact stop and its broker options into the SLTP request. The writer
+  checks the current account revision and fresh broker-dated bid and ask
+  again. A crossed stop or reached first target disqualifies the amendment.
+
+### Verify and recover
+
+The append-only `amend_stop` intent uses one `s1-native-tp:<opening key>`
+across sessions. An acknowledgement or `s1_native_tp_sent` only shows
+that a request was made. Check `s1_protection.detail.native_status`,
+`broker_tp` and `stop_loss` against cTrader after reconciliation.
+
+- `native_full_tp_verified` and `native_final_tp_verified` require the exact
+  broker target and a stop at least as protective as the one sent.
+- `native_tp_declined` requires a definitive local refusal or broker rejection
+  with no contradictory response and an empty TP field. The original
+  software exit can continue. The amendment cannot repeat.
+- Missing or inconsistent protection after an uncertain request holds the
+  software exit for reconciliation. Inspect the broker book and request
+  history. Never delete the intent to retry.
+
+Removing the selection prevents new attachments. Existing broker targets
+persist, and the original sealed review is still required to manage an
+eligible partial exit. The selection never moves or removes a broker TP.
+
 ## Read the owner dashboard
 
 On the authenticated **Open trades** cards, **Jiaoyi TP1** or **Jiaoyi TP2** shows the
 executable side and level, trend, lots to close, full or partial close,
 and the review deadline in Singapore time. **Broker TP** shows the
-broker field separately. A pending or held review has no active level.
+broker field separately. Both levels appear together for a partial only
+when the owner book matches the reviewed final price. A pending or held
+review has no active software level.
 A recorded close requires checking execution history. A target expires
 even when the next refresh stalls.
 

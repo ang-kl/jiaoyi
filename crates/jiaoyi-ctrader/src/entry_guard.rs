@@ -23,6 +23,8 @@ pub struct Quote {
 pub enum Signal {
     /// Close only. The side is the held position's direction.
     S1Partial(crate::trading::S1Partial),
+    /// A terminal protection amendment only. No entry or market close.
+    S1Native(crate::trading::reviewed::NativeTarget),
     /// Broker-native pending ticket for the designated demo account. Prices
     /// are fixed at approval, in units of 1/100000 of the quoted price.
     DemoPending {
@@ -198,6 +200,9 @@ impl EntryGuard {
         });
         if let Signal::S1Partial(plan) = &self.signal {
             snapshot["s1_partial"] = serde_json::json!(plan);
+        }
+        if let Signal::S1Native(target) = &self.signal {
+            snapshot["s1_native"] = serde_json::json!(target);
         }
         if let Signal::DemoPending {
             entry,
@@ -379,6 +384,19 @@ impl EntryGuard {
             }
         }
         let side = match &self.signal {
+            Signal::S1Native(target) => {
+                if !quote
+                    .and_then(|q| q.bid.zip(q.ask))
+                    .is_some_and(|(b, a)| target.current(self.account_id, now, b.1.min(a.1)))
+                    || !target.clear(self.side, bid, ask)
+                {
+                    return Err(fail(
+                        "S1_NATIVE_TP_INVALID",
+                        "expired review, crossed protection or insufficient target distance",
+                    ));
+                }
+                Some(self.side)
+            }
             Signal::S1Partial(p) => {
                 if let crate::trading::S1Protection::Reviewed(plan) = &p.terminal {
                     if !plan.current(self.account_id, now)

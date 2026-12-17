@@ -14,6 +14,7 @@ pub(in crate::trading) struct Desk {
     account: i64,
     live: LivenessMap,
     tickets: Vec<Ticket>,
+    native: HashMap<i64, native::Mode>,
     jobs: mpsc::Sender<Job>,
 }
 
@@ -44,6 +45,9 @@ impl Desk {
         if self.ticket(o.position_id).is_some_and(Ticket::is_tp2) {
             view["stage"] = json!("tp2");
         }
+        if state == "native_unverified" {
+            view["broker_tp"] = json!(o.broker_tp);
+        }
         if state == "reviewed" {
             let (Some(part), Some(w)) = (&o.tp1, &o.review) else {
                 return;
@@ -52,6 +56,7 @@ impl Desk {
                 return;
             };
             view["level"] = json!(format!("{:.*}", part.limits.digits as usize, part.first));
+            view["broker_tp"] = json!(part.broker_target());
             view["lots"] = json!(part.volume as f64 / w.ticket.lot_size() as f64);
             view["full"] = json!(part.volume == part.total);
             view["trend"] = json!(format!("{trend:?}"));
@@ -124,6 +129,7 @@ pub(in crate::trading) fn desk(
                 );
             }
             Some(Desk {
+                native: native::configured(env, account, &tickets),
                 account,
                 live: live.clone(),
                 tickets,
@@ -151,6 +157,8 @@ pub(in crate::trading) struct Watch {
     pending: Option<oneshot::Receiver<anyhow::Result<Review>>>,
     prepared: Option<Review>,
     last: Option<(DateTime<Utc>, Trend, f64)>,
+    state: native::State,
+    pub(super) native: Option<sealed::NativeTarget>,
 }
 
 /// Reuse the reconciliation read for prior close intents. Keep every
@@ -282,11 +290,14 @@ pub(super) fn attach(
     sym: Option<&Sym>,
     attempted: bool,
     cancelled_order: Option<i64>,
+    native: native::State,
     detail: &mut Value,
 ) -> &'static str {
     let live = ticket.account() == LIVE_ACCOUNT;
     let second = ticket.is_tp2();
-    let hold = if attempted {
+    let hold = if matches!(native, native::State::Full | native::State::Hold(_)) {
+        Some(native.label())
+    } else if attempted {
         Some(if second {
             "demo_tp2_close_already_recorded"
         } else if live {
@@ -294,7 +305,7 @@ pub(super) fn attach(
         } else {
             "demo_tp1_close_already_recorded"
         })
-    } else if o.broker_tp.is_some() {
+    } else if o.broker_tp.is_some() && (native != native::State::Split || second) {
         Some("existing_broker_target")
     } else if !sym
         .is_some_and(|s| s.name.eq_ignore_ascii_case(ticket.symbol()) && s.limits.is_some())
@@ -317,9 +328,27 @@ pub(super) fn attach(
         o.review = None;
         return reason;
     }
+    // Do not restart a still-current review or push its partial level
+    // farther out while waiting for the protection amendment to settle.
+    if let Some(w) = o
+        .review
+        .as_mut()
+        .filter(|w| w.state == native::State::Absent)
+    {
+        if native == native::State::Split {
+            o.tp1 = o
+                .tp1
+                .take()
+                .and_then(|part| part.with_verified_final(o.side, o.broker_tp?));
+        }
+        w.state = native;
+        if native != native::State::Absent {
+            w.native = None;
+        }
+    }
     if o.review
         .as_ref()
-        .is_some_and(|w| w.cancelled_order != cancelled_order)
+        .is_some_and(|w| w.cancelled_order != cancelled_order || w.state != native)
     {
         o.review = None;
         o.tp1 = None;
@@ -331,6 +360,8 @@ pub(super) fn attach(
         pending: None,
         prepared: None,
         last: None,
+        state: native,
+        native: None,
     });
     if let Some(part) = &o.tp1 {
         detail[if second { "tp2" } else { "tp1" }] = json!(part.first);
@@ -371,6 +402,7 @@ impl Trend {
 #[derive(Debug)]
 struct Review {
     recovered: Option<Ticket>,
+    min_tp_points: Option<u32>,
     trend: Trend,
     atr: f64,
     fee: f64,
@@ -652,6 +684,11 @@ async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyh
         None
     };
     Ok(Review {
+        // cTrader distance type 1 (points) is the protocol default.
+        // Percentage distances need different units. Do not guess a conversion.
+        min_tp_points: s
+            .tp_distance
+            .filter(|&n| n == 0 || s.distance_set_in.unwrap_or(1) == 1),
         recovered,
         trend,
         atr,
@@ -745,6 +782,7 @@ pub(super) async fn refresh(
     if w.requested != Some(end) {
         o.tp1 = None;
         w.prepared = None;
+        w.native = None;
         let (reply, rx) = oneshot::channel();
         if desk
             .jobs
@@ -844,7 +882,7 @@ pub(super) async fn refresh(
     };
     let mut detail = json!({"position_id":o.position_id,"reviewed_at":end,"trend":format!("{:?}",r.trend),
         "atr15":r.atr,"requested_fraction":fraction,"fee_per_unit":r.fee,"fee_source":r.fee_source,"stop":stop,
-        "exit_quote":exit,"broker_tp":null});
+        "exit_quote":exit,"broker_tp":o.broker_tp});
     detail[if second { "tp2" } else { "tp1" }] = json!(first);
     if second {
         detail["tp1_fill"] = json!(w.ticket.floor());
@@ -862,6 +900,25 @@ pub(super) async fn refresh(
         r.fee,
         charges,
     );
+    if w.state == native::State::Split {
+        // Keep reviewing a partial only inside our verified final target.
+        o.tp1 = o
+            .tp1
+            .take()
+            .and_then(|part| part.with_verified_final(o.side, o.broker_tp?));
+    } else if w.state == native::State::Absent {
+        if let Some(mode) = desk.native.get(&o.position_id) {
+            w.native = o
+                .tp1
+                .as_ref()
+                .and_then(|p| mode.prepare(p, stop, r.min_tp_points));
+            detail["native_candidate"] = json!(w.native.as_ref().map(|n| n.price()));
+            if w.native.is_none() {
+                tracing::warn!(account=desk.account,symbol=%sym.name,
+                    "native TP held: verify exit size, tick, terminal distance and broker contract");
+            }
+        }
+    }
     let reason = if let Some(part) = &o.tp1 {
         w.last = Some((end, r.trend, first));
         format!(
