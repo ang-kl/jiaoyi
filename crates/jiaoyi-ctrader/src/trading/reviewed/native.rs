@@ -1,6 +1,6 @@
 //! A reviewed S1 exit can place one *terminal* TP. The price of a partial
 //! exit must never become a broker instruction to close the whole position.
-use super::{pb, DateTime, S1Partial, S1Protection, Serialize, Side, Utc};
+use super::{pb, DateTime, S1Partial, S1Protection, Serialize, Side, Utc, VolumeLimits};
 
 pub(super) fn beyond(side: Side, first: f64, tp: f64, digits: i32) -> bool {
     let ticks = tp * 10_f64.powi(digits);
@@ -32,11 +32,34 @@ impl S1Partial {
     }
 }
 
-/// Construction requires a sealed review. An explicit farther terminal is
-/// mandatory for a split. A full exit uses exactly its current reviewed level.
+/// A missing S1 terminal can only be restored from the exact opening row.
+/// The ledger must independently rederive this proof before a send.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct OpeningTarget {
+    pub account_id: i64,
+    pub symbol_id: i64,
+    pub position_id: i64,
+    pub open_key: String,
+    pub side: Side,
+    pub volume: i64,
+    pub entry: f64,
+    pub stop: f64,
+    pub limits: VolumeLimits,
+    pub terminal: f64,
+    pub split: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+enum Source {
+    Reviewed(S1Partial),
+    Opening(OpeningTarget),
+}
+
+/// The reviewed path and the opening-plan path use the same protected writer.
+/// Neither path can promote the price of a partial into a full broker close.
 #[derive(Debug, Clone, Serialize)]
 pub struct NativeTarget {
-    pub(crate) part: S1Partial,
+    source: Source,
     pub(crate) stop: f64,
     pub(crate) price: f64,
     min_points: u32,
@@ -83,11 +106,96 @@ impl NativeTarget {
             _ => return None,
         };
         Some(Self {
-            part: part.clone(),
+            source: Source::Reviewed(part.clone()),
             stop,
             price,
             min_points,
         })
+    }
+
+    pub fn restore(plan: OpeningTarget, min_points: u32) -> Option<Self> {
+        let l = plan.limits;
+        if !matches!(plan.account_id, super::ACCOUNT | super::LIVE_ACCOUNT)
+            || !plan.open_key.starts_with("s1:")
+            || plan.position_id <= 0
+            || plan.symbol_id <= 0
+            || !(0..=5).contains(&l.digits)
+            || l.min <= 0
+            || l.step <= 0
+            || plan.volume < l.min
+            || plan.volume % l.step != 0
+            || l.max.is_some_and(|m| plan.volume > m)
+            || ![plan.stop, plan.entry]
+                .iter()
+                .all(|v| v.is_finite() && *v > 0.)
+            || !beyond(plan.side, plan.entry, plan.terminal, l.digits)
+            || !beyond(plan.side, plan.stop, plan.terminal, l.digits)
+        {
+            return None;
+        }
+        Some(Self {
+            stop: plan.stop,
+            price: plan.terminal,
+            source: Source::Opening(plan),
+            min_points,
+        })
+    }
+
+    pub(crate) fn opening(&self) -> Option<&OpeningTarget> {
+        match &self.source {
+            Source::Opening(t) => Some(t),
+            Source::Reviewed(_) => None,
+        }
+    }
+
+    pub(crate) fn position_id(&self) -> i64 {
+        match &self.source {
+            Source::Opening(t) => t.position_id,
+            Source::Reviewed(p) => p.position_id,
+        }
+    }
+
+    pub(crate) fn account(&self) -> Option<i64> {
+        match &self.source {
+            Source::Opening(t) => Some(t.account_id),
+            Source::Reviewed(S1Partial {
+                terminal: S1Protection::Reviewed(p),
+                ..
+            }) => Some(p.account()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        g: &crate::entry_guard::EntryGuard,
+        a: &crate::trading::ManagementAuthority,
+        p: &pb::ProtoOaPosition,
+    ) -> bool {
+        match &self.source {
+            Source::Reviewed(part) => part.matches(g, a, p),
+            Source::Opening(t) => {
+                t.account_id == g.account_id
+                    && t.symbol_id == g.symbol_id
+                    && a.symbol_id == t.symbol_id
+                    && a.entry_key == t.open_key
+                    && a.side == t.side
+                    && t.side == g.side
+                    && t.position_id == p.position_id
+                    && p.trade_data.label.as_deref() == Some("jiaoyi-s1")
+                    && a.remaining_volume == t.volume
+                    && p.price == Some(t.entry)
+                    && p.stop_loss == Some(t.stop)
+                    && p.take_profit.is_none()
+            }
+        }
+    }
+
+    pub fn split(&self) -> bool {
+        match &self.source {
+            Source::Reviewed(p) => p.volume < p.total,
+            Source::Opening(t) => t.split,
+        }
     }
 
     pub fn price(&self) -> f64 {
@@ -95,7 +203,11 @@ impl NativeTarget {
     }
 
     pub fn key(&self) -> String {
-        format!("s1-native-tp:{}", self.part.open_key)
+        let open_key = match &self.source {
+            Source::Reviewed(p) => &p.open_key,
+            Source::Opening(t) => &t.open_key,
+        };
+        format!("s1-native-tp:{open_key}")
     }
 
     // An SLTP amendment replaces both sides. A linked order can reflect a
@@ -106,7 +218,7 @@ impl NativeTarget {
         order: &pb::ProtoOaOrder,
         protection: &pb::ProtoOaAmendPositionSltpReq,
     ) -> bool {
-        if order.position_id != Some(self.part.position_id) {
+        if order.position_id != Some(self.position_id()) {
             return false;
         }
         order.order_type != pb::ProtoOaOrderType::StopLossTakeProfit as i32
@@ -138,17 +250,26 @@ impl NativeTarget {
         } else {
             exit - self.price
         };
+        let (first, digits) = match &self.source {
+            Source::Reviewed(p) => (p.first, p.limits.digits),
+            Source::Opening(t) if t.side == side => (t.terminal, t.limits.digits),
+            _ => return false,
+        };
         let clear = match side {
-            Side::Buy => self.stop < exit && exit < self.part.first,
-            Side::Sell => self.stop > exit && exit > self.part.first,
+            Side::Buy => self.stop < exit && exit < first,
+            Side::Sell => self.stop > exit && exit > first,
         };
         clear
             && distance > 0.
-            && distance * 10_f64.powi(self.part.limits.digits) + 1e-6 >= f64::from(self.min_points)
+            && distance * 10_f64.powi(digits) + 1e-6 >= f64::from(self.min_points)
     }
 
     pub(crate) fn current(&self, account: i64, now: DateTime<Utc>, oldest: DateTime<Utc>) -> bool {
-        matches!(&self.part.terminal, S1Protection::Reviewed(proof)
-            if proof.current(account, now) && oldest >= proof.reviewed_at)
+        match &self.source {
+            Source::Reviewed(p) => matches!(&p.terminal, S1Protection::Reviewed(proof)
+                if proof.current(account, now) && oldest >= proof.reviewed_at),
+            // The common guard already checks the age of both broker sides.
+            Source::Opening(t) => t.account_id == account,
+        }
     }
 }

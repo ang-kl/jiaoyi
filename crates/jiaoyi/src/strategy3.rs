@@ -694,6 +694,44 @@ pub struct PlanBasis {
     pub two_stage: bool,
 }
 
+// Compare the broker field against the original fill-relative command, including
+// ORB's separate setup format. This observation never replans a Strategy 3 exit.
+fn broker_target_status(
+    anchor: &str,
+    plan: Option<&Value>,
+    side: Side,
+    entry: Option<f64>,
+    digits: Option<i32>,
+    actual: Option<f64>,
+) -> (&'static str, Option<f64>) {
+    let expected = (|| {
+        let plan = plan?;
+        let distance = if opening_range::is_breakout(Some(anchor)) {
+            plan["setup"]["target_distance"].as_i64()?
+        } else {
+            plan["order"]["relative_take_profit"].as_i64()?
+        };
+        let entry = entry.filter(|p| p.is_finite() && *p > 0.)?;
+        let digits = digits.filter(|d| (0..=5).contains(d))?;
+        if distance <= 0 || distance % 10_i64.pow((5 - digits) as u32) != 0 {
+            return None;
+        }
+        let scale = 10f64.powi(digits);
+        let sign = if side == Side::Buy { 1. } else { -1. };
+        let terminal = ((entry + sign * distance as f64 / 100_000.) * scale).round() / scale;
+        (terminal.is_finite() && terminal > 0. && (terminal - entry) * sign > 0.)
+            .then_some(terminal)
+    })();
+    let status = match (actual, expected) {
+        (None, _) => "broker_target_missing",
+        (Some(tp), _) if !tp.is_finite() || tp <= 0. => "broker_target_invalid",
+        (_, None) => "broker_target_unverified",
+        (Some(tp), Some(price)) if (tp - price).abs() <= 1e-8 => "broker_target_verified",
+        _ => "broker_target_mismatch",
+    };
+    (status, expected)
+}
+
 /// The plan basis in a recorded order's detail (`entry`), if complete.
 pub fn plan_basis(detail: &Value) -> Option<PlanBasis> {
     let e = &detail["entry"];
@@ -2168,6 +2206,28 @@ impl<'a, 'c> Trader<'a, 'c> {
                 .iter()
                 .rev()
                 .find(|x| x.position_id == p.position_id && x.entry_key == authority.entry_key);
+            let sym = self.syms.get(&p.trade_data.symbol_id);
+            let (status, expected) = broker_target_status(
+                &authority.entry_key,
+                plan.map(|x| &x.detail),
+                authority.side,
+                p.price,
+                sym.and_then(|s| s.limits).map(|l| l.digits),
+                p.take_profit,
+            );
+            self.d
+                .note(
+                    sym.map(|s| s.name.as_str()),
+                    "protection",
+                    &format!(
+                        "position {} TP={status} expected={expected:?} actual={:?} SL={:?}",
+                        p.position_id, p.take_profit, p.stop_loss
+                    ),
+                    json!({"position_id":p.position_id,"open_entry_key":authority.entry_key,
+                    "target_status":status,"expected_broker_tp":expected,"broker_tp":p.take_profit,
+                    "stop_loss":p.stop_loss}),
+                )
+                .await;
             let tp1_sent = s3s::tp1_done(self.pool, account_id, p.position_id).await?;
             let end_attempts =
                 s3s::orders_for_position(self.pool, account_id, p.position_id, "session_end")
@@ -5539,6 +5599,31 @@ mod tests {
         ] {
             assert_eq!(peer_coherence(invalid), None);
         }
+    }
+
+    #[test]
+    fn s3_readback_uses_fill_and_frozen_strategy_specific_distance() {
+        let pullback = json!({"order":{"relative_take_profit":1230}});
+        let orb = json!({"setup":{"target_distance":2500},"order":{"relative_take_profit":999}});
+        let check = |key, detail, side, actual| {
+            broker_target_status(key, Some(detail), side, Some(100.), Some(4), actual)
+        };
+        assert_eq!(
+            check("s3:2", &pullback, Side::Buy, Some(100.0123)),
+            ("broker_target_verified", Some(100.0123))
+        );
+        assert_eq!(
+            check("s3:orb1:2", &orb, Side::Sell, None),
+            ("broker_target_missing", Some(99.975))
+        );
+        assert_eq!(
+            check("s3:orb1:2", &orb, Side::Sell, Some(99.5)).0,
+            "broker_target_mismatch"
+        );
+        assert_eq!(
+            check("s3:2", &json!({}), Side::Buy, Some(101.)).0,
+            "broker_target_unverified"
+        );
     }
 
     #[test]

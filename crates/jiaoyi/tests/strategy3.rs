@@ -2045,7 +2045,9 @@ async fn an_impulse_waits_for_pullback_then_locks_breakeven_and_full_target(pool
         assert_eq!(o[0].relative_stop_loss, Some(60_780_000));
         assert_eq!(o[0].relative_take_profit, Some(83_877_000));
         assert_eq!(o[0].volume, 9);
+        t.reconcile(at(30) + Duration::seconds(3)).await.unwrap();
         let pid = t.own.values().next().unwrap().position_id;
+        assert_verified_broker_target(&pool, pid).await;
         assert!(t.own[&pid].plan_basis.unwrap().two_stage);
         assert!(!t.own[&pid].partial);
         t.on_quote(BTC, Some(61_069.79), Some(61_074.79), at(31))
@@ -6477,3 +6479,20 @@ mod metals_coholding;
 mod metals_coholding_guards;
 #[path = "strategy3/opening_range.rs"]
 mod opening_range;
+
+async fn assert_verified_broker_target(pool: &PgPool, position: i64) {
+    let record: serde_json::Value = sqlx::query_scalar(
+        "SELECT detail FROM trading_decisions WHERE kind='s3_protection'
+         AND (detail->>'position_id')::bigint=$1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(position)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        record["target_status"], "broker_target_verified",
+        "{record}"
+    );
+    assert!(record["broker_tp"].as_f64().unwrap() > 0.);
+    assert_eq!(record["broker_tp"], record["expected_broker_tp"]);
+}

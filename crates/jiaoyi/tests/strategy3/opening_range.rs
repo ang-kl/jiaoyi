@@ -89,6 +89,7 @@ async fn opening_range_live_protected_manual_silver_gold_fill_and_time_exit(pool
         t.reconcile(open + Duration::minutes(6)).await.unwrap();
         let own = t.own.values().find(|p| p.symbol_id == GOLD).unwrap();
         let gold_position = own.position_id;
+        assert_verified_broker_target(&pool, gold_position).await;
         assert_eq!(
             own.recorded_session_close,
             Some(open + Duration::minutes(50))

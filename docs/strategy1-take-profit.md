@@ -1,13 +1,29 @@
 # Strategy 1 take-profit and protection audit
 
-Strategy 1 normally submits a relative stop and trails it. That explains why an
-owned position can have a stop and an empty TP field. The optional policy below
-applies to new Strategy 1 entries only. It leaves sizing, margin, daily loss
-limits, manual positions and Strategy 3 unchanged.
+On the designated Pepperstone Live and Demo accounts, Strategy 1 includes a
+relative stop and a broker take-profit (TP) in the **same opening order** by
+default. The default TP closes the entire remaining volume at one initial
+stop distance (1R) on the profitable side of the actual fill. The stop
+continues to trail. The policy leaves entry signals, sizing, margin, daily
+loss limits, manual positions and Strategy 3 exit rules unchanged.
+
+| Account | cTrader ID | No account setting for the close percentage |
+| --- | --- | --- |
+| Pepperstone Live 1251442 | 43002148 | Full-size 1R broker TP |
+| Pepperstone Demo 5203012 | 46130058 | Full-size 1R broker TP |
+| Other account or environment | Any other combination | Existing trailing policy |
+
+A new position in a previously reviewed symbol follows its own opening plan.
+It never inherits an adaptive price or approval from a different position.
+For a long filled at 1.27253 with an initial stop distance of 0.02301 the TP
+is 1.29554. A short with the same fill and distance has a TP of 1.24952.
+These are illustrative gross price levels. Slippage and costs affect net P&L.
 
 ## Account settings
 
-Migration 28 adds definitions and storage. It enables neither account.
+Migration 28 added the settings and plan storage. Migration 30 updates only
+the catalogue description. No account value or trading permission changes.
+Deploying this service version changes the absent-setting behaviour above.
 Use the existing reviewed account settings workflow in
 `config/settings-changes.json` for each approved account separately.
 
@@ -15,7 +31,7 @@ Use the existing reviewed account settings workflow in
 | --- | --- |
 | `trading.s1_tp1_pct_r` | Positive integer percent of the initial stop distance to the first target |
 | `trading.s1_tp2_pct_r` | Larger positive integer percent of the same distance to the final target |
-| `trading.s1_tp1_close_pct` | Integer percent of original volume to close at TP1, 1 through 99. Zero or absent keeps new entries on trailing stops alone |
+| `trading.s1_tp1_close_pct` | Integer percent of original volume to close at TP1, 1 through 99. Explicit 0 keeps trailing only and disables automatic repairs. Removing the override restores the account default |
 
 Set the two distances before enabling the partial close. Set the close
 percentage to zero first when changing an active configuration. Global target
@@ -32,7 +48,7 @@ test inputs only. No return or trading edge has been established for this policy
    intent before sending the order. It rounds distances outward to broker ticks
    and partial volume down to the broker step, reserving the minimum residual.
    A settings change or trailing stop cannot move the frozen targets.
-2. If two legal pieces fit, the opening order carries the stop and **TP2**.
+2. With an explicit split, if two legal pieces fit, the opening order carries the stop and **TP2**.
    **TP1 runs in Jiaoyi**. cTrader shows only the broker target. A disconnected
    service cannot perform TP1 or catch up on a price touch missed while offline.
 3. When the position cannot be split into two legal pieces, the entire position
@@ -48,18 +64,50 @@ test inputs only. No return or trading edge has been established for this policy
    outcomes against broker deals. Trailing continues on later observations and
    preserves the broker target.
 
+## Broker reconciliation and missing targets
+
+While connected, the designated account loop reads the full cTrader position
+inventory at startup, on reconnect, after fills and relevant execution events,
+and on a 30-second timer or the existing faster reconciliation interval.
+This is a polling target. A blocked RPC or offline service can delay observation.
+The `cTrader protection snapshot` log includes the broker query time, account,
+count and each position ID, instrument ID, actual TP, stop presence and status.
+An empty successful snapshot differs from a failed read. Check its timestamp.
+
+1. For an owned S1 position with no TP, use the immutable opening plan.
+   Older S1 entries without a plan can use 1R from the original recorded stop
+   distance and the current broker opening price. A tighter stop never moves
+   the reference. The reviewed batches below retain their special rules.
+2. Recheck account, login, permission, contract, minimum TP distance, volume,
+   direction, exact opening identity, executable quote and all linked orders.
+   A stale quote, changed stop, uncertain close, changed volume, crossed target,
+   missing evidence or existing TP prevents an automatic amendment.
+3. The shared cTrader writer carries forward the exact current stop and stop
+   options. A trailing-stop change also checks linked orders before replacing
+   the SL/TP pair. A split plan can restore only the final target in cTrader.
+4. Record one amendment intent per opening under `s1-native-tp:<opening key>`.
+   Confirm the actual TP and an equal or tighter stop from a fresh broker read.
+   A timeout, refusal after persistence or subsequent removal requires review.
+   Reconnects continue to audit these positions without resending the request.
+5. Manual, unproven and other-strategy positions are observation only for
+   this mechanism. Strategy 3 compares the fill and recorded pullback or
+   opening-range distance with the broker TP in `s3_protection`. A missing
+   or changed Strategy 3 TP needs separate review.
+
 ## What to verify
 
-On reconciliation, including startup and after execution, check
-`trading_decisions` for `s1_protection` by account and position. Inspect
-`detail.stop_loss`, `detail.broker_tp`, `detail.target_status` and the expected
-prices. Legacy positions have no frozen plan. The default audit reports observed
-protection. The two private batches below can add a software TP1 to specific existing positions.
+Check `trading_decisions` for `s1_protection` by account and position.
+Inspect `detail.stop_loss`, `detail.broker_tp`, `detail.target_status`,
+`detail.expected_broker_tp` and any `detail.repair` or `detail.native_status`.
+These decisions suppress repeats. Use the timestamped inventory to verify
+the latest observed state. Reconcile any disputed position in cTrader.
 
 - `trailing_only_no_target_plan` indicates a position without a target plan or a broker TP.
 - `single_tp1_verified` indicates a full-volume broker TP1.
 - `tp2_verified_tp1_armed` indicates a matching TP2 and an eligible software partial close.
-- `broker_target_missing` or `broker_target_mismatch` requires broker review. TP1 stays disarmed. A missing stop or changed volume also prevents TP1.
+- `broker_target_missing` can queue a guarded repair. `s1_tp_repair_held` and `s1_native_tp_refused` explain failed checks. A mismatch leaves the existing broker TP intact.
+- `s1_native_tp_sent` means a request was made. Check for `native_full_tp_verified` or `native_final_tp_verified`. Review `native_tp_missing_after_intent` and `native_tp_or_stop_mismatch` against broker history before any further action.
+- A missing stop, changed volume or unverified terminal disarms software TP1.
 - `tp2_verified_tp1_intent_recorded` means a close intent exists. Confirm outcomes in `strategy1_fills` under `tp1` and reconcile any uncertainty with broker deals.
 
 ## Reviewed Demo positions (18798)

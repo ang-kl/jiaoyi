@@ -1,4 +1,4 @@
-//! One opt-in broker terminal per reviewed opening, independent of the
+//! One broker terminal amendment per opening, independent of the
 //! software close key. Never infer activation from a pre-existing TP.
 use super::*;
 use gate::reviewed::{NativeTarget, Ticket};
@@ -184,21 +184,6 @@ pub(super) async fn dispatch(
     let Some(ticket) = desk.ticket(o.position_id) else {
         return Ok(false);
     };
-    let conn = ctx.session.connection();
-    let key = target.key();
-    let mut detail = json!({"entry_key":key,"position_id":o.position_id,"open_entry_key":o.entry_key,
-        "requested_tp":target.price(),"preserved_stop":o.stop,"split":part.volume < part.total});
-    let guard = EntryGuard {
-        account_id: account,
-        symbol_id: sym.id,
-        side: o.side,
-        signal: Signal::S1Native(target),
-        connection_generation: conn.entry_generation(),
-        account_revision: conn.entry_revision(account),
-        expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
-        cost: None,
-    };
-    let name = Some(sym.name.as_str());
     // Recheck all close intents, not just the last fill. A cancellation is
     // eligible only via the existing broker-proven zero-fill exception.
     let id = [o.position_id];
@@ -222,22 +207,72 @@ pub(super) async fn dispatch(
     };
     if !valid {
         d.note(
-            name,
+            Some(sym.name.as_str()),
             "s1_native_tp_refused",
             "close history changed, reconciling",
-            detail,
+            json!({"position_id":o.position_id,"open_entry_key":o.entry_key,"entry_key":target.key()}),
         )
         .await;
         return Ok(true);
     }
+    submit(ctx, d, sym, o, target, Some(desk), sent_keys).await
+}
+
+// Share the writer, durable key, quote fence and readback path for reviewed
+// positions and automatic restores. This path can only set the terminal.
+pub(super) async fn submit(
+    ctx: &Ctx<'_, '_>,
+    d: &mut Decisions<'_>,
+    sym: &Sym,
+    o: &Own,
+    target: NativeTarget,
+    desk: Option<&reviewed::Desk>,
+    sent_keys: &mut HashMap<String, String>,
+) -> anyhow::Result<bool> {
+    let account = ctx.session.account().id();
+    let conn = ctx.session.connection();
+    let key = target.key();
+    let mut detail = json!({"entry_key":key,"position_id":o.position_id,"open_entry_key":o.entry_key,
+        "requested_tp":target.price(),"preserved_stop":o.stop,"split":target.split()});
+    let guard = EntryGuard {
+        account_id: account,
+        symbol_id: sym.id,
+        side: o.side,
+        signal: Signal::S1Native(target),
+        connection_generation: conn.entry_generation(),
+        account_revision: conn.entry_revision(account),
+        expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
+        cost: None,
+    };
+    let name = Some(sym.name.as_str());
+    if desk.is_none() {
+        detail["repair"] = json!(true);
+        let quote = conn.broker_dated_quote_snapshot(account, sym.id);
+        if let Err(e) = guard.validate(
+            quote.as_ref(),
+            guard.account_revision,
+            Utc::now(),
+            tokio::time::Instant::now(),
+        ) {
+            d.note(name, "s1_tp_repair_held", e.code, detail).await;
+            return Ok(false);
+        }
+    }
     let r = rules(ctx.pool, account, ctx.env).await?;
+    if desk.is_none() && !matches!(r.targets, Ok(Some(_))) {
+        d.note(name, "s1_tp_repair_held", "target policy changed", detail)
+            .await;
+        return Ok(false);
+    }
     let policy = Policy {
         edge: edge_gate(ctx.pool, &r).await?,
         max_risk: f64::INFINITY,
     };
     let mut ledger = TimedLedger::new(ctx.pool, Some(r.version));
     ledger.plan = Some(detail.clone());
-    desk.publish(o, "native_unverified");
+    if let Some(desk) = desk {
+        desk.publish(o, "native_unverified");
+    }
     let result = gate::send_s1_native(
         ctx.session,
         ctx.allowlist,

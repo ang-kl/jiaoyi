@@ -4,7 +4,7 @@
 mod native;
 use super::{demo_wire::ACCOUNT, pb, S1Partial, S1Protection, Side, VolumeLimits};
 use chrono::{DateTime, Utc};
-pub use native::NativeTarget;
+pub use native::{NativeTarget, OpeningTarget};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
