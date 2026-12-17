@@ -195,19 +195,46 @@ pub(super) async fn audit(
             } else {
                 matches!(plan, Some((_, true))) || !history.is_empty()
             };
+            let cancellation = (ticket.account() == gate::reviewed::LIVE_ACCOUNT
+                && ticket.symbol() == "ETHUSD")
+                .then(|| reviewed::cancellation(history, &o.entry_key, o.volume))
+                .flatten();
+            let status = attempted.then(|| {
+                let stage = if ticket.is_tp2() { "tp2" } else { "tp1" };
+                let primary = format!("s1-{stage}:{}", o.entry_key);
+                let recovery = format!("s1-tp1-recovery:{}", o.entry_key);
+                history
+                    .iter()
+                    .find(|r| !ticket.is_tp2() && r.get::<&str, _>("close_key") == recovery)
+                    .or_else(|| {
+                        history
+                            .iter()
+                            .find(|r| r.get::<&str, _>("close_key") == primary)
+                    })
+                    .map(reviewed::close_state)
+                    .unwrap_or("uncertain")
+            });
+            detail["close_receipt"] = json!(status);
             let state =
                 if ticket.is_tp2() && !attempted && !reviewed::verified_first(ticket, o, history) {
                     o.tp1 = None;
                     o.review = None;
                     "demo_tp2_tp1_receipt_unverified_or_other_close"
                 } else {
-                    reviewed::attach(ticket, o, sym, attempted, &mut detail)
+                    reviewed::attach(
+                        ticket,
+                        o,
+                        sym,
+                        attempted && cancellation.is_none(),
+                        cancellation,
+                        &mut detail,
+                    )
                 };
             if let Some(desk) = &book.reviews {
                 desk.publish(
                     o,
-                    if attempted {
-                        "recorded"
+                    if attempted && (cancellation.is_none() || o.tp1.is_none()) {
+                        status.unwrap_or("uncertain")
                     } else if o.review.is_none() {
                         "held"
                     } else if o.tp1.is_some() {
@@ -241,9 +268,14 @@ pub(super) async fn audit(
             "missing"
         };
         detail["target_status"] = json!(state);
+        let receipt = detail
+            .get("close_receipt")
+            .and_then(Value::as_str)
+            .map(|status| format!(" close_receipt={status}"))
+            .unwrap_or_default();
         reports.push(Audit {
             symbol: sym.map(|s| s.name.clone()),
-            reason: format!("position {} SL={sl} TP={state}", o.position_id),
+            reason: format!("position {} SL={sl} TP={state}{receipt}", o.position_id),
             detail,
         });
     }
@@ -368,6 +400,21 @@ pub(super) async fn manage(
     let mut detail = json!({"entry_key":key,"open_entry_key":o.entry_key,"position_id":o.position_id,
         "tp2":part.broker_target(),"volume":part.volume,"bid":bid,"ask":ask});
     detail[kind] = json!(part.first);
+    if let Some(order) = part.cancelled_order() {
+        let history = reviewed::close_history(ctx.pool, account, &[o.position_id], &[]).await?;
+        let current = history
+            .get(&o.position_id)
+            .and_then(|rows| reviewed::cancellation(rows, &o.entry_key, o.volume));
+        if current != Some(order) {
+            o.review = None;
+            o.tp1 = None;
+            if let Some(desk) = &book.reviews {
+                desk.publish(o, "uncertain");
+            }
+            return Ok(false);
+        }
+        detail["recovery_of_cancelled_order"] = json!(order);
+    }
     let r = rules(ctx.pool, account, ctx.env).await?;
     let policy = Policy {
         edge: edge_gate(ctx.pool, &r).await?,
@@ -392,7 +439,8 @@ pub(super) async fn manage(
     .await
     {
         Ok(sent) => {
-            publish("recorded");
+            // Reconciliation resolves terminal, late and contradictory receipts.
+            publish("uncertain");
             book.sent.insert(sent.client_msg_id.clone(), key.clone());
             d.note(
                 name,

@@ -4,6 +4,7 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio::time::Instant;
 
+#[derive(Clone)]
 pub struct PreparedOrb {
     account: i64,
     namespace: String,
@@ -11,6 +12,7 @@ pub struct PreparedOrb {
     generation: u64,
     pub(super) revision: u64,
     book_completed_at: Instant,
+    crossing_deadline: Option<Instant>,
     pub(crate) trader: pb::ProtoOaTrader,
     pub(crate) book: pb::ProtoOaReconcileRes,
     pub(crate) pnl: pb::ProtoOaGetPositionUnrealizedPnLRes,
@@ -22,7 +24,9 @@ pub struct PreparedOrb {
 
 impl PreparedOrb {
     pub fn book_expires(&self) -> Instant {
-        self.book_completed_at + PREPARED_ENTRY_MAX_AGE
+        let book = self.book_completed_at + PREPARED_ENTRY_MAX_AGE;
+        self.crossing_deadline
+            .map_or(book, |deadline| book.min(deadline))
     }
     pub fn current(&self, session: &AccountSession<'_>, namespace: &str) -> bool {
         self.account == session.account().id()
@@ -49,6 +53,17 @@ impl PreparedOrb {
         } else if !self.covers(id) {
             "candidate_unwarmed"
         } else {
+            // A current book can contain expired individual estimates. Report
+            // both counts before lookup so the two lifetimes are observable.
+            margin_diag(|d| {
+                let now = Instant::now();
+                d.prepared_symbols = self.estimates.len();
+                d.expired_at_crossing = self
+                    .estimates
+                    .values()
+                    .filter(|(end, _)| *end <= now)
+                    .count();
+            });
             return true;
         };
         margin_diag(|d| d.receipt = Some(reason));
@@ -142,7 +157,14 @@ impl PreparedOrb {
                     .symbol
                     .iter()
                     .find(|s| s.symbol_id == *id);
+            // Near the minute boundary a receipt can be valid now and
+            // expire before the new book does. Refresh it without extending
+            // the broker estimate's original 60-second lifetime.
             if same_contract
+                && previous
+                    .estimates
+                    .get(id)
+                    .is_some_and(|(expires, _)| *expires >= self.book_expires())
                 && previous.estimate(*id).is_some_and(|r| {
                     volumes
                         .iter()
@@ -162,7 +184,17 @@ impl PreparedOrb {
     ) -> Result<(), String> {
         let fetch = async |item: Option<&(i64, Vec<i64>)>| {
             let (id, volumes) = item?;
-            let reply = session.expected_margin(*id, volumes.clone()).await.ok()?;
+            let reply = match session.expected_margin(*id, volumes.clone()).await {
+                Ok(r) => r,
+                Err(_) => {
+                    tracing::warn!(
+                        account = session.account().id(),
+                        symbol_id = *id,
+                        "ORB margin prefetch unavailable"
+                    );
+                    return None;
+                }
+            };
             Some((*id, (Instant::now() + Duration::from_secs(60), reply)))
         };
         for batch in requests.chunks(width) {
@@ -191,6 +223,14 @@ impl PreparedOrb {
         Ok(())
     }
 
+    /// Simulate a cache entry approaching its deadline without a 60s sleep.
+    #[cfg(feature = "testkit")]
+    pub fn age_replay_estimates(&mut self, remaining: Duration) {
+        for (expiry, _) in self.estimates.values_mut() {
+            *expiry = (*expiry).min(Instant::now() + remaining);
+        }
+    }
+
     #[cfg(feature = "testkit")]
     pub async fn warm_replay_book(
         &mut self,
@@ -205,6 +245,40 @@ impl PreparedOrb {
         }
         let requests = estimate_requests(&self.book, &[(id, min, Some(size))])?;
         self.prefetch(session, &requests, width).await
+    }
+
+    /// Capture a fresh mark for this crossing under the account lock. Only
+    /// the actor's private copy changes. Never share it with the next signal.
+    pub async fn mark_at_crossing(
+        &mut self,
+        session: &AccountSession<'_>,
+        namespace: &str,
+        deadline: Instant,
+    ) -> Result<(&pb::ProtoOaTrader, &pb::ProtoOaGetPositionUnrealizedPnLRes), String> {
+        let end = deadline.min(self.book_expires()).min(
+            Instant::now() + Duration::from_millis(jiaoyi_core::opening_range::MAX_AGE_MS as u64),
+        );
+        let (trader, pnl) = tokio::time::timeout_at(end, async {
+            tokio::try_join!(session.trader(), session.unrealized_pnl())
+        })
+        .await
+        .map_err(|_| "ORB crossing marks expired")?
+        .map_err(|e| e.to_string())?;
+        if !self.current(session, namespace)
+            || self.trader != trader
+            || self.crossing_deadline.is_some()
+            || pnl.ctid_trader_account_id != self.account
+        {
+            return Err("ORB account changed during crossing mark".into());
+        }
+        self.pnl = pnl;
+        self.crossing_deadline = Some(end);
+        Ok((&self.trader, &self.pnl))
+    }
+
+    pub(crate) fn has_crossing_mark(&self) -> bool {
+        self.crossing_deadline
+            .is_some_and(|end| Instant::now() < end)
     }
 
     pub fn flat_account_values(
@@ -318,6 +392,7 @@ async fn read_inputs<L: Ledger>(
         generation,
         revision,
         book_completed_at: Instant::now(),
+        crossing_deadline: None,
         trader,
         book,
         pnl,
@@ -348,6 +423,14 @@ pub async fn prepare_orb<L: Ledger>(
     Ok(prep)
 }
 
+fn adjacent_sizes(grid: VolumeLimits, size: i64) -> impl Iterator<Item = i64> {
+    [-2_i64, -1, 1, 2].into_iter().filter_map(move |offset| {
+        let v = size.checked_add(grid.step.checked_mul(offset)?)?;
+        (grid.step > 0 && v > grid.min && v % grid.step == 0 && grid.max.is_none_or(|max| v <= max))
+            .then_some(v)
+    })
+}
+
 pub async fn prepare_orb_with_book<L: Ledger>(
     session: &AccountSession<'_>,
     ledger: &L,
@@ -356,10 +439,21 @@ pub async fn prepare_orb_with_book<L: Ledger>(
     hint: impl Fn(&PreparedOrb, i64, i64) -> Option<i64>,
 ) -> Result<PreparedOrb, String> {
     let mut prep = read_inputs(session, ledger, contracts).await?;
-    let candidates: Vec<_> = contracts
-        .iter()
-        .map(|&(id, min)| (id, min, hint(&prep, id, min)))
-        .collect();
+    // A small equity or spread move can change the rounded Demo size.
+    // Ask for adjacent legal steps in the SAME per-symbol broker request.
+    // The writer still selects only the exact recomputed volume.
+    let mut candidates = Vec::new();
+    for &(id, min) in contracts {
+        let predicted = hint(&prep, id, min);
+        candidates.push((id, min, predicted));
+        if let Some(size) = predicted.filter(|size| *size > min) {
+            if let Some((_, _, grid, _)) = prep.sizing_inputs(session, id) {
+                for v in adjacent_sizes(grid, size) {
+                    candidates.push((id, min, Some(v)));
+                }
+            }
+        }
+    }
     let mut requests = estimate_requests(&prep.book, &candidates)?;
     if let Some(previous) = previous {
         prep.reuse_estimates(previous, &requests);
@@ -382,6 +476,8 @@ pub(crate) struct MarginDiag {
     pub book_validate_ms: Option<u64>,
     pub hits: usize,
     pub misses: usize,
+    prepared_symbols: usize,
+    expired_at_crossing: usize,
     pub volume_mismatch: usize,
     pub occupied_symbol_unwarmed: usize,
     pub receipt_expired: usize,
@@ -439,6 +535,8 @@ fn emit_margin(account: i64, symbol: &str) {
             revision_stale = d.revision_stale,
             other_unwarmed = d.other_unwarmed,
             receipt_state = ?d.receipt,
+            prepared_symbols = d.prepared_symbols,
+            estimates_expired_at_crossing = d.expired_at_crossing,
             expected_margin_rpc_batches = d.batches,
             expected_margin_rpc_symbols = d.misses,
             rpc_durations_ms = ?&d.durations_ms[..d.batches.min(d.durations_ms.len())],
@@ -605,6 +703,20 @@ mod tests {
 #[cfg(test)]
 mod margin_diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn adjacent_estimates_are_exact_legal_grid_steps_only() {
+        let grid = VolumeLimits {
+            min: 10,
+            step: 5,
+            max: Some(30),
+            digits: 2,
+        };
+        assert_eq!(adjacent_sizes(grid, 20).collect::<Vec<_>>(), [15, 25, 30]);
+        assert_eq!(adjacent_sizes(grid, 30).collect::<Vec<_>>(), [20, 25]);
+        assert_eq!(adjacent_sizes(grid, 17).count(), 0);
+        assert_eq!(adjacent_sizes(grid, i64::MAX).count(), 0);
+    }
 
     #[test]
     fn warm_plan_bounds_requests_and_covers_each_gross_side_at_exact_volumes() {

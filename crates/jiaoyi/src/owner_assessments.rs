@@ -320,6 +320,12 @@ fn tp1_html(object: &Value) -> String {
         ("TP1", &object["adaptive_tp1"])
     };
     let label = match plan["state"].as_str() {
+        Some("cancelled") => "Close cancelled · awaiting broker reconciliation",
+        Some("rejected") => "Close rejected · review required",
+        Some("unsent") => "Close refused before send",
+        Some("uncertain") => "Close unconfirmed · reconciling",
+        Some("partial") => "Close partially filled · check remaining volume",
+        Some("filled") => "Requested close quantity filled",
         Some("recorded") => "Close recorded · check execution history",
         Some("checking") => "Checking close",
         Some("pending") => "Waiting for review",
@@ -678,6 +684,17 @@ mod tests {
         assert!(!tp1_html(obj).contains("40.75"));
         obj["adaptive_tp1"]["state"] = json!("recorded");
         assert!(tp1_html(obj).contains("Close recorded"));
+        for (state, label) in [
+            ("cancelled", "Close cancelled"),
+            ("uncertain", "unconfirmed"),
+            ("partial", "partially filled"),
+            ("rejected", "Close rejected"),
+            ("filled", "quantity filled"),
+        ] {
+            obj["adaptive_tp1"]["state"] = json!(state);
+            assert!(tp1_html(obj).contains(label));
+            assert!(!tp1_html(obj).contains("40.75"));
+        }
         assert!(!tp1_html(obj).contains("40.75"));
     }
 

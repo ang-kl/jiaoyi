@@ -412,7 +412,7 @@ pub(crate) async fn check_with_symbols(
     }
     // Independent read-only requests run concurrently during background admission.
     let (pnl, calls, symbols) = if let Some(snapshot) = warm {
-        let pnl = if snapshot.flat_account_values().is_some() {
+        let pnl = if snapshot.flat_account_values().is_some() || snapshot.has_crossing_mark() {
             snapshot.pnl.clone()
         } else {
             session
@@ -747,9 +747,12 @@ pub(crate) async fn check_with_symbols(
     crate::trading::orb::stage("expected_margin");
     let projected = final_margin.max(used + (final_margin - initial_margin));
     let leg_ids: BTreeSet<i64> = paths.values().flatten().map(|l| l.symbol_id).collect();
-    let conversion_calendars = if leg_ids.is_empty() {
-        vec![]
-    } else {
+    // These independent contract reads do not depend on the final
+    // position or balance. All three results are mandatory before sending.
+    let calendars = async {
+        if leg_ids.is_empty() {
+            return Ok::<_, String>(Vec::new());
+        }
         let contracts = session
             .symbols_by_id(&leg_ids.iter().copied().collect::<Vec<_>>())
             .await
@@ -768,9 +771,11 @@ pub(crate) async fn check_with_symbols(
                 crate::market_hours::ContractCalendar::from_symbol(matches[0])
                     .map_err(|e| e.to_string())
             })
-            .collect::<Result<Vec<_>, _>>()?
+            .collect::<Result<Vec<_>, _>>()
     };
-    let (after, balance) = tokio::join!(session.margin_book(), session.trader());
+    let (after, balance, conversion_calendars) =
+        tokio::join!(session.margin_book(), session.trader(), calendars);
+    let conversion_calendars = conversion_calendars?;
     let after = after.map_err(|e| format!("margin final book unreadable: {e}"))?;
     let balance = balance.map_err(|e| format!("margin final balance unreadable: {e}"))?;
     crate::trading::orb::stage("margin_book_rechecked");

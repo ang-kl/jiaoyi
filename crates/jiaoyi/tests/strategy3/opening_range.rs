@@ -508,6 +508,9 @@ enum BookWarmup {
         margin_stressed: bool,
     },
     SlowBookReads,
+    ExpiredBookReads,
+    SevenCold,
+    SevenRefresh,
     Exact {
         width: usize,
         margin_stressed: bool,
@@ -561,6 +564,11 @@ async fn demo_six_s1_exact_cache_with_800ms_account_reads(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "store::MIGRATOR")]
+async fn demo_exact_cache_must_still_expire_with_1200ms_account_reads(pool: PgPool) {
+    replay_six_positions(pool, BookWarmup::ExpiredBookReads).await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
 async fn orb_book_prewarm_dispatches_six_s1(pool: PgPool) {
     replay_six_positions(
         pool,
@@ -596,6 +604,16 @@ async fn orb_book_prewarm_refuses_insufficient_margin(pool: PgPool) {
     .await;
 }
 
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn seven_held_minimum_only_still_expires(pool: PgPool) {
+    replay_six_positions(pool, BookWarmup::SevenCold).await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn seven_held_refreshes_dying_receipts_and_handles_one_step_drift(pool: PgPool) {
+    replay_six_positions(pool, BookWarmup::SevenRefresh).await;
+}
+
 async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
     use tracing::instrument::WithSubscriber;
     // These independent SQLx fixtures share one process-wide broker account ID.
@@ -615,7 +633,8 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
     // 150 USD risk / 1.21 USD per cent-unit = 123, rounded down.
     // Assert that the actor's independent, trigger-time sizing agrees.
     const EXPECTED_SIZE: i64 = 123;
-    f.expected_margin_delay = std::time::Duration::from_millis(800);
+    let seven = matches!(warmup, BookWarmup::SevenCold | BookWarmup::SevenRefresh);
+    f.expected_margin_delay = std::time::Duration::from_millis(if seven { 440 } else { 800 });
     let under_floor = matches!(
         warmup,
         BookWarmup::Exact {
@@ -626,7 +645,7 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
             ..
         }
     );
-    for i in 0..6 {
+    for i in 0..(if seven { 7 } else { 6 }) {
         let symbol = 300 + i;
         let mut light = f.light_symbols[0].clone();
         light.symbol_id = symbol;
@@ -673,16 +692,34 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
         };
         let min = t.syms[&GOLD].limits.unwrap().min;
         assert_eq!(min, 1);
-        let seed = if matches!(warmup, BookWarmup::Minimum) {
+        let seed = if matches!(warmup, BookWarmup::Minimum | BookWarmup::SevenCold) {
             min
         } else {
             0
         };
-        if warmup == BookWarmup::SlowBookReads {
+        if matches!(
+            warmup,
+            BookWarmup::SlowBookReads | BookWarmup::ExpiredBookReads
+        ) {
+            let delay = if warmup == BookWarmup::SlowBookReads {
+                800
+            } else {
+                1200
+            };
             f.admission_read_delay_ms
-                .store(800, std::sync::atomic::Ordering::SeqCst);
+                .store(delay, std::sync::atomic::Ordering::SeqCst);
         }
-        let mut prep = if let BookWarmup::Production { changed_size, .. } = warmup {
+        let mut prep = if matches!(
+            warmup,
+            BookWarmup::Production { .. } | BookWarmup::SevenRefresh
+        ) {
+            let changed_size = matches!(
+                warmup,
+                BookWarmup::Production {
+                    changed_size: true,
+                    ..
+                }
+            );
             let at = open + Duration::minutes(61) + Duration::seconds(59);
             let q = jiaoyi_core::opening_range::Quote {
                 bid: 6_045_600_000,
@@ -704,7 +741,9 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
                 },
             )
             .unwrap();
-            let stop = if changed_size {
+            let stop = if seven {
+                preview.stop_distance + preview.stop_distance / 100
+            } else if changed_size {
                 2 * preview.stop_distance
             } else {
                 preview.stop_distance
@@ -712,7 +751,7 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
             let rules = strategy3::rules(&pool, ACCOUNT, Environment::Demo)
                 .await
                 .unwrap();
-            let first = strategy3::prepare_breakout_margin(
+            let mut first = strategy3::prepare_breakout_margin(
                 t.session,
                 &ledger,
                 &rules,
@@ -722,6 +761,9 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
             )
             .await
             .unwrap();
+            if seven {
+                first.age_replay_estimates(std::time::Duration::from_millis(1500));
+            }
             log.lock().unwrap().margin_requests.clear();
             let refreshed = strategy3::prepare_breakout_margin(
                 t.session,
@@ -733,8 +775,22 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
             )
             .await
             .unwrap();
-            assert!(log.lock().unwrap().margin_requests.is_empty());
-            tokio::time::sleep(std::time::Duration::from_millis(3750)).await;
+            if seven {
+                let log = log.lock().unwrap();
+                assert_eq!(log.margin_requests.len(), 8);
+                let candidate = &log
+                    .margin_requests
+                    .iter()
+                    .find(|(id, _)| *id == GOLD)
+                    .unwrap()
+                    .1;
+                assert!(
+                    candidate.contains(&EXPECTED_SIZE) && candidate.contains(&(EXPECTED_SIZE - 1))
+                );
+            } else {
+                assert!(log.lock().unwrap().margin_requests.is_empty());
+                tokio::time::sleep(std::time::Duration::from_millis(3750)).await;
+            }
             refreshed
         } else {
             jiaoyi_ctrader::trading::orb::prepare_orb(t.session, &ledger, &[(GOLD, seed)])
@@ -742,9 +798,12 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
                 .unwrap()
         };
         let width = match warmup {
-            BookWarmup::Minimum | BookWarmup::Production { .. } => None,
+            BookWarmup::Minimum
+            | BookWarmup::Production { .. }
+            | BookWarmup::SevenCold
+            | BookWarmup::SevenRefresh => None,
             BookWarmup::Exact { width, .. } => Some(width),
-            BookWarmup::SlowBookReads => Some(3),
+            BookWarmup::SlowBookReads | BookWarmup::ExpiredBookReads => Some(3),
         };
         if let Some(width) = width {
             prep.warm_replay_book(t.session, GOLD, min, EXPECTED_SIZE, width)
@@ -753,6 +812,10 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
         }
         let (_tx, rx) = tokio::sync::watch::channel(Some(std::sync::Arc::new(prep)));
         t.attach_orb_preparation(rx);
+        if seven {
+            f.admission_read_delay_ms
+                .store(380, std::sync::atomic::Ordering::SeqCst);
+        }
         log.lock().unwrap().margin_requests.clear();
         let subscriber = tracing_subscriber::fmt()
             .with_env_filter("jiaoyi_ctrader::margin=info,jiaoyi_ctrader::trading::orb=info")
@@ -781,7 +844,7 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
         let sent = orders(&log);
         let log = log.lock().unwrap();
         let calls = log.margin_requests.len();
-        if warmup == BookWarmup::SlowBookReads {
+        if warmup == BookWarmup::ExpiredBookReads {
             assert!(
                 sent.is_empty() && start.elapsed().as_millis() >= 2000,
                 "{reasons:?}"
@@ -817,7 +880,9 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
                 width: _,
                 margin_stressed: false,
             }
-            | BookWarmup::Production { .. } => {
+            | BookWarmup::Production { .. }
+            | BookWarmup::SevenRefresh
+            | BookWarmup::SlowBookReads => {
                 assert!(prepared);
                 let changed = matches!(
                     warmup,
@@ -834,12 +899,23 @@ async fn replay_six_positions(pool: PgPool, warmup: BookWarmup) {
                     .duration_since(start)
                     .as_millis();
                 eprintln!("DIAG18675 exact dispatch_ms={dispatch}");
-                assert!(dispatch < if changed { 2_000 } else { 1_000 }, "{dispatch}");
+                assert!(
+                    dispatch
+                        < if changed || seven || warmup == BookWarmup::SlowBookReads {
+                            2_000
+                        } else {
+                            1_000
+                        },
+                    "{dispatch}"
+                );
             }
             _ => {
                 assert!(sent.is_empty());
-                assert_eq!(prepared, matches!(warmup, BookWarmup::Minimum));
-                assert_eq!(calls, 7, "{reasons:?}");
+                assert_eq!(
+                    prepared,
+                    matches!(warmup, BookWarmup::Minimum | BookWarmup::SevenCold)
+                );
+                assert_eq!(calls, if seven { 8 } else { 7 }, "{reasons:?}");
                 assert!(
                     reasons.iter().any(|s| s.contains("ENTRY_EXPIRED")),
                     "{reasons:?}"

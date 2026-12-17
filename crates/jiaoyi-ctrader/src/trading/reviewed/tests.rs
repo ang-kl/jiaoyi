@@ -34,6 +34,7 @@ fn ticket() -> Ticket {
             stop_e5: 9_700_000,
             target_e5: 10_300_000,
             prior_volume: None,
+            cancelled_order: None,
         },
         ACCOUNT,
     )
@@ -395,6 +396,130 @@ fn live_short_cannot_cross_accounts_change_grid_or_inherit_a_demo_ticket() {
     t.0.symbol = "ETHUSD".into();
     assert!(!t.instrument_matches(1));
     assert!(t.instrument_matches(10027));
+}
+
+#[test]
+fn only_one_verified_zero_fill_cancellation_allows_a_fresh_live_eth_review() {
+    let mut t = ticket();
+    t.1 = LIVE_ACCOUNT;
+    t.0.buy = false;
+    t.0.symbol = "ETHUSD".into();
+    t.0.max_close = 900;
+    t.0.stop_e5 = 10_100_000;
+    t.0.target_e5 = 9_700_000;
+    let mut orders = pb::ProtoOaOrderListByPositionIdRes {
+        ctid_trader_account_id: LIVE_ACCOUNT,
+        order: vec![
+            pb::ProtoOaOrder {
+                order_id: 81,
+                position_id: Some(77),
+                order_status: 5,
+                closing_order: Some(true),
+                trade_data: pb::ProtoOaTradeData {
+                    symbol_id: 10027,
+                    trade_side: 1,
+                    volume: 900,
+                    ..Default::default()
+                },
+                executed_volume: Some(0),
+                ..Default::default()
+            },
+            pb::ProtoOaOrder {
+                order_id: 79,
+                position_id: Some(77),
+                order_status: pb::ProtoOaOrderStatus::OrderStatusFilled as i32,
+                trade_data: pb::ProtoOaTradeData {
+                    symbol_id: 10027,
+                    trade_side: 2,
+                    volume: 900,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut deals = pb::ProtoOaDealListByPositionIdRes {
+        ctid_trader_account_id: LIVE_ACCOUNT,
+        deal: vec![pb::ProtoOaDeal {
+            position_id: 77,
+            symbol_id: 10027,
+            trade_side: 2,
+            order_id: 79,
+            deal_id: 16,
+            deal_status: pb::ProtoOaDealStatus::Filled as i32,
+            filled_volume: 900,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let replacement = t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .unwrap();
+    let plan = replacement
+        .plan(
+            "s1:test",
+            VolumeLimits { min: 900, ..GRID },
+            97.,
+            101.,
+            0.5,
+            window(),
+            0.,
+            COST,
+        )
+        .unwrap();
+    assert_eq!(plan.key(), "s1-tp1-recovery:s1:test");
+    assert_eq!(plan.cancelled_order(), Some(81));
+    assert!(replacement
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    assert!(t
+        .after_zero_fill_cancel(82, 10027, &orders, &deals)
+        .is_none());
+    assert!(ticket()
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    for v in [None, Some(1), Some(900)] {
+        orders.order[0].executed_volume = v;
+        assert!(t
+            .after_zero_fill_cancel(81, 10027, &orders, &deals)
+            .is_none());
+    }
+    orders.order[0].executed_volume = Some(0);
+    orders.has_more = true;
+    assert!(t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    orders.has_more = false;
+    deals.has_more = true;
+    assert!(t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    deals.has_more = false;
+    deals.deal[0].deal_status = pb::ProtoOaDealStatus::Rejected as i32;
+    assert!(t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    deals.deal[0].deal_status = pb::ProtoOaDealStatus::Filled as i32;
+    orders.order[1].executed_volume = Some(800);
+    assert!(t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    orders.order[1].executed_volume = Some(900);
+    deals.deal[0].order_id = 81;
+    assert!(t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    deals.deal[0].order_id = 79;
+    let opening = orders.order.pop().unwrap();
+    assert!(t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
+    orders.order.push(opening);
+    deals.deal.clear();
+    assert!(t
+        .after_zero_fill_cancel(81, 10027, &orders, &deals)
+        .is_none());
 }
 
 #[derive(Default)]

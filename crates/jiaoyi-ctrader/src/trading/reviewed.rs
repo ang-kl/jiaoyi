@@ -38,6 +38,9 @@ struct Row {
     // Only derived from the second sealed batch, never from a TP1 file.
     #[serde(skip)]
     prior_volume: Option<i64>,
+    // Only a complete, account-scoped broker history can produce this proof.
+    #[serde(skip)]
+    cancelled_order: Option<i64>,
 }
 
 /// No public constructor or deserializer. A single modified row invalidates
@@ -152,6 +155,10 @@ pub struct Protection {
 }
 
 impl Protection {
+    pub(super) fn cancelled_order(&self) -> Option<i64> {
+        self.ticket.0.cancelled_order
+    }
+
     pub(super) fn is_tp2(&self) -> bool {
         self.ticket.is_tp2()
     }
@@ -213,6 +220,97 @@ impl Protection {
 }
 
 impl Ticket {
+    /// One replacement only for the sealed Live ETH short. A cancellation
+    /// can follow a partial fill. Match the original broker order and require
+    /// complete, consistent order and deal evidence for the same position.
+    pub fn after_zero_fill_cancel(
+        &self,
+        order_id: i64,
+        symbol_id: i64,
+        orders: &pb::ProtoOaOrderListByPositionIdRes,
+        deals: &pb::ProtoOaDealListByPositionIdRes,
+    ) -> Option<Self> {
+        let r = &self.0;
+        if self.account() != LIVE_ACCOUNT
+            || self.symbol() != "ETHUSD"
+            || r.buy
+            || !self.instrument_matches(symbol_id)
+            || self.is_tp2()
+            || r.cancelled_order.is_some()
+            || order_id <= 0
+            || orders.ctid_trader_account_id != self.account()
+            || deals.ctid_trader_account_id != self.account()
+            || orders.has_more
+            || deals.has_more
+        {
+            return None;
+        }
+        let mut matched = false;
+        let mut opening = None;
+        for o in &orders.order {
+            if o.position_id != Some(r.position) || o.trade_data.symbol_id != symbol_id {
+                return None;
+            }
+            if o.order_id == order_id {
+                if matched
+                    || o.order_status != pb::ProtoOaOrderStatus::OrderStatusCancelled as i32
+                    || o.closing_order != Some(true)
+                    || o.executed_volume != Some(0)
+                    || o.trade_data.volume != r.volume
+                    || o.trade_data.trade_side != pb::ProtoOaTradeSide::Buy as i32
+                {
+                    return None;
+                }
+                matched = true;
+            } else if o.order_type == pb::ProtoOaOrderType::StopLossTakeProfit as i32 {
+                if o.executed_volume.is_some_and(|v| v != 0)
+                    || o.order_status == pb::ProtoOaOrderStatus::OrderStatusFilled as i32
+                {
+                    return None;
+                }
+            } else {
+                // This sealed, minimum-size S1 position has one opening.
+                if opening.is_some()
+                    || o.order_id <= 0
+                    || o.closing_order == Some(true)
+                    || o.order_status != pb::ProtoOaOrderStatus::OrderStatusFilled as i32
+                    || o.trade_data.trade_side != pb::ProtoOaTradeSide::Sell as i32
+                    || o.executed_volume.unwrap_or(o.trade_data.volume) != r.volume
+                {
+                    return None;
+                }
+                opening = Some(o.order_id);
+            }
+        }
+        let opening = opening?;
+        let mut opened = 0_i64;
+        let mut seen = std::collections::HashSet::new();
+        for deal in &deals.deal {
+            if deal.position_id != r.position
+                || deal.symbol_id != symbol_id
+                || deal.order_id != opening
+                || !matches!(
+                    pb::ProtoOaDealStatus::try_from(deal.deal_status),
+                    Ok(pb::ProtoOaDealStatus::Filled | pb::ProtoOaDealStatus::PartiallyFilled)
+                )
+                || deal.close_position_detail.is_some()
+                || deal.trade_side != pb::ProtoOaTradeSide::Sell as i32
+                || deal.filled_volume <= 0
+                || deal.deal_id <= 0
+                || !seen.insert(deal.deal_id)
+            {
+                return None;
+            }
+            opened = opened.checked_add(deal.filled_volume)?;
+        }
+        if !matched || opened != r.volume {
+            return None;
+        }
+        let mut ticket = self.clone();
+        ticket.0.cancelled_order = Some(order_id);
+        Some(ticket)
+    }
+
     fn residual(&self, fill: FirstFill) -> Option<Self> {
         let mut row = self.0.clone();
         if self.account() != ACCOUNT

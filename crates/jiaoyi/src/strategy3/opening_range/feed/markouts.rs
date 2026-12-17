@@ -12,6 +12,8 @@ struct Signal {
     side: Dir,
     trigger: Quote,
     next: usize,
+    // A quote-only same-side latency sample. Never passed to pricing.
+    entry_proxy: Option<Value>,
     recross: Option<Recross>,
 }
 
@@ -123,6 +125,7 @@ impl<'a> Markouts<'a> {
             side,
             trigger,
             next: 0,
+            entry_proxy: None,
             recross: bounds
                 .filter(|_| {
                     matches!(event.signal, Err("spread_over_quarter_r"))
@@ -162,6 +165,20 @@ impl<'a> Markouts<'a> {
                 now.timestamp_millis(),
                 digits,
             );
+        }
+        if lost.is_none() && pending.entry_proxy.is_none() && q.valid(now.timestamp_millis()) {
+            let (sign, before, after, at) = match pending.side {
+                Dir::Buy => (1., pending.trigger.ask, q.ask, q.ask_ms),
+                Dir::Sell => (-1., pending.trigger.bid, q.bid, q.bid_ms),
+            };
+            let delay = at - pending.trigger.at();
+            if (1000..=orb::MAX_AGE_MS).contains(&delay)
+                && now.timestamp_millis() <= pending.trigger.at() + orb::MAX_AGE_MS
+            {
+                pending.entry_proxy = Some(json!({"delay_ms":delay,
+                    "adverse_bps":sign*10000.*(after-before) as f64/before as f64,
+                    "basis":"same_side_quote_only"}));
+            }
         }
         if pending.take_due(now, Some(q), lost, self.evidence, self.account) {
             self.pending.remove(&id);
@@ -225,6 +242,7 @@ impl Signal {
                 detail: json!({"signal_id":self.id, "trigger_ms":self.trigger.at(),"side":self.side,
                     "horizon_s":horizon_s,"due_ms":due,"delay_ms":q.map(|p| p.at()-due),
                     "status":status,"quote":q.map(snapshot),"shadow_recross":recross,
+                    "entry_latency_proxy":self.entry_proxy.take(),
                     "signed_mid_move_bps":moves.map(|m|m.0),
                     "executable_move_bps":moves.map(|m|m.1)}),
             }

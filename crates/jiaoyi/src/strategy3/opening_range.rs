@@ -133,6 +133,7 @@ impl Trader<'_, '_> {
             broker_outcome = detail["outcome"]["outcome"].as_str(),
             reason,
             slippage = ?detail.get("slippage"),
+            pricing = ?detail.get("pricing"),
             policy = orb::POLICY,
             "opening range decision"
         );
@@ -231,6 +232,7 @@ impl Trader<'_, '_> {
         sym.ask_at = DateTime::from_timestamp_millis(quote.ask_ms);
         let now = DateTime::from_timestamp_millis(quote.at()).expect("valid quote");
         let revision = self.session.connection().entry_revision(self.account_id());
+        let mut priced = None;
         let result = if tokio::time::Instant::now() >= deadline {
             tracing::info!(account=self.account_id(),symbol=%name,stage="actor_queue",quote_age_ms=(Utc::now()+self.event_offset-now).num_milliseconds(),"ORB dispatch deadline elapsed");
             Err("trigger_expired_before_admission".to_owned())
@@ -252,8 +254,8 @@ impl Trader<'_, '_> {
                     setup,
                     now,
                     deadline,
-                    revision,
-                    received.is_some(),
+                    (revision, received.is_some()),
+                    &mut priced,
                 )),
             )
             .await?
@@ -263,7 +265,7 @@ impl Trader<'_, '_> {
                 self.orb_note(
                     &event,
                     "sent",
-                    json!({"setup":setup,"trigger_at":trigger_at,"outcome":outcome,
+                    json!({"setup":setup,"trigger_at":trigger_at,"outcome":outcome,"pricing":priced,
                         "entry_key":orb_entry_key(self.account_id(), id, session.open)}),
                 )
                 .await
@@ -273,7 +275,7 @@ impl Trader<'_, '_> {
                 self.orb_note(
                     &event,
                     &why,
-                    json!({"setup":setup,"trigger_at":trigger_at,"stage":"admission"}),
+                    json!({"setup":setup,"trigger_at":trigger_at,"stage":"admission","pricing":priced}),
                 )
                 .await
             }
@@ -286,8 +288,8 @@ impl Trader<'_, '_> {
         setup: Setup,
         now: DateTime<Utc>,
         deadline: tokio::time::Instant,
-        revision: u64,
-        reader_clock: bool,
+        (revision, reader_clock): (u64, bool),
+        priced: &mut Option<Value>,
     ) -> anyhow::Result<Result<Outcome, String>> {
         let account = self.account_id();
         let id = sym.id;
@@ -322,6 +324,11 @@ impl Trader<'_, '_> {
             Ok(cost) => cost,
             Err(why) => return Ok(Err(why)),
         };
+        // A negative ceiling means even a perfect entry cannot clear the
+        // round-trip cost guard. Keep the same strict C < R comparison.
+        *priced = Some(json!({"cost":cost,"risk_distance":risk_distance,
+            "entry_slippage_ceiling_bps":(risk_distance-spread-commission)*10_000./entry-exit_bps,
+            "entry_bps":entry_bps,"exit_bps":exit_bps}));
         if cost.total >= risk_distance {
             return Ok(Err("cost_ge_r".into()));
         }
@@ -345,7 +352,7 @@ impl Trader<'_, '_> {
             settings_version: Some(rules.version),
         }
         .admission_namespace();
-        let warm = self
+        let mut warm = self
             .orb_prepared
             .as_ref()
             .and_then(|rx| rx.borrow().clone())
@@ -356,6 +363,12 @@ impl Trader<'_, '_> {
             crate::admission::live_s3_exposure(self.pool, self.session, LIVE_MAX_S3_POSITIONS);
         let equity_read = async {
             if let Some((trader, pnl)) = warm.as_ref().and_then(|s| s.flat_account_values()) {
+                return crate::trading::equity_from_broker(trader, pnl);
+            }
+            if let Some(prepared) = warm.as_mut() {
+                let (trader, pnl) = Arc::make_mut(prepared)
+                    .mark_at_crossing(self.session, &namespace, deadline)
+                    .await?;
                 return crate::trading::equity_from_broker(trader, pnl);
             }
             let (trader, pnl) =
@@ -654,7 +667,9 @@ pub(super) async fn warm_account(
             .iter()
             .filter_map(|(&id, (name, _, min))| {
                 let needs_inputs = if matches!(name.as_str(), "BTCUSD" | "ETHUSD") {
-                    crypto && (now.second() >= 54 || now.second() <= 1)
+                    // A cold seven-position book can require three batches. Leave
+                    // a second preparation cycle before the minute boundary.
+                    crypto && (now.second() >= 52 || now.second() <= 1)
                 } else {
                     cash_session(name, now)
                         .is_some_and(|s| now >= s.open + chrono::Duration::minutes(5))
@@ -676,7 +691,7 @@ pub(super) async fn warm_account(
             })
             .collect();
         let previous = out.borrow().clone();
-        if let Ok(snapshot) = prepare_breakout_margin(
+        match prepare_breakout_margin(
             session,
             &ledger,
             rules,
@@ -686,7 +701,14 @@ pub(super) async fn warm_account(
         )
         .await
         {
-            out.send_replace(Some(Arc::new(snapshot)));
+            Ok(snapshot) => {
+                out.send_replace(Some(Arc::new(snapshot)));
+            }
+            Err(_) => tracing::debug!(
+                account = session.account().id(),
+                candidates = candidates.len(),
+                "ORB preparation unavailable, previous snapshot subject to original expiry"
+            ),
         }
     }
 }
