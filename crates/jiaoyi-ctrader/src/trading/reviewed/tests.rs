@@ -97,13 +97,36 @@ fn tp2_requires_a_separate_demo_batch_and_the_exact_prior_fill() {
     t.1 = LIVE_ACCOUNT;
     assert!(t.residual(fill()).is_none());
     t.1 = ACCOUNT;
-    t.0.symbol = "USDJPY".into();
+    t.0.symbol = "SpotCrude".into();
     assert!(t
         .residual(FirstFill {
-            symbol: "USDJPY".into(),
+            symbol: "SpotCrude".into(),
             ..fill()
         })
         .is_none());
+}
+
+#[test]
+fn yen_remainder_uses_its_fill_and_usd_costs_only_on_demo() {
+    let mut t = ticket();
+    t.0.symbol = "USDJPY".into();
+    let receipt = || FirstFill {
+        symbol: "USDJPY".into(),
+        ..fill()
+    };
+    let second = t.residual(receipt()).unwrap();
+    assert!(second.prior_matches(900, 600, 102.));
+    let plan = |fee| second.plan("s1:test", GRID, 103., 99., 1., window(), fee, COST);
+    let part = plan(0.).unwrap();
+    assert_eq!((part.volume, part.total), (300, 300));
+    assert_eq!(
+        NativeTarget::new(&part, 99., None, 1).unwrap().price(),
+        103.
+    );
+    // Three yen of movement per unit is less than 0.03 USD here.
+    assert!(plan(0.02).is_none());
+    t.1 = LIVE_ACCOUNT;
+    assert!(t.residual(receipt()).is_none());
 }
 
 #[test]

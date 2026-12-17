@@ -9,11 +9,9 @@ use tokio::sync::mpsc;
 fn terminal(open: &Opening, target: &OpeningTarget) -> Option<(f64, bool)> {
     let grid = target.limits;
     let stop = open.stop_distance.filter(|d| *d > 0)?;
-    if open.attempted
-        || open.native.is_some()
+    if open.native.is_some()
         || open.symbol_id != Some(target.symbol_id)
         || open.side.as_deref() != Some(target.side.as_str())
-        || open.volume != Some(target.volume)
         || !target
             .open_key
             .starts_with(&format!("s1:{}:{}:", target.account_id, target.symbol_id))
@@ -39,7 +37,10 @@ fn terminal(open: &Opening, target: &OpeningTarget) -> Option<(f64, bool)> {
         Some(raw) => serde_json::from_value::<Plan>(raw.clone()).ok()?,
     };
     if plan.digits != grid.digits
-        || plan.volume != target.volume
+        || open.volume != Some(plan.volume)
+        || plan.volume < grid.min
+        || plan.volume % grid.step != 0
+        || grid.max.is_some_and(|v| plan.volume > v)
         || plan.first_e5 % tick != 0
         || plan.broker_e5 % tick != 0
         || match plan.partial {
@@ -52,6 +53,16 @@ fn terminal(open: &Opening, target: &OpeningTarget) -> Option<(f64, bool)> {
             None => plan.first_e5 != plan.broker_e5,
         }
     {
+        return None;
+    }
+    // A smaller book is only a candidate. Both preparation and the writer
+    // must establish that this exact partial actually settled.
+    let remaining = if open.attempted {
+        plan.volume.checked_sub(plan.partial?)?
+    } else {
+        plan.volume
+    };
+    if remaining != target.volume {
         return None;
     }
     let (_, terminal) = plan.prices(target.side, Some(target.entry))?;
@@ -92,6 +103,22 @@ pub(in crate::trading) async fn confirm(pool: &PgPool, t: &OpeningTarget) -> any
         terminal(open, t) == Some((t.terminal, t.split)),
         "S1 original target or volume changed"
     );
+    if open.attempted {
+        let closed = open.volume.context("missing S1 opening size")? - t.volume;
+        let history =
+            reviewed::close_history(pool, t.account_id, &[t.position_id], &[t.position_id])
+                .await
+                .context("S1 TP1 receipt check unavailable")?;
+        let rows = history
+            .get(&t.position_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        ensure!(
+            reviewed::settled_partial(rows, &t.open_key, t.symbol_id, t.side, closed),
+            "S1 TP1 fill or remainder unverified"
+        );
+        return Ok(());
+    }
     let conflict: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM trading_intents
         WHERE account_id=$1 AND position_id=$2 AND kind='close')",

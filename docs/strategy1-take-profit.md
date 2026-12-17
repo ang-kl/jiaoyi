@@ -80,7 +80,7 @@ An empty successful snapshot differs from a failed read. Check its timestamp.
    the reference. The reviewed batches below retain their special rules.
 2. Recheck account, login, permission, contract, minimum TP distance, volume,
    direction, exact opening identity, executable quote and all linked orders.
-   A stale quote, changed stop, uncertain close, changed volume, crossed target,
+   A stale quote, changed stop, uncertain close, unexplained volume change, crossed target,
    missing evidence or existing TP prevents an automatic amendment.
 3. The shared cTrader writer carries forward the exact current stop and stop
    options. A trailing-stop change also checks linked orders before replacing
@@ -93,6 +93,21 @@ An empty successful snapshot differs from a failed read. Check its timestamp.
    this mechanism. Strategy 3 compares the fill and recorded pullback or
    opening-range distance with the broker TP in `s3_protection`. A missing
    or changed Strategy 3 TP needs separate review.
+
+### Missing terminal after a planned partial exit (18811)
+
+For a split frozen at entry, Jiaoyi can restore TP2 after the planned TP1
+quantity has filled. The position must match the original size less that
+exact quantity. Both the preparation worker and the writer require one
+matching TP1 intent, its filled receipt and matching broker events. They
+check message, opening, account, position, instrument, side, unique deal
+IDs, volume and weighted fill price. A second close, an incomplete fill
+or a conflicting receipt holds the repair.
+
+The original fill and frozen TP2 distance set the price. A new setting,
+the current trailing stop or the TP1 fill cannot change it. A repair
+never repeats TP1. The one-amendment limit per opening still applies,
+including an amendment made before TP1. Existing broker TPs stay in place.
 
 ## What to verify
 
@@ -214,10 +229,20 @@ before the writer runs. A single durable `s1-tp1-recovery:<opening key>`
 limits this to one replacement across restarts, even if that request is
 cancelled. No other position inherits this exception.
 
-## Adaptive TP2 for five reviewed Demo remainders (18803)
+For a cancelled request, check `close_receipt` and `recovery_hold` in
+`s1_protection` and the protection snapshot. A hold identifies a local
+receipt, size, event or order mismatch. A matching local receipt permits
+the separate broker history check. A review failure such as missing
+zero-fill proof appears in `s1_tp1_review`.
+
+## Adaptive TP2 for reviewed Demo remainders (18803, 18811)
 
 This optional software exit covers the previously reviewed AUDUSD, EURUSD,
-GBPUSD, NZDUSD and USDCAD Demo positions. It cannot select another position
+GBPUSD, NZDUSD and USDCAD Demo positions. An optional second sealed file
+adds the exact USDJPY TP1 receipt to the original five. The original file
+still enables only five. Both use `JIAOYI_DEMO_S1_TP2_18803`. The six-row
+file requires matching USDJPY deal evidence as well as the recorded fill.
+The selection cannot transfer to another position
 in those instruments. The remaining positions in the TP1 batch, new openings,
 Live accounts and manual positions keep their existing management.
 
@@ -259,6 +284,15 @@ Jiaoyi missed while offline. A gap can change the execution price.
 | --- | --- | --- |
 | `reviewed_full` | A fresh review that permits the entire current size | The first qualifying TP1 or TP2 price, frozen on attachment |
 | `partial_then_final` | A Demo TP1 review for a legal partial size | A separately specified terminal price strictly beyond TP1 |
+| `partial_then_adaptive_final` | Only the reviewed Demo SpotCrude TP1 partial | One additional review distance beyond TP1, frozen on attachment |
+
+The last option requires a separate selection. It uses the same completed
+M15 ATR(20) and trend as the energy review. Add 2 ATR for strong, 1 ATR
+for mixed or 0.5 ATR for weak in the direction of profit, rounding the
+distance up to whole ticks. The first review after a scheduled break still
+needs a completed trading M5 bar. The software partial retains its size cap.
+An offline service can miss that partial, in which case the broker terminal
+can close the whole open size. No price from a simulation is used.
 
 With a split, Jiaoyi continues to adjust the partial TP1 inside the fixed
 broker TP. A price gap through the broker level suppresses the partial
@@ -282,12 +316,12 @@ the JSON format. Its identifiers and prices are test values.
 ```
 
 - `final_e5` is an absolute price multiplied by 100,000. For example,
-  120000 means 1.20000. Only a split takes this field. An adaptive partial
+  120000 means 1.20000. Only `partial_then_final` takes this field. An adaptive partial
   price can never become a full-size TP through this selection.
 - Every row must match a position, symbol and stage in the account's
   existing sealed batch. An unknown or duplicate row disables the selection.
   Live accepts only full exits. A Demo TP2 still requires the separate
-  18803 batch and a verified TP1 receipt. The cancelled ETHUSD close still
+  sealed TP2 batch and a verified TP1 receipt. The cancelled ETHUSD close still
   requires the complete zero-fill proof. A new trade in the same symbol,
   an owner-managed position or another login cannot inherit a selection.
 - The review needs the broker's minimum TP distance in points or an explicit

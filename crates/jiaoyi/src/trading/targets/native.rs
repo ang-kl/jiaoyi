@@ -9,6 +9,7 @@ use serde::Deserialize;
 pub(super) enum Mode {
     ReviewedFull {},
     PartialThenFinal { final_e5: i64 },
+    PartialThenAdaptiveFinal {},
 }
 
 #[derive(Deserialize)]
@@ -28,6 +29,7 @@ fn parse(raw: &str, matches: impl Fn(&Selection) -> bool) -> Option<HashMap<i64,
             || !matches(&row)
             || !matches!(row.stage.as_str(), "tp1" | "tp2")
             || matches!(row.target, Mode::PartialThenFinal {final_e5} if row.stage != "tp1" || final_e5 <= 0)
+            || matches!(row.target, Mode::PartialThenAdaptiveFinal {} if row.stage != "tp1" || row.symbol != "SpotCrude")
             || selected.insert(row.position, row.target).is_some()
         {
             return None;
@@ -77,13 +79,39 @@ impl Mode {
         part: &gate::S1Partial,
         stop: f64,
         points: Option<u32>,
+        side: Side,
+        distance: f64,
     ) -> Option<NativeTarget> {
         let final_e5 = match self {
             Self::ReviewedFull {} => None,
             Self::PartialThenFinal { final_e5 } => Some(final_e5),
+            Self::PartialThenAdaptiveFinal {} => Some(extended_price(
+                part.first,
+                side,
+                part.limits.digits,
+                distance,
+            )?),
         };
         NativeTarget::new(part, stop, final_e5, points?)
     }
+}
+
+// One additional reviewed trend/ATR distance, rounded away from the partial.
+// The writer still verifies the broker minimum and preserves the exact SL.
+fn extended_price(first: f64, side: Side, digits: i32, distance: f64) -> Option<i64> {
+    if !(0..=5).contains(&digits) || ![first, distance].iter().all(|x| x.is_finite() && *x > 0.) {
+        return None;
+    }
+    let scale = 10_f64.powi(digits);
+    let ticks = (distance * scale).ceil() as i64;
+    let base = (first * scale).round() as i64;
+    let terminal = match side {
+        Side::Buy => base.checked_add(ticks)?,
+        Side::Sell => base.checked_sub(ticks)?,
+    };
+    terminal
+        .checked_mul(10_i64.pow((5 - digits) as u32))
+        .filter(|p| *p > 0)
 }
 
 // An amendment receipt is not a broker readback. Only a matching position
@@ -179,33 +207,7 @@ pub(super) async fn dispatch(
     target: NativeTarget,
     sent_keys: &mut HashMap<String, String>,
 ) -> anyhow::Result<bool> {
-    let account = ctx.session.account().id();
-    let Some(part) = &o.tp1 else { return Ok(false) };
-    let Some(ticket) = desk.ticket(o.position_id) else {
-        return Ok(false);
-    };
-    // Recheck all close intents, not just the last fill. A cancellation is
-    // eligible only via the existing broker-proven zero-fill exception.
-    let id = [o.position_id];
-    let history = reviewed::close_history(
-        ctx.pool,
-        account,
-        &id,
-        if ticket.is_tp2() { &id } else { &[] },
-    )
-    .await?;
-    let rows = history
-        .get(&o.position_id)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let valid = if ticket.is_tp2() {
-        reviewed::verified_first(ticket, o, rows)
-    } else if let Some(order) = part.cancelled_order() {
-        reviewed::cancellation(rows, &o.entry_key, o.volume) == Some(order)
-    } else {
-        rows.is_empty()
-    };
-    if !valid {
+    if !reviewed::current_history(ctx, o, desk).await? {
         d.note(
             Some(sym.name.as_str()),
             "s1_native_tp_refused",
@@ -311,6 +313,26 @@ pub(super) async fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_terminal_requires_the_selected_crude_partial_and_an_extra_move() {
+        let row = json!({"position":77,"symbol":"SpotCrude","stage":"tp1","target":{"mode":"partial_then_adaptive_final"}});
+        let read = |row: Value| parse(&json!([row]).to_string(), |_| true);
+        assert_eq!(
+            read(row.clone()).unwrap()[&77],
+            Mode::PartialThenAdaptiveFinal {}
+        );
+        for (key, value) in [("symbol", "EURUSD"), ("stage", "tp2")] {
+            let mut bad = row.clone();
+            bad[key] = json!(value);
+            assert!(read(bad).is_none());
+        }
+        assert_eq!(extended_price(80., Side::Sell, 3, 0.1451), Some(7_985_400));
+        assert_eq!(extended_price(80., Side::Buy, 3, 0.00001), Some(8_000_100));
+        for gap in [0., -1., f64::NAN, f64::INFINITY, 80.] {
+            assert_eq!(extended_price(80., Side::Sell, 3, gap), None);
+        }
+    }
 
     #[test]
     fn selection_is_explicit_and_rejects_the_entire_batch_on_any_mismatch() {

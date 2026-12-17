@@ -16,6 +16,9 @@ const LIVE_DIGEST: &str = "109ec11016e6101488810a0a347e69d1e0f6de3fd444f33cd9865
 const DIGEST: &str = "56bccde1f379cc13530d6631188cd69855976c1efc1df3efc799f543c90b96e5";
 
 const RESIDUAL_DIGEST: &str = "53da67aaa10f73a35dba4aab2d49fb0a79e593956b962553e359af24ca1948ed";
+// Superset of the original five receipts plus one completed Demo USDJPY TP1.
+// The original five-row selection must keep its exact scope across upgrades.
+const EXTENDED_DIGEST: &str = "ab6728473b9dbbfead9faaa08885fc46cdb362c02617cf1505b85e44756ddb6c";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,15 +62,20 @@ pub fn live_tickets(raw: &str) -> Option<[Ticket; 2]> {
     decode(raw, LIVE_DIGEST, LIVE_ACCOUNT)
 }
 
-/// Intersect the five reviewed TP1 receipts with the original Demo tickets.
+/// Intersect the selected TP1 receipts with the original Demo tickets.
 /// A digest identifies the batch. Reconciliation must also prove the actual
 /// fill in the account ledger before a residual can be armed.
 pub fn second_tickets(raw: &str, originals: &[Ticket]) -> Option<Vec<Ticket>> {
     let raw = raw.trim();
-    if format!("{:x}", Sha256::digest(raw.as_bytes())) != RESIDUAL_DIGEST {
+    let count = match format!("{:x}", Sha256::digest(raw.as_bytes())).as_str() {
+        RESIDUAL_DIGEST => 5,
+        EXTENDED_DIGEST => 6,
+        _ => return None,
+    };
+    let fills: Vec<FirstFill> = serde_json::from_str(raw).ok()?;
+    if fills.len() != count {
         return None;
     }
-    let fills: [FirstFill; 5] = serde_json::from_str(raw).ok()?;
     let mut result = Vec::new();
     for fill in fills {
         let old = originals.iter().find(|t| t.position() == fill.position)?;
@@ -325,7 +333,7 @@ impl Ticket {
             || self.is_tp2()
             || !matches!(
                 self.symbol(),
-                "AUDUSD" | "EURUSD" | "GBPUSD" | "NZDUSD" | "USDCAD"
+                "AUDUSD" | "EURUSD" | "GBPUSD" | "NZDUSD" | "USDCAD" | "USDJPY"
             )
             || row.position != fill.position
             || row.symbol != fill.symbol
