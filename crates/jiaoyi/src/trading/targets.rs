@@ -310,22 +310,27 @@ pub(super) async fn audit(
                 .and_then(|p| p.native.as_ref())
                 .map_or(native::State::Absent, |r| r.inspect(o));
             detail["native_status"] = json!(native.label());
-            let state =
-                if ticket.is_tp2() && !attempted && !reviewed::verified_first(ticket, o, history) {
-                    o.tp1 = None;
-                    o.review = None;
-                    "demo_tp2_tp1_receipt_unverified_or_other_close"
-                } else {
-                    reviewed::attach(
-                        ticket,
-                        o,
-                        sym,
-                        attempted && cancellation.is_none(),
-                        cancellation,
-                        native,
-                        &mut detail,
-                    )
-                };
+            let receipt = (ticket.is_tp2() && !attempted)
+                .then(|| reviewed::verified_first(ticket, o, history));
+            let state = if let Some(Err(reason)) = receipt {
+                detail["recovery_hold"] = json!(reason);
+                o.tp1 = None;
+                o.review = None;
+                "demo_tp2_tp1_receipt_unverified_or_other_close"
+            } else {
+                if let Some(Ok(proof)) = receipt {
+                    detail["close_receipt"] = json!(proof);
+                }
+                reviewed::attach(
+                    ticket,
+                    o,
+                    sym,
+                    attempted && cancellation.is_none(),
+                    cancellation,
+                    native,
+                    &mut detail,
+                )
+            };
             if let Some(desk) = &book.reviews {
                 desk.publish(
                     o,
