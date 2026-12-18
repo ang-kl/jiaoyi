@@ -6,6 +6,8 @@ use gate::reviewed::{self as sealed, Ticket, LIVE_ACCOUNT};
 use jiaoyi_ctrader::messages::ProtoOaTrendbarPeriod::M5;
 use tokio::sync::{mpsc, oneshot};
 
+mod settlement;
+
 const LIVE_VAR: &str = "JIAOYI_LIVE_S1_TP1_18801";
 const RESIDUAL_VAR: &str = "JIAOYI_DEMO_S1_TP2_18803";
 const DEMO_VAR: &str = "JIAOYI_DEMO_S1_TP1_18798";
@@ -185,6 +187,15 @@ pub(super) async fn close_history(
                  AND ev.exact_fill AND ev.executed=c.volume AND ev.order_count<=1
                  AND abs(ev.proceeds/nullif(ev.executed,0)-receipt.fill_price)<1e-8) AS settled,
                 ev.fill_symbol, receipt.side AS receipt_side,
+                receipt.detail->>'client_msg_id'=c.client_msg_id AS receipt_linked,
+                ev.event_check, ev.event_conflict,
+                CASE WHEN c.account_id=$5 AND c.position_id=ANY($3)
+                      AND receipt.symbol='USDJPY' AND ev.execution_count BETWEEN 2 AND 3
+                      AND ev.event_check AND (NOT ev.exact_fill OR ev.order_count>1)
+                     THEN ARRAY(SELECT e.raw FROM trading_events e
+                                WHERE e.account_id=c.account_id AND e.entry_key=c.entry_key
+                                  AND e.kind<>'TP1_VALIDATED_BEFORE_SEND'
+                                ORDER BY e.id LIMIT 3) END AS close_messages,
                 CASE WHEN ev.clean AND ev.cancelled AND ev.order_count=1
                       AND receipt.kind='tp1' AND receipt.outcome='rejected'
                       AND receipt.detail->>'client_msg_id'=c.client_msg_id
@@ -206,6 +217,34 @@ pub(super) async fn close_history(
                    min(e.symbol_id) FILTER (WHERE e.deal_id IS NOT NULL) AS fill_symbol,
                    sum(e.volume) FILTER (WHERE e.deal_id IS NOT NULL) AS executed,
                    sum(e.volume*e.price) FILTER (WHERE e.deal_id IS NOT NULL) AS proceeds,
+                   -- Only re-examine a single complete Demo fill accompanied by
+                   -- a non-executing acknowledgement or a protection update.
+                   count(*) FILTER (WHERE e.kind<>'TP1_VALIDATED_BEFORE_SEND') AS execution_count,
+                   CASE WHEN bool_or(e.client_msg_id IS DISTINCT FROM c.client_msg_id)
+                          THEN 'tp1_event_message_mismatch'
+                        WHEN count(*) FILTER (WHERE e.kind='ORDER_FILLED')<>1
+                          THEN 'tp1_terminal_count'
+                        WHEN bool_or(e.kind NOT IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED',
+                             'ORDER_REPLACED','ORDER_FILLED','ORDER_PARTIAL_FILL'))
+                          THEN 'tp1_unexpected_event'
+                        WHEN bool_or(e.kind='ORDER_PARTIAL_FILL') THEN 'tp1_partial_conflict'
+                        WHEN bool_or(e.kind<>'ORDER_FILLED' AND coalesce(e.volume,0)<>0)
+                          THEN 'tp1_other_volume'
+                   END AS event_conflict,
+                   (count(*) FILTER (WHERE e.kind='ORDER_FILLED')=1 AND
+                    count(DISTINCT e.symbol_id) FILTER (WHERE e.deal_id IS NOT NULL)=1 AND
+                    bool_and((e.client_msg_id=c.client_msg_id AND e.error_code IS NULL
+                      AND (e.position_id IS NULL OR e.position_id=c.position_id)
+                      AND CASE WHEN e.kind='TP1_VALIDATED_BEFORE_SEND'
+                               THEN e.deal_id IS NULL AND coalesce(e.volume,0)=0
+                               WHEN e.kind='ORDER_FILLED' THEN e.payload_type=2126
+                                 AND e.position_id=c.position_id AND e.symbol_id>0
+                                 AND e.deal_id>0 AND e.order_id>0 AND e.volume=c.volume
+                                 AND abs(e.price-receipt.fill_price)<1e-8
+                                 AND e.side=CASE receipt.side WHEN 'buy' THEN 'sell' WHEN 'sell' THEN 'buy' END
+                               ELSE e.payload_type=2126 AND e.kind IN ('ORDER_ACCEPTED','ORDER_REPLACED')
+                                 AND coalesce(e.volume,0)=0 AND (e.deal_id IS NULL OR e.volume=0)
+                          END) IS TRUE)) AS event_check,
                    (count(*) FILTER (WHERE e.kind='ORDER_FILLED')=1
                     AND count(DISTINCT e.symbol_id) FILTER (WHERE e.deal_id IS NOT NULL)=1
                     AND count(e.deal_id)=count(DISTINCT e.deal_id)
@@ -251,6 +290,7 @@ pub(super) async fn close_history(
     .bind(ids)
     .bind(residuals)
     .bind(LABEL)
+    .bind(demo::ACCOUNT)
     .fetch_all(pool)
     .await?;
     let mut result = HashMap::new();
@@ -284,21 +324,49 @@ pub(super) fn settled_partial(
 
 /// A smaller broker position alone cannot prove a completed TP1. The
 /// opening join requires a matching, filled close and non-null quantities.
-pub(super) fn verified_first(ticket: &Ticket, o: &Own, history: &[sqlx::postgres::PgRow]) -> bool {
-    let [row] = history else { return false };
-    row.get::<Option<&str>, _>("open_key") == Some(o.entry_key.as_str())
-        && row.get::<i64, _>("symbol_id") == o.symbol_id
-        && row.get::<&str, _>("side") == o.side.as_str()
-        && row.get::<&str, _>("symbol") == ticket.symbol()
-        && ticket.prior_matches(row.get("opened"), row.get("closed"), row.get("fill_price"))
-        && (ticket.symbol() != "USDJPY"
-            || settled_partial(
-                history,
-                &o.entry_key,
-                o.symbol_id,
-                o.side,
-                row.get("closed"),
-            ))
+pub(super) fn verified_first<'a>(
+    ticket: &Ticket,
+    o: &Own,
+    history: &'a [sqlx::postgres::PgRow],
+) -> Result<&'static str, &'a str> {
+    let [row] = history else {
+        return Err("expected_one_tp1_close");
+    };
+    if row.get::<Option<&str>, _>("open_key") != Some(o.entry_key.as_str()) {
+        return Err("tp1_opening_or_receipt_mismatch");
+    }
+    if row.get::<i64, _>("symbol_id") != o.symbol_id
+        || row.get::<&str, _>("side") != o.side.as_str()
+        || row.get::<&str, _>("symbol") != ticket.symbol()
+    {
+        return Err("tp1_instrument_or_side_mismatch");
+    }
+    let closed = row.get("closed");
+    let price = row.get("fill_price");
+    if !ticket.prior_matches(row.get("opened"), closed, price) {
+        return Err("tp1_sealed_fill_mismatch");
+    }
+    if ticket.symbol() != "USDJPY" {
+        return Ok("tp1_receipt");
+    }
+    if settled_partial(history, &o.entry_key, o.symbol_id, o.side, closed) {
+        return Ok("tp1_executions");
+    }
+    if row.get::<Option<bool>, _>("receipt_linked") != Some(true) {
+        return Err("tp1_message_mismatch");
+    }
+    if row.get::<Option<bool>, _>("event_check") != Some(true) {
+        return Err(row
+            .get::<Option<&str>, _>("event_conflict")
+            .unwrap_or("tp1_event_conflict"));
+    }
+    if row.get::<Option<i64>, _>("fill_symbol") != Some(o.symbol_id) {
+        return Err("tp1_execution_symbol_mismatch");
+    }
+    let messages = row
+        .get::<Option<Vec<Vec<u8>>>, _>("close_messages")
+        .ok_or("tp1_missing_or_excess_events")?;
+    settlement::confirm(o, closed, price, &messages)
 }
 
 /// A durable intent alone is never proof of a fill. Late execution events
@@ -396,7 +464,7 @@ pub(super) async fn current_history(
         .map(Vec::as_slice)
         .unwrap_or_default();
     Ok(if ticket.is_tp2() {
-        verified_first(ticket, o, rows)
+        verified_first(ticket, o, rows).is_ok()
     } else if let Some(order) = part.cancelled_order() {
         cancellation(rows, &o.entry_key, o.volume) == Some(order)
     } else {
