@@ -1454,6 +1454,35 @@ impl AccountSession<'_> {
         .await
     }
 
+    /// A single short, closed M15 window for a reviewed position's ATR.
+    pub async fn review_m15_bars(
+        &self,
+        symbol_id: i64,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<ProtoOaTrendbar>, ClientError> {
+        if end <= start
+            || end - start > chrono::Duration::hours(7)
+            || start.timestamp_millis().rem_euclid(900_000) != 0
+            || end.timestamp_millis().rem_euclid(900_000) != 0
+            || end > Utc::now()
+        {
+            return Err(ClientError::Connect("invalid M15 review window".into()));
+        }
+        let (rows, more) = self
+            .trendbars(
+                symbol_id,
+                ProtoOaTrendbarPeriod::M15,
+                start,
+                end - chrono::Duration::milliseconds(1),
+            )
+            .await?;
+        if more {
+            return Err(ClientError::Connect("truncated M15 review".into()));
+        }
+        Ok(rows)
+    }
+
     /// One D1 trendbar request for `[from, to]`. Returns the bars and `hasMore`.
     /// Waits out a rate-limit refusal (`BLOCKED_PAYLOAD_TYPE` with `retryAfter`)
     /// up to three times.
@@ -1572,6 +1601,13 @@ impl AccountSession<'_> {
             match self.conn.request(&req).await {
                 Ok(res) => {
                     self.check_account(res.ctid_trader_account_id)?;
+                    if period == ProtoOaTrendbarPeriod::M15
+                        && (res.period != req.period || res.symbol_id != Some(symbol_id))
+                    {
+                        return Err(ClientError::Connect(
+                            "M15 review symbol or period mismatch".into(),
+                        ));
+                    }
                     if let Some(s) = res.symbol_id {
                         if s != symbol_id {
                             return Err(ClientError::Broker {

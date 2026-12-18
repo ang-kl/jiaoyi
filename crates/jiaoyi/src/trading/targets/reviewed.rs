@@ -6,6 +6,7 @@ use gate::reviewed::{self as sealed, Ticket, LIVE_ACCOUNT};
 use jiaoyi_ctrader::messages::ProtoOaTrendbarPeriod::M5;
 use tokio::sync::{mpsc, oneshot};
 
+mod native_bars;
 mod settlement;
 
 const LIVE_VAR: &str = "JIAOYI_LIVE_S1_TP1_18801";
@@ -688,7 +689,19 @@ fn session_trend(
             c.push(bar.close.to_f64()?);
         }
     }
-    let a = (*atr(&h, &l, &c, 20).last()?)?;
+    classify(bars, end, side, &h, &l, &c)
+}
+
+fn classify(
+    bars: &[jiaoyi_ctrader::DailyBar],
+    end: DateTime<Utc>,
+    side: Side,
+    h: &[f64],
+    l: &[f64],
+    c: &[f64],
+) -> Option<(Trend, f64)> {
+    let n = bars.len();
+    let a = (*atr(h, l, c, 20).last()?)?;
     if a <= 0.0 {
         return None;
     }
@@ -848,13 +861,20 @@ async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyh
         .map(|b| jiaoyi_ctrader::decode_bar(b, M5))
         .collect::<Result<Vec<_>, _>>()?;
     bars.sort_by_key(|b| b.open_time);
-    let (trend, atr) = session_trend(&bars, job.end, job.side, &slots).with_context(|| {
-        format!(
+    let (trend, atr) = if let Some(t) = session_trend(&bars, job.end, job.side, &slots) {
+        t
+    } else if job.ticket.account() == demo::ACCOUNT
+        && job.ticket.symbol() == "USDJPY"
+        && job.ticket.is_tp2()
+    {
+        native_bars::review(session, job, &bars, &slots).await?
+    } else {
+        anyhow::bail!(
             "incomplete or invalid closed M5 history ({} bars, {} scheduled slots)",
             bars.len(),
             slots.len()
-        )
-    })?;
+        );
+    };
     // Keep the bounded broker history read outside the quote loop. Neither a
     // rejected receipt nor the absence of a working order proves zero fills.
     let recovered = if let Some(order) = job.cancelled_order {
