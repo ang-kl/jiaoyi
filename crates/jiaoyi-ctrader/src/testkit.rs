@@ -47,6 +47,8 @@ pub struct FakeBroker {
     pub trendbar_reply_delays: Arc<Mutex<VecDeque<Duration>>>,
     /// M30 bars per symbol id (Strategy 3), served for M30 requests.
     pub m30_bars: HashMap<i64, Vec<pb::ProtoOaTrendbar>>,
+    /// Independent broker M15 bars for reviewed ATR tests.
+    pub m15_bars: HashMap<i64, Vec<pb::ProtoOaTrendbar>>,
     /// Quotes (bid, ask) sent per symbol id after a spot subscription.
     pub quotes: HashMap<i64, Vec<SidedQuote>>,
     /// At most this many bars per trendbar response (0 = unlimited); more sets hasMore.
@@ -559,8 +561,12 @@ impl FakeBroker {
                             .unwrap()
                             .trendbar_requests
                             .push((req.symbol_id, from, to));
-                        let m30 = req.period == pb::ProtoOaTrendbarPeriod::M30 as i32;
-                        let mut bars: Vec<_> = if m30 { &self.m30_bars } else { &self.bars }
+                        let mut bars: Vec<_> =
+                            match pb::ProtoOaTrendbarPeriod::try_from(req.period) {
+                                Ok(pb::ProtoOaTrendbarPeriod::M30) => &self.m30_bars,
+                                Ok(pb::ProtoOaTrendbarPeriod::M15) => &self.m15_bars,
+                                _ => &self.bars,
+                            }
                             .get(&req.symbol_id)
                             .cloned()
                             .unwrap_or_default()
