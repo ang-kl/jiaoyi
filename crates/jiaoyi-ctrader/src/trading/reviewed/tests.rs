@@ -54,6 +54,48 @@ fn fill() -> FirstFill {
 }
 
 #[test]
+fn completion_needs_both_original_demo_positions_and_a_valid_yen_fill() {
+    let mut yen = ticket();
+    yen.0.symbol = "USDJPY".into();
+    let mut crude = ticket();
+    crude.0.position = 88;
+    crude.0.symbol = "SpotCrude".into();
+    let request = || Completion {
+        usd_jpy_tp2: FirstFill {
+            symbol: "USDJPY".into(),
+            ..fill()
+        },
+        spot_crude_partial_then_adaptive_final: 88,
+    };
+    let base = [yen, crude];
+    let (residual, oil_id) = request().verify(&base).unwrap();
+    assert!(residual.prior_matches(900, 600, 102.));
+    assert_eq!(oil_id, 88);
+    assert!(base.iter().all(|t| !t.is_tp2()));
+    assert!(request().verify(&base[..1]).is_none());
+    assert!(request().verify(&base[1..]).is_none());
+    assert!(request().verify(&[residual, base[1].clone()]).is_none());
+    for i in 0..2 {
+        let mut wrong = base.clone();
+        wrong[i].1 = LIVE_ACCOUNT;
+        assert!(request().verify(&wrong).is_none());
+        let mut wrong = base.clone();
+        wrong[i].0.symbol = "EURUSD".into();
+        assert!(request().verify(&wrong).is_none());
+    }
+    let mut changed = request();
+    changed.usd_jpy_tp2.volume = 900;
+    assert!(changed.verify(&base).is_none());
+    // Publicly constructible JSON does not grant the two selections.
+    let synthetic = r#"{"usd_jpy_tp2":{"position":77,"symbol":"USDJPY","volume":600,"price_e5":10200000},"spot_crude_partial_then_adaptive_final":88}"#;
+    assert!(serde_json::from_str::<Completion>(synthetic)
+        .unwrap()
+        .verify(&base)
+        .is_some());
+    assert!(demo_completion(synthetic, &base).is_none());
+}
+
+#[test]
 fn tp2_requires_a_separate_demo_batch_and_the_exact_prior_fill() {
     let mut t = ticket();
     assert!(second_tickets("[]", &[t.clone()]).is_none());

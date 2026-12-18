@@ -38,7 +38,36 @@ fn parse(raw: &str, matches: impl Fn(&Selection) -> bool) -> Option<HashMap<i64,
     Some(selected)
 }
 
-pub(super) fn configured(env: Environment, account: i64, tickets: &[Ticket]) -> HashMap<i64, Mode> {
+// Accept an additive selection only on top of the original reviewed Demo
+// remainders. A malformed extension must not disable any existing selection.
+fn extend_demo(raw: &str, tickets: &mut [Ticket], selected: &mut HashMap<i64, Mode>) -> Option<()> {
+    let (yen, crude) = gate::reviewed::demo_completion(raw, tickets)?;
+    if selected.len() != 5
+        || tickets.iter().filter(|t| t.is_tp2()).count() != 5
+        || tickets.iter().filter(|t| t.is_tp2()).any(|t| {
+            t.account() != demo::ACCOUNT
+                || selected.get(&t.position()) != Some(&Mode::ReviewedFull {})
+        })
+        || selected.contains_key(&yen.position())
+        || selected.contains_key(&crude)
+    {
+        return None;
+    }
+    let old = tickets
+        .iter_mut()
+        .find(|t| t.position() == yen.position())?;
+    // No mutation until both additions and the base have passed validation.
+    *old = yen;
+    selected.insert(old.position(), Mode::ReviewedFull {});
+    selected.insert(crude, Mode::PartialThenAdaptiveFinal {});
+    Some(())
+}
+
+pub(super) fn configured(
+    env: Environment,
+    account: i64,
+    tickets: &mut [Ticket],
+) -> HashMap<i64, Mode> {
     let key = match env {
         Environment::Live => "JIAOYI_LIVE_S1_NATIVE_TP_18807",
         Environment::Demo => "JIAOYI_DEMO_S1_NATIVE_TP_18807",
@@ -57,7 +86,21 @@ pub(super) fn configured(env: Environment, account: i64, tickets: &[Ticket]) -> 
             })
         })
     });
-    if let Some(selected) = result {
+    if let Some(mut selected) = result {
+        if env == Environment::Demo && account == demo::ACCOUNT {
+            if let Some(extra) = std::env::var_os("JIAOYI_DEMO_S1_TP_EXTENSION_18812") {
+                if extra
+                    .to_str()
+                    .and_then(|s| extend_demo(s, tickets, &mut selected))
+                    .is_none()
+                {
+                    tracing::warn!(
+                        account,
+                        "invalid Demo TP extension, original selections retained"
+                    );
+                }
+            }
+        }
         tracing::info!(
             account,
             configured = selected.len(),
