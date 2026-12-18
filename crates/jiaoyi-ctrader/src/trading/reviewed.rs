@@ -19,6 +19,8 @@ const RESIDUAL_DIGEST: &str = "53da67aaa10f73a35dba4aab2d49fb0a79e593956b962553e
 // Superset of the original five receipts plus one completed Demo USDJPY TP1.
 // The original five-row selection must keep its exact scope across upgrades.
 const EXTENDED_DIGEST: &str = "ab6728473b9dbbfead9faaa08885fc46cdb362c02617cf1505b85e44756ddb6c";
+// Separate opt-in. Keep the existing TP2 and native selections byte-for-byte.
+const COMPLETION_DIGEST: &str = "263ae794bc40c0ba2232783faf8d47ef89548b138d2073c1741a026a631bc31b";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -27,6 +29,38 @@ struct FirstFill {
     symbol: String,
     volume: i64,
     price_e5: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completion {
+    usd_jpy_tp2: FirstFill,
+    spot_crude_partial_then_adaptive_final: i64,
+}
+
+impl Completion {
+    fn verify(self, tickets: &[Ticket]) -> Option<(Ticket, i64)> {
+        let find = |id, symbol| {
+            tickets.iter().find(|t| {
+                t.account() == ACCOUNT && t.position() == id && t.symbol() == symbol && !t.is_tp2()
+            })
+        };
+        let yen = find(self.usd_jpy_tp2.position, "USDJPY")?.residual(self.usd_jpy_tp2)?;
+        let crude = find(self.spot_crude_partial_then_adaptive_final, "SpotCrude")?;
+        Some((yen, crude.position()))
+    }
+}
+
+/// A private pair of additional Demo selections. No configuration price
+/// can replace the receipt, and the writer must still verify actual deals.
+pub fn demo_completion(raw: &str, tickets: &[Ticket]) -> Option<(Ticket, i64)> {
+    let raw = raw.trim();
+    if format!("{:x}", Sha256::digest(raw.as_bytes())) != COMPLETION_DIGEST {
+        return None;
+    }
+    serde_json::from_str::<Completion>(raw)
+        .ok()?
+        .verify(tickets)
 }
 
 #[derive(Clone, Debug, Deserialize)]

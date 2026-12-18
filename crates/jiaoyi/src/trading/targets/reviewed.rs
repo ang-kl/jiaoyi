@@ -120,6 +120,7 @@ pub(in crate::trading) fn desk(
                     }
                 }
             }
+            let native = native::configured(env, account, &mut tickets);
             if env == Environment::Demo {
                 let configured = tickets.iter().filter(|t| t.is_tp2()).count();
                 tracing::info!(
@@ -129,7 +130,7 @@ pub(in crate::trading) fn desk(
                 );
             }
             Some(Desk {
-                native: native::configured(env, account, &tickets),
+                native,
                 account,
                 live: live.clone(),
                 tickets,
@@ -176,7 +177,7 @@ pub(super) async fn close_history(
                 receipt.detail->>'open_entry_key' AS receipt_open,
                 receipt.symbol AS receipt_symbol,
                 ev.filled, ev.has_partial, ev.some_fill, ev.cancelled, ev.refused, ev.rejected,
-                ev.clean, ev.order_count,
+                ev.clean, ev.order_count, ev.close_conflicts,
                 (receipt.kind='tp1' AND receipt.outcome='filled'
                  AND receipt.detail->>'client_msg_id'=c.client_msg_id
                  AND receipt.answered_at IS NOT NULL AND receipt.volume=c.volume
@@ -220,7 +221,19 @@ pub(super) async fn close_history(
                    bool_and(e.client_msg_id IS NOT DISTINCT FROM c.client_msg_id
                      AND (e.position_id IS NULL OR e.position_id=c.position_id)
                      AND e.kind IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED','ORDER_CANCELLED')
-                     AND e.deal_id IS NULL AND coalesce(e.volume,0)=0) AS clean
+                     AND e.deal_id IS NULL AND coalesce(e.volume,0)=0) AS clean,
+                   -- Explain a hold without emitting broker payloads or identifiers.
+                   -- Only the original clean predicate above can release a hold.
+                   concat_ws(',',
+                     CASE WHEN bool_or(e.client_msg_id IS DISTINCT FROM c.client_msg_id)
+                          THEN 'message_mismatch' END,
+                     CASE WHEN bool_or(e.position_id <> c.position_id)
+                          THEN 'position_mismatch' END,
+                     CASE WHEN bool_or(e.kind NOT IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED','ORDER_CANCELLED'))
+                          THEN 'unexpected_event' END,
+                     CASE WHEN bool_or(e.deal_id IS NOT NULL) THEN 'deal_present' END,
+                     CASE WHEN bool_or(coalesce(e.volume,0) <> 0) THEN 'nonzero_volume' END
+                   ) AS close_conflicts
             FROM trading_events e WHERE e.account_id=c.account_id AND e.entry_key=c.entry_key
          ) ev
          LEFT JOIN strategy1_fills f ON c.position_id=ANY($3)
@@ -1111,6 +1124,43 @@ mod tests {
         );
         assert_eq!(cancellation(&rows[&1], "s1:1", 100), None);
         assert_eq!(cancellation(&rows[&5], "s1:5", 100), None);
+    }
+
+    #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
+    async fn cancelled_order_explains_conflicts_without_releasing_the_hold(pool: PgPool) {
+        sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+            SELECT $1,'s1-tp1:s1:'||n,'msg'||n,'close',n,100,0 FROM generate_series(1,6) n")
+            .bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO strategy1_fills(account_id,entry_key,label,prereg_hash,kind,symbol,position_id,side,outcome,sent_at,detail)
+            SELECT $1,'s1-tp1:s1:'||n,'jiaoyi-s1','test','tp1','ETHUSD',n,'sell','rejected',now(),
+                   jsonb_build_object('open_entry_key','s1:'||n,'client_msg_id','msg'||n)
+            FROM generate_series(1,6) n").bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO trading_events(account_id,entry_key,client_msg_id,position_id,order_id,payload_type,kind,deal_id,volume,raw,received_at)
+            SELECT $1,'s1-tp1:s1:'||n,'msg'||n,n,100+n,1,'ORDER_CANCELLED',NULL,NULL,''::bytea,now()
+            FROM generate_series(1,6) n UNION ALL
+            SELECT $1,'s1-tp1:s1:'||n,CASE WHEN n=2 THEN NULL ELSE 'msg'||n END,
+                CASE WHEN n=3 THEN 42 END,100+n,1,
+                CASE WHEN n=4 THEN 'ORDER_REPLACED' ELSE 'ORDER_ACCEPTED' END,
+                CASE WHEN n>=5 THEN 17 END,CASE WHEN n=6 THEN 20 ELSE 0 END,''::bytea,now()
+            FROM generate_series(1,6) n").bind(LIVE_ACCOUNT).execute(&pool).await.unwrap();
+        let rows = close_history(&pool, LIVE_ACCOUNT, &[1, 2, 3, 4, 5, 6], &[])
+            .await
+            .unwrap();
+        for (id, reason) in [
+            (1, ""),
+            (2, "message_mismatch"),
+            (3, "position_mismatch"),
+            (4, "unexpected_event"),
+            (5, "deal_present"),
+            (6, "deal_present,nonzero_volume"),
+        ] {
+            let history = &rows[&id];
+            assert_eq!(history[0].get::<&str, _>("close_conflicts"), reason);
+            assert_eq!(
+                cancellation(history, &format!("s1:{id}"), 100),
+                (id == 1).then_some(101)
+            );
+        }
     }
 
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]

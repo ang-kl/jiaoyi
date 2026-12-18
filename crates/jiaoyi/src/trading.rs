@@ -1774,7 +1774,7 @@ async fn reconcile(
             "symbol":syms.get(&p.trade_data.symbol_id).map(|s|&s.name),
             "tp":p.take_profit,"sl_present":p.stop_loss.is_some_and(|v|v.is_finite() && v>0.),
             "status":status});
-            for key in ["close_receipt", "recovery_hold"] {
+            for key in ["close_receipt", "recovery_hold", "close_conflicts"] {
                 if let Some(value) = detail.and_then(|d| d[key].as_str()) {
                     snapshot[key] = json!(value);
                 }

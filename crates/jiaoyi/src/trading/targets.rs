@@ -294,6 +294,12 @@ pub(super) async fn audit(
                     Ok(order) => Some(order),
                     Err(reason) => {
                         detail["recovery_hold"] = json!(reason);
+                        if let [row] = history {
+                            let conflicts = row.get::<&str, _>("close_conflicts");
+                            if !conflicts.is_empty() {
+                                detail["close_conflicts"] = json!(conflicts);
+                            }
+                        }
                         None
                     }
                 }
@@ -404,13 +410,17 @@ pub(super) async fn audit(
             .as_str()
             .map(|reason| format!(" recovery_hold={reason}"))
             .unwrap_or_default();
+        let conflicts = detail["close_conflicts"]
+            .as_str()
+            .map(|flags| format!(" close_conflicts={flags}"))
+            .unwrap_or_default();
         let observed = o
             .broker_tp
             .map_or_else(|| "none".to_owned(), |tp| tp.to_string());
         reports.push(Audit {
             symbol: sym.map(|s| s.name.clone()),
             reason: format!(
-                "position {} SL={sl} TP={state}{native}{receipt}{hold} broker_tp={observed}",
+                "position {} SL={sl} TP={state}{native}{receipt}{hold}{conflicts} broker_tp={observed}",
                 o.position_id
             ),
             detail,

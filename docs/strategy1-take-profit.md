@@ -235,6 +235,13 @@ receipt, size, event or order mismatch. A matching local receipt permits
 the separate broker history check. A review failure such as missing
 zero-fill proof appears in `s1_tp1_review`.
 
+When `recovery_hold` is `conflicting_close_events`, the optional
+`close_conflicts` field lists the failed checks. It distinguishes a message
+or position mismatch, an unexpected event, a deal reference and nonzero
+volume. A deal reference can be present even when the event shows zero
+volume. Neither field establishes execution. Reconcile the order and deals
+with cTrader before considering another exit.
+
 ## Adaptive TP2 for reviewed Demo remainders (18803, 18811)
 
 This optional software exit covers the previously reviewed AUDUSD, EURUSD,
@@ -315,6 +322,30 @@ the JSON format. Its identifiers and prices are test values.
 ]
 ```
 
+### Add the two reviewed Demo targets (18812)
+
+The optional `JIAOYI_DEMO_S1_TP_EXTENSION_18812` keeps the original
+private files unchanged. It requires the original eight Demo tickets,
+the five verified TP1 receipts and the five matching full-remainder
+selections. Its private JSON contains the additional USDJPY receipt
+(`usd_jpy_tp2`) and the exact SpotCrude position
+(`spot_crude_partial_then_adaptive_final`). Only the approved digest
+is accepted. Never copy the file or its contents into Git.
+
+Both additions are validated together at startup. Each position still
+needs its own valid book, ownership, contract, cost and price checks.
+USDJPY requires the actual TP1 deals and exact remaining size. SpotCrude
+keeps its partial TP1 and uses the farther final price on cTrader. Live
+never reads the extension. An absent, malformed or conflicting extension
+leaves the base selections intact.
+
+On this configuration expect six Demo TP2 tickets and seven native
+selections. Check actual prices and stops in `cTrader protection snapshot`.
+Removing the extension at the next restart cannot undo a broker TP or
+an executed close.
+
+### Broker checks
+
 - `final_e5` is an absolute price multiplied by 100,000. For example,
   120000 means 1.20000. Only `partial_then_final` takes this field. An adaptive partial
   price can never become a full-size TP through this selection.
@@ -379,6 +410,7 @@ scripted cTrader server with synthetic quotes and accounts.
 
 ```sh
 cargo test --locked -p jiaoyi --test trading s1_targets
+cargo test --locked -p jiaoyi --test trading targets::automatic_
 cargo test --locked -p jiaoyi --lib trading::targets
 cargo test --locked -p jiaoyi-ctrader --lib s1_partial
 cargo test --locked -p jiaoyi-ctrader --lib trading::reviewed
