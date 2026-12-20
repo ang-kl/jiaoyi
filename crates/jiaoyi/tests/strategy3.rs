@@ -1186,6 +1186,22 @@ async fn trail_requires_known_positive_original_r(pool: PgPool) {
 /// symbol's TP1. The fake still answers quotes and trading requests.
 #[sqlx::test(migrator = "store::MIGRATOR")]
 async fn slow_session_bars_do_not_starve_another_positions_tp1(pool: PgPool) {
+    assert_exit_during_history(pool, 500, false).await;
+}
+
+/// The only TP1 quote arrives before the scoped order and deal reads can
+/// complete (they are spaced by at least 250 ms). No second tick is sent.
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn recovered_position_rechecks_fresh_tp1_during_slow_session_bars(pool: PgPool) {
+    assert_exit_during_history(pool, 50, false).await;
+}
+
+#[sqlx::test(migrator = "store::MIGRATOR")]
+async fn recovered_position_ignores_reversed_tp1_during_slow_session_bars(pool: PgPool) {
+    assert_exit_during_history(pool, 50, true).await;
+}
+
+async fn assert_exit_during_history(pool: PgPool, quote_ms: u64, reversed: bool) {
     const OTHER: i64 = BTC + 1;
     loaded(&pool).await;
     let mut f = fake((60_455.0, 60_462.0));
@@ -1256,11 +1272,18 @@ async fn slow_session_bars_do_not_starve_another_positions_tp1(pool: PgPool) {
             (Some(e5(60_455.0) as u64), Some(e5(60_460.0) as u64)),
         ),
         (
-            500,
+            quote_ms,
             BTC,
             (Some(e5(61_384.21) as u64), Some(e5(61_389.0) as u64)),
         ),
     ];
+    if reversed {
+        f.quote_sequence.push((
+            100,
+            BTC,
+            (Some(e5(60_455.0) as u64), Some(e5(60_460.0) as u64)),
+        ));
+    }
     let (conn, log) = f.spawn();
     let session = loader::authorise(&pool, &conn, &broker(), &permitted())
         .await
@@ -1283,6 +1306,13 @@ async fn slow_session_bars_do_not_starve_another_positions_tp1(pool: PgPool) {
         l.orders.is_empty(),
         "no new entry before its setup is ready"
     );
+    if reversed {
+        assert!(
+            l.closes.is_empty(),
+            "a past crossing must not trigger a late TP1"
+        );
+        return;
+    }
     assert_eq!(
         l.closes.len(),
         1,

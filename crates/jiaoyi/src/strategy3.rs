@@ -1880,6 +1880,56 @@ impl<'a, 'c> Trader<'a, 'c> {
         Some(proof)
     }
 
+    /// A quote may arrive while the broker's scoped order/deal reads are
+    /// proving ownership. The history pump leaves that symbol alone until
+    /// recovery completes. Recheck the reader's *latest* executable quote
+    /// once, even if the market has gone quiet since then.
+    async fn reconcile_recovered(&mut self) -> anyhow::Result<()> {
+        let awaiting: Vec<_> = self
+            .authority_recovery
+            .as_ref()
+            .into_iter()
+            .flat_map(|queue| queue.tracked())
+            .filter(|id| !self.own.contains_key(id))
+            .collect();
+        self.reconcile(Utc::now()).await?;
+        let symbols: HashSet<_> = awaiting
+            .iter()
+            .filter_map(|id| self.own.get(id).map(|p| p.symbol_id))
+            .collect();
+        for id in symbols {
+            let Some(q) = self
+                .session
+                .connection()
+                .quote_snapshot(self.account_id(), id)
+            else {
+                continue;
+            };
+            let Some(((bid, bt), (ask, at))) = q.bid.zip(q.ask) else {
+                continue;
+            };
+            let (bt, at) = (bt + self.event_offset, at + self.event_offset);
+            let Some(sym) = self.syms.get_mut(&id) else {
+                continue;
+            };
+            if sym.bid_at.is_some_and(|old| old > bt) || sym.ask_at.is_some_and(|old| old > at) {
+                continue;
+            }
+            // Keep both original timestamps. Neither cursor may later replay
+            // an earlier crossing, including one that has already reversed.
+            sym.bid = Some(bid);
+            sym.ask = Some(ask);
+            sym.bid_at = Some(bt);
+            sym.ask_at = Some(at);
+            self.protected_through.insert(id, bt.max(at));
+            let now = Utc::now() + self.event_offset;
+            if let Some((bid, ask)) = fresh_s3_quote(sym, now) {
+                self.exits_for_symbol(id, Some(bid), Some(ask), now).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Await non-execution data while the same mutable trader continues
     /// registered exits. This is one writer, never a concurrent controller.
     async fn protect_while_reading<F: std::future::Future>(
@@ -1914,7 +1964,7 @@ impl<'a, 'c> Trader<'a, 'c> {
         loop {
             tokio::select! {
                 _ = stop.wait() => anyhow::bail!("shutdown during historical preparation"),
-                _ = recovered.notified() => self.reconcile(Utc::now()).await?,
+                _ = recovered.notified() => self.reconcile_recovered().await?,
                 event = opening_range::next_event(&mut self.orb_events), if service_orb => {
                     Box::pin(self.handle_orb_event(event?)).await?;
                 },
@@ -1928,6 +1978,9 @@ impl<'a, 'c> Trader<'a, 'c> {
                         // preserving their first eligible quote and order.
                         if self.own.values().any(|p| p.symbol_id==id) {
                             let at=q.received_at+self.event_offset;
+                            if self.protected_through.get(&id).is_some_and(|last| at <= *last) {
+                                continue;
+                            }
                             if let Some(sym)=self.syms.get_mut(&id) {
                                 if let Some(b)=q.event.bid {sym.bid=Some(b as f64/100_000.0);sym.bid_at=Some(at);}
                                 if let Some(a)=q.event.ask {sym.ask=Some(a as f64/100_000.0);sym.ask_at=Some(at);}
@@ -5214,7 +5267,7 @@ pub async fn run_session_with_policy(
                     if changed.is_err(){anyhow::bail!("entry preparation channel closed");}
                     t.fast_cache=fast_rx.borrow_and_update().clone();
                 },
-                _ = recovered.notified() => t.reconcile(Utc::now()).await?,
+                _ = recovered.notified() => t.reconcile_recovered().await?,
                 changed=prepared_rx.changed()=>{
                     if changed.is_err() {return Ok(())}
                     let ready=prepared_rx.borrow_and_update().clone();
