@@ -143,20 +143,26 @@ pub(in crate::trading) fn desk(
     (desk, rx)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Cancellation {
+    order: i64,
+    rejected_deal: Option<i64>,
+}
+
 pub(in crate::trading) struct Job {
     id: i64,
     ticket: Ticket,
     side: Side,
     grid: VolumeLimits,
     end: DateTime<Utc>,
-    cancelled_order: Option<i64>,
+    cancelled_order: Option<Cancellation>,
     reply: oneshot::Sender<anyhow::Result<Review>>,
 }
 
 #[derive(Debug)]
 pub(in crate::trading) struct Watch {
     ticket: Ticket,
-    cancelled_order: Option<i64>,
+    cancelled_order: Option<Cancellation>,
     requested: Option<DateTime<Utc>>,
     pending: Option<oneshot::Receiver<anyhow::Result<Review>>>,
     prepared: Option<Review>,
@@ -197,7 +203,11 @@ pub(super) async fn close_history(
                                 WHERE e.account_id=c.account_id AND e.entry_key=c.entry_key
                                   AND e.kind<>'TP1_VALIDATED_BEFORE_SEND'
                                 ORDER BY e.id LIMIT 3) END AS close_messages,
-                CASE WHEN ev.clean AND ev.cancelled AND ev.order_count=1
+                ev.cancel_deal,
+                CASE WHEN ev.cancel_deal IS NOT NULL THEN (SELECT e.raw FROM trading_events e
+                    WHERE e.account_id=c.account_id AND e.entry_key=c.entry_key AND e.deal_id=ev.cancel_deal LIMIT 1)
+                END AS cancel_raw,
+                CASE WHEN (ev.clean OR ev.cancel_deal IS NOT NULL) AND ev.cancelled AND ev.order_count=1
                       AND receipt.kind='tp1' AND receipt.outcome='rejected'
                       AND receipt.detail->>'client_msg_id'=c.client_msg_id
                       AND receipt.volume IS NULL AND receipt.fill_price IS NULL
@@ -262,8 +272,20 @@ pub(super) async fn close_history(
                      AND (e.position_id IS NULL OR e.position_id=c.position_id)
                      AND e.kind IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED','ORDER_CANCELLED')
                      AND e.deal_id IS NULL AND coalesce(e.volume,0)=0) AS clean,
+                   -- A reference only permits an independent history lookup.
+                   -- Require a unique non-executing reference on the actual
+                   -- cancellation. Never accept an unknown volume as zero.
+                   CASE WHEN count(e.deal_id)=1 AND count(*) FILTER (WHERE e.kind='ORDER_CANCELLED')=1
+                         AND bool_and((e.client_msg_id=c.client_msg_id AND
+                            (e.position_id IS NULL OR e.position_id=c.position_id)
+                            AND coalesce(e.volume,0)=0
+                            AND CASE WHEN e.deal_id IS NULL THEN e.kind IN ('TP1_VALIDATED_BEFORE_SEND','ORDER_ACCEPTED')
+                               ELSE e.kind='ORDER_CANCELLED' AND e.payload_type=2126
+                                  AND e.position_id=c.position_id AND e.order_id>0 AND e.deal_id>0
+                                  AND e.volume=0 AND e.symbol_id=10027 AND e.side='buy'
+                                  END) IS TRUE)
+                        THEN max(e.deal_id) END AS cancel_deal,
                    -- Explain a hold without emitting broker payloads or identifiers.
-                   -- Only the original clean predicate above can release a hold.
                    concat_ws(',',
                      CASE WHEN bool_or(e.client_msg_id IS DISTINCT FROM c.client_msg_id)
                           THEN 'message_mismatch' END,
@@ -400,12 +422,11 @@ pub(super) fn close_state(row: &sqlx::postgres::PgRow) -> &'static str {
     }
 }
 
-pub(super) fn cancellation(
-    history: &[sqlx::postgres::PgRow],
-    open: &str,
-    volume: i64,
-) -> Option<i64> {
-    cancellation_check(history, open, volume).ok()
+#[cfg(test)]
+fn cancellation(history: &[sqlx::postgres::PgRow], open: &str, volume: i64) -> Option<i64> {
+    cancellation_check(history, open, volume)
+        .ok()
+        .map(|c| c.order)
 }
 
 // A matching local receipt only permits the separate broker history check.
@@ -414,7 +435,7 @@ pub(super) fn cancellation_check(
     history: &[sqlx::postgres::PgRow],
     open: &str,
     volume: i64,
-) -> Result<i64, &'static str> {
+) -> Result<Cancellation, &'static str> {
     let [r] = history else {
         return Err("expected_one_close");
     };
@@ -427,15 +448,74 @@ pub(super) fn cancellation_check(
     if r.get::<Option<i64>, _>("requested") != Some(volume) {
         return Err("close_size_changed");
     }
-    if close_state(r) != "cancelled" || r.get::<Option<bool>, _>("clean") != Some(true) {
+    let rejected_deal: Option<i64> = r.get("cancel_deal");
+    if close_state(r) != "cancelled"
+        || (r.get::<Option<bool>, _>("clean") != Some(true)
+            && (rejected_deal.is_none() || r.get::<&str, _>("close_conflicts") != "deal_present"))
+    {
         return Err("conflicting_close_events");
     }
     if r.get::<i64, _>("order_count") != 1 {
         return Err("expected_one_broker_order");
     }
-    r.get::<Option<i64>, _>("cancel_id")
+    let order = r
+        .get::<Option<i64>, _>("cancel_id")
         .filter(|id| *id > 0)
-        .ok_or("uncorrelated_cancellation")
+        .ok_or("uncorrelated_cancellation")?;
+    if let Some(deal) = rejected_deal {
+        use jiaoyi_ctrader::messages as pb;
+        use prost::Message;
+        // trading_events.price can be the position VWAP. Inspect the deal
+        // itself before consulting the separate broker history.
+        let valid = r
+            .get::<Option<&[u8]>, _>("cancel_raw")
+            .and_then(|b| pb::ProtoOaExecutionEvent::decode(b).ok())
+            .is_some_and(|e| {
+                e.ctid_trader_account_id == LIVE_ACCOUNT
+                    && e.execution_type == pb::ProtoOaExecutionType::OrderCancelled as i32
+                    && e.position.is_none_or(|p| {
+                        p.position_id == r.get::<i64, _>("position_id")
+                            && p.trade_data.symbol_id == 10027
+                            && p.trade_data.trade_side == 2
+                            && p.trade_data.volume == volume
+                    })
+                    && e.order.is_some_and(|o| {
+                        o.order_type == pb::ProtoOaOrderType::Market as i32
+                            && o.order_id == order
+                            && o.closing_order == Some(true)
+                            && o.position_id == Some(r.get("position_id"))
+                            && o.trade_data.volume == volume
+                            && o.trade_data.symbol_id == 10027
+                            && o.trade_data.trade_side == 1
+                            && o.order_status == pb::ProtoOaOrderStatus::OrderStatusCancelled as i32
+                            && o.executed_volume.unwrap_or(0) == 0
+                            && o.is_stop_out != Some(true)
+                    })
+                    && e.deal.is_some_and(|d| {
+                        d.order_id == order
+                            && d.deal_id == deal
+                            && d.position_id == r.get::<i64, _>("position_id")
+                            && d.symbol_id == 10027
+                            && d.trade_side == 1
+                            && d.volume == volume
+                            && d.filled_volume == 0
+                            && d.close_position_detail.is_none()
+                            && matches!(
+                                pb::ProtoOaDealStatus::try_from(d.deal_status),
+                                Ok(pb::ProtoOaDealStatus::Rejected
+                                    | pb::ProtoOaDealStatus::InternallyRejected)
+                            )
+                            && d.execution_price.is_none_or(|p| p == 0.)
+                    })
+            });
+        if !valid {
+            return Err("unverified_cancelled_deal");
+        }
+    }
+    Ok(Cancellation {
+        order,
+        rejected_deal,
+    })
 }
 
 // Use the same receipt check for a reviewed terminal and a software exit.
@@ -467,7 +547,10 @@ pub(super) async fn current_history(
     Ok(if ticket.is_tp2() {
         verified_first(ticket, o, rows).is_ok()
     } else if let Some(order) = part.cancelled_order() {
-        cancellation(rows, &o.entry_key, o.volume) == Some(order)
+        cancellation_check(rows, &o.entry_key, o.volume).is_ok_and(|candidate| {
+            candidate.order == order
+                && o.review.as_ref().and_then(|w| w.cancelled_order) == Some(candidate)
+        })
     } else {
         rows.is_empty()
     })
@@ -478,7 +561,7 @@ pub(super) fn attach(
     o: &mut Own,
     sym: Option<&Sym>,
     attempted: bool,
-    cancelled_order: Option<i64>,
+    cancelled_order: Option<Cancellation>,
     native: native::State,
     detail: &mut Value,
 ) -> &'static str {
@@ -884,9 +967,16 @@ async fn prepare(pool: &PgPool, session: &AccountSession<'_>, job: &Job) -> anyh
         )
         .await??;
         Some(
-            job.ticket
-                .after_zero_fill_cancel(order, job.id, &orders, &deals)
-                .context("TP1 cancellation lacks broker zero-fill proof")?,
+            match order.rejected_deal {
+                None => job
+                    .ticket
+                    .after_zero_fill_cancel(order.order, job.id, &orders, &deals),
+                Some(deal) => {
+                    job.ticket
+                        .after_rejected_deal(order.order, deal, job.id, &orders, &deals)
+                }
+            }
+            .context("TP1 cancellation lacks broker zero-fill proof")?,
         )
     } else {
         None
@@ -1151,6 +1241,74 @@ mod tests {
     use super::*;
     use jiaoyi_ctrader::DailyBar;
     use Trend::{Mixed, Strong, Weak};
+
+    #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
+    async fn rejected_deal_reference_requires_the_original_matching_payload(pool: PgPool) {
+        use jiaoyi_ctrader::messages as pb;
+        use prost::Message;
+        for n in 1..=4i64 {
+            let raw = pb::ProtoOaExecutionEvent {
+                ctid_trader_account_id: LIVE_ACCOUNT,
+                execution_type: pb::ProtoOaExecutionType::OrderCancelled as i32,
+                order: Some(pb::ProtoOaOrder {
+                    order_id: 81,
+                    position_id: Some(n),
+                    closing_order: Some(true),
+                    order_type: pb::ProtoOaOrderType::Market as i32,
+                    order_status: pb::ProtoOaOrderStatus::OrderStatusCancelled as i32,
+                    executed_volume: Some(0),
+                    trade_data: pb::ProtoOaTradeData {
+                        symbol_id: 10027,
+                        trade_side: 1,
+                        volume: 900,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                deal: Some(pb::ProtoOaDeal {
+                    deal_id: 18,
+                    order_id: 81,
+                    position_id: n,
+                    symbol_id: 10027,
+                    trade_side: 1,
+                    volume: 900,
+                    filled_volume: if n == 2 { 1 } else { 0 },
+                    deal_status: if n == 3 {
+                        pb::ProtoOaDealStatus::Filled as i32
+                    } else {
+                        pb::ProtoOaDealStatus::Rejected as i32
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .encode_to_vec();
+            sqlx::query("INSERT INTO trading_intents(account_id,entry_key,client_msg_id,kind,position_id,volume,max_risk)
+                VALUES ($1,'s1-tp1:s1:'||$2::bigint,'msg'||$2::bigint,'close',$2,900,0)").bind(LIVE_ACCOUNT).bind(n).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO strategy1_fills(account_id,entry_key,label,prereg_hash,kind,symbol,position_id,side,outcome,sent_at,detail)
+                VALUES ($1,'s1-tp1:s1:'||$2::bigint,'jiaoyi-s1','test','tp1','ETHUSD',$2,'sell','rejected',now(),
+                    jsonb_build_object('open_entry_key','s1:'||$2::bigint,'client_msg_id','msg'||$2::bigint))").bind(LIVE_ACCOUNT).bind(n).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO trading_events(account_id,entry_key,client_msg_id,position_id,order_id,payload_type,kind,deal_id,volume,symbol_id,side,price,raw,received_at)
+                VALUES ($1,'s1-tp1:s1:'||$2::bigint,'msg'||$2::bigint,$2,81,2126,'ORDER_CANCELLED',18,0,10027,'buy',100.,$3,now())")
+                .bind(LIVE_ACCOUNT).bind(n).bind(if n==4 {vec![]}else{raw}).execute(&pool).await.unwrap();
+        }
+        let rows = close_history(&pool, LIVE_ACCOUNT, &[1, 2, 3, 4], &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            cancellation_check(&rows[&1], "s1:1", 900),
+            Ok(Cancellation {
+                order: 81,
+                rejected_deal: Some(18)
+            })
+        );
+        for n in 2..=4 {
+            assert_eq!(
+                cancellation_check(&rows[&n], &format!("s1:{n}"), 900),
+                Err("unverified_cancelled_deal")
+            );
+        }
+    }
 
     #[sqlx::test(migrator = "jiaoyi_store::MIGRATOR")]
     async fn late_deals_and_second_intent_end_cancellation_eligibility(pool: PgPool) {

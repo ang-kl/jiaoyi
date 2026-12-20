@@ -518,6 +518,39 @@ fn only_one_verified_zero_fill_cancellation_allows_a_fresh_live_eth_review() {
         }],
         ..Default::default()
     };
+    let mut cancelled = orders.clone();
+    cancelled.order[0].order_type = pb::ProtoOaOrderType::Market as i32;
+    let mut rejected = deals.clone();
+    rejected.deal.push(pb::ProtoOaDeal {
+        order_id: 81,
+        deal_id: 18,
+        position_id: 77,
+        symbol_id: 10027,
+        trade_side: 1,
+        volume: 900,
+        filled_volume: 0,
+        deal_status: pb::ProtoOaDealStatus::Rejected as i32,
+        ..Default::default()
+    });
+    let proof = |data: &pb::ProtoOaDealListByPositionIdRes| {
+        t.after_rejected_deal(81, 18, 10027, &cancelled, data)
+    };
+    assert!(proof(&rejected).is_some());
+    assert!(proof(&deals).is_none());
+    for change in 0..8 {
+        let mut bad = rejected.clone();
+        match change {
+            0 => bad.deal[1].filled_volume = 1,
+            1 => bad.deal[1].order_id = 99,
+            2 => bad.deal[1].deal_status = 2,
+            3 => bad.deal[1].close_position_detail = Some(Default::default()),
+            4 => bad.deal.push(bad.deal[1]),
+            5 => bad.has_more = true,
+            6 => bad.deal[1].execution_price = Some(98.),
+            _ => bad.deal[1].trade_side = 2,
+        }
+        assert!(proof(&bad).is_none());
+    }
     let replacement = t
         .after_zero_fill_cancel(81, 10027, &orders, &deals)
         .unwrap();
@@ -588,7 +621,7 @@ fn only_one_verified_zero_fill_cancellation_allows_a_fresh_live_eth_review() {
 }
 
 #[derive(Default)]
-struct Log(Mutex<Vec<String>>, i64);
+struct Log(Mutex<Vec<String>>, i64, String);
 
 impl Ledger for Log {
     fn admission_namespace(&self) -> String {
@@ -603,11 +636,16 @@ impl Ledger for Log {
     async fn management_authority(&self, id: i64, pos: i64) -> Result<ManagementAuthority, String> {
         assert!(self.owns_position(id, pos).await?);
         Ok(ManagementAuthority {
-            entry_key: "s1:test".into(),
+            entry_key: self.2.clone(),
             symbol_id: 22,
             side: Side::Buy,
             remaining_volume: self.1,
         })
+    }
+    async fn confirm_opening_target(&self, t: &OpeningTarget) -> Result<(), String> {
+        assert_eq!(t.open_key, self.2);
+        assert_eq!(t.volume, self.1);
+        Ok(())
     }
     async fn record_intent(&self, i: &Intent) -> Result<IntentWrite, String> {
         let mut keys = self.0.lock().unwrap();
@@ -642,7 +680,18 @@ async fn native_full_uses_reviewed_remainder_without_a_market_close() {
     writer_case(true, true).await;
 }
 
+#[tokio::test]
+async fn s3_terminal_preserves_stop_options_and_has_one_attempt() {
+    for prefix in ["s3", "s3:orb1"] {
+        writer_for(true, true, Some(format!("{prefix}:{ACCOUNT}:22:100"))).await;
+    }
+}
+
 async fn writer_case(second: bool, native: bool) {
+    writer_for(second, native, None).await;
+}
+
+async fn writer_for(second: bool, native: bool, s3_key: Option<String>) {
     let current = if second { 300 } else { 900 };
     let position = pb::ProtoOaPosition {
         position_id: 77,
@@ -657,7 +706,14 @@ async fn writer_case(second: bool, native: bool) {
             symbol_id: 22,
             volume: current,
             trade_side: 1,
-            label: Some("jiaoyi-s1".into()),
+            label: Some(
+                if s3_key.is_some() {
+                    "jiaoyi-s3"
+                } else {
+                    "jiaoyi-s1"
+                }
+                .into(),
+            ),
             ..Default::default()
         },
         ..Default::default()
@@ -692,7 +748,11 @@ async fn writer_case(second: bool, native: bool) {
     let mut spots = conn.spot_events();
     s.subscribe_spots(&[22]).await.unwrap();
     spots.recv().await.unwrap();
-    let ledger = Log(Mutex::new(Vec::new()), current);
+    let ledger = Log(
+        Mutex::new(Vec::new()),
+        current,
+        s3_key.clone().unwrap_or_else(|| "s1:test".into()),
+    );
     let ticket = if second {
         ticket().residual(fill()).unwrap()
     } else {
@@ -718,6 +778,29 @@ async fn writer_case(second: bool, native: bool) {
         expires: tokio::time::Instant::now() + MAX_QUOTE_AGE,
     };
     let native_guard = || {
+        if let Some(open_key) = &s3_key {
+            let target = NativeTarget::restore(
+                OpeningTarget {
+                    account_id: ACCOUNT,
+                    symbol_id: 22,
+                    position_id: 77,
+                    open_key: open_key.clone(),
+                    side: Side::Buy,
+                    volume: current,
+                    entry: 100.,
+                    stop: 99.,
+                    limits: GRID,
+                    terminal: 104.,
+                    split: false,
+                },
+                10,
+            )
+            .unwrap();
+            return EntryGuard {
+                signal: Signal::S1Native(target),
+                ..guard()
+            };
+        }
         let plan = ticket
             .plan("s1:test", GRID, 104., 99., fraction, window(), 0., COST)
             .unwrap();
@@ -754,6 +837,11 @@ async fn writer_case(second: bool, native: bool) {
             ..position.clone()
         },
     ] {
+        // A carry-only change affects reviewed net costs, while a frozen
+        // broker terminal is independent of accrued swap.
+        if s3_key.is_some() && changed.swap != position.swap {
+            continue;
+        }
         positions.lock().unwrap()[0] = changed;
         assert!(send(guard()).await.is_err());
         if native {
@@ -870,7 +958,11 @@ async fn writer_case(second: bool, native: bool) {
         positions.lock().unwrap()[0] = position.clone();
         assert!(attach(native_guard()).await.is_err());
         assert_eq!(log.lock().unwrap().amends.len(), 1);
-        assert_eq!(*ledger.0.lock().unwrap(), ["s1-native-tp:s1:test"]);
+        let expected = s3_key.as_ref().map_or_else(
+            || "s1-native-tp:s1:test".into(),
+            |key| format!("s3-native-tp:{key}"),
+        );
+        assert_eq!(*ledger.0.lock().unwrap(), [expected]);
         positions.lock().unwrap()[0] = p;
         if !second {
             let mut g = guard();

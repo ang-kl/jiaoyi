@@ -307,6 +307,126 @@ pub(crate) fn attach_tp1(report: &mut Value, live: &crate::trading::LivenessMap)
     }
 }
 
+/// Owner-only. A matching id is insufficient after a partial fill, broker
+/// amendment or restart. Do not publish stale intent prices as active targets.
+pub(crate) fn attach_protection(
+    report: &mut Value,
+    s1: &crate::trading::LivenessMap,
+    s3: &crate::trading::LivenessMap,
+) {
+    attach_tp1(report, s1);
+    let now = chrono::Utc::now();
+    for account in report["accounts"].as_array_mut().into_iter().flatten() {
+        let Some(id) = account["account_id"]
+            .as_i64()
+            .filter(|_| current_book(account))
+        else {
+            continue;
+        };
+        for o in account["objects"].as_array_mut().into_iter().flatten() {
+            if o["kind"] != "position" {
+                continue;
+            }
+            let Some(pid) = o["id"].as_i64() else {
+                continue;
+            };
+            let Some(key) = o["strategy"]["entry_key"].as_str() else {
+                continue;
+            };
+            let live = if key.starts_with("s1:") {
+                s1
+            } else if key.starts_with("s3:") {
+                s3
+            } else {
+                continue;
+            };
+            let guard = live.lock().unwrap();
+            let Some(r) = guard.get(&id).and_then(|l| l.protection.get(&pid)) else {
+                continue;
+            };
+            let Some(at) = r["observed_at"]
+                .as_str()
+                .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            else {
+                continue;
+            };
+            if !(0..60_000).contains(&now.signed_duration_since(at).num_milliseconds())
+                || r["open_entry_key"] != key
+                || r["broker_tp"] != o["take_profit"]
+                || ["symbol_id", "side", "entry", "volume", "stop_loss"]
+                    .iter()
+                    .any(|k| r[*k] != o[*k])
+            {
+                continue;
+            }
+            o["protection"] = serde_json::json!({"observed_at":at,"target_status":r["target_status"],"stop_loss":r["stop_loss"],
+                "broker_tp":r["broker_tp"],"expected_broker_tp":r["expected_broker_tp"],
+                "tp1":r["tp1"],"tp2":r["tp2"],"remaining_volume":r["volume"],"alerts":r["alerts"],
+                "tp1_attempted":r["tp1_attempted"],"recovery_hold":r["recovery_hold"],"close_receipt":r["close_receipt"],
+                "repair":r["repair"],"adaptive_comparison":r["adaptive_comparison"]});
+            if r["target_status"].as_str().is_some_and(|s| {
+                s.ends_with("_armed") && (s.starts_with("live_") || s.starts_with("demo_"))
+            }) {
+                // Expiring reviewed levels belong only to the adaptive panel.
+                o["protection"]["tp1"] = Value::Null;
+                o["protection"]["tp2"] = Value::Null;
+            }
+        }
+    }
+}
+
+fn protection_html(object: &Value) -> String {
+    let r = &object["protection"];
+    let mut html = tp1_html(object);
+    if object["kind"] != "position" {
+        return html;
+    }
+    if r.is_null() {
+        if object["strategy"]["entry_key"].is_string() {
+            html.push_str("<small>Protection review unverified</small>")
+        }
+        return html;
+    }
+    if let Some(fields) = r["alerts"].as_array().filter(|a| !a.is_empty()) {
+        let fields = fields.iter().map(text).collect::<Vec<_>>().join(" / ");
+        html.push_str(&format!(
+            r#"<div role="alert"><strong>Review {fields} in cTrader</strong></div>"#
+        ));
+    }
+    html.push_str(&format!(
+        "<div>Protection check · {}<br><small>{}</small></div>",
+        text(&r["target_status"]),
+        text(&r["observed_at"])
+    ));
+    for (name, label) in [
+        ("tp1", "Planned TP1"),
+        ("tp2", "Planned TP2"),
+        ("repair", "Repair"),
+        ("recovery_hold", "Hold"),
+        ("close_receipt", "Close receipt"),
+    ] {
+        if !r[name].is_null() {
+            html.push_str(&format!("<div>{label} · {}</div>", text(&r[name])))
+        }
+    }
+    if let Some(applied) = r["adaptive_comparison"]["applied"].as_bool() {
+        let mode = if applied {
+            "Applied at entry"
+        } else {
+            "Comparison only"
+        };
+        html.push_str(&format!(
+            "<small>Adaptive split · {mode} · {} / {}</small>",
+            text(&r["adaptive_comparison"]["tp1"]),
+            text(&r["adaptive_comparison"]["tp2"])
+        ));
+    }
+    if r["tp1_attempted"] == true {
+        html.push_str("<small>TP1 attempted · check fill receipt</small>")
+    }
+    html
+}
+
 fn review_until(plan: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
     chrono::DateTime::parse_from_rfc3339(plan["until"].as_str()?)
         .ok()
@@ -397,8 +517,8 @@ pub fn home_card(report: &Value, health: &Value, owner: bool) -> String {
     for account in ordered {
         let complete = current_book(account);
         let environment = environment(account);
-        out.push_str(&format!(r#"<article class="account-card position-account"><h3>Account {} <span class="pill">{environment}</span></h3><p class="note">{} · {} open positions · Book {} · Assessed {}</p>"#,
-            text(&account["account_id"]), if complete { "Verified snapshot" } else { "Last observed / source unverified" },
+        out.push_str(&format!(r#"<article class="account-card position-account"><h3>Account {} <span class="pill">{environment}</span></h3><p class="note" id="book-{}">{} · {} open positions · Book {} · Assessed {}</p>"#,
+            text(&account["account_id"]), text(&account["account_id"]), if complete { "Verified snapshot" } else { "Last observed / source unverified" },
             text(&account["position_count"]), text(&account["book_at"]), text(&account["assessed_at"])));
         if owner {
             let objects: Vec<&Value> = account["objects"]
@@ -467,7 +587,7 @@ fn position_card(account: &Value, object: &Value) -> String {
         text(&object["take_profit"]),
         text(&object["bid"]),
         text(&object["ask"]),
-        tp1_html(object),
+        protection_html(object),
         text(&object["quote_at"]),
         text(&account["book_at"]),
         text(&account["assessed_at"]),
@@ -500,7 +620,7 @@ fn position_row(account: &Value, object: &Value) -> String {
         "<tr{attributes}><td>{}<br><small>{} · {}<br>{ownership}<br>As of {} · <span data-update-status>Snapshot</span></small></td><td>{}<br>{} units<br><small>{} lots</small></td><td>{}<br><small>Bid / ask: {} / {}<br>Quote: {}</small></td><td>SL: {}<br>Broker TP: {}{}</td><td><details class=position-checks><summary>{count} checks</summary>{}</details></td></tr>",
         text(&object["symbol"]), text(&object["kind"]), text(&object["id"]), text(&account["assessed_at"]),
         text(&object["side"]), units, text(&object["lots"]), text(&object["entry"]), text(&object["bid"]), text(&object["ask"]), text(&object["quote_at"]), text(&object["stop_loss"]),
-        text(&object["take_profit"]), tp1_html(object), checks(&object["checks"]))
+        text(&object["take_profit"]), protection_html(object), checks(&object["checks"]))
 }
 
 /// Cheap authenticated browser projection: no pending-entry payloads, account
@@ -523,7 +643,7 @@ pub fn live_positions(report: &Value) -> Value {
             if valid {
                 row["html"] = Value::String(position_row(account, object));
                 row["card_html"] = Value::String(position_card(account, object));
-                for key in ["adaptive_tp1", "adaptive_tp2"] {
+                for key in ["adaptive_tp1", "adaptive_tp2", "protection"] {
                     if let Some(plan) = object.get(key) {
                         row[key] = plan.clone();
                     }
@@ -531,7 +651,7 @@ pub fn live_positions(report: &Value) -> Value {
             }
             row
         }).collect();
-        serde_json::json!({"account_id":account["account_id"], "assessed_at":account["assessed_at"],
+        serde_json::json!({"account_id":account["account_id"], "assessed_at":account["assessed_at"],"book_at":account["book_at"],
             "evidence_complete":complete, "position_ids":ids, "positions":updates})
     }).collect();
     serde_json::json!({"accounts":accounts})
@@ -548,8 +668,8 @@ pub fn page(report: &Value) -> String {
         for object in account["objects"].as_array().into_iter().flatten() {
             rows.push_str(&position_row(account, object));
         }
-        if rows.is_empty() {
-            rows.push_str("<tr><td colspan=5>No objects in this snapshot. Use Recheck for a fresh inventory.</td></tr>");
+        if account["position_count"] == 0 || rows.is_empty() {
+            rows.push_str("<tr data-empty-position><td colspan=5>No open positions shown in this snapshot. Checking while active.</td></tr>");
         }
         sections.push_str(&format!(
             "<section><h2>Account {}</h2><p>Summary snapshot: {} · Broker book: {} · Evidence complete: {} · Revision: {}</p><p>Positions: {} · Pending entries: {} · Protective orders: {} · Breaches: {} · Blocked new-entry checks: {} · Unknown checks: {}</p><div class=checks>{}</div><div class=checks>{}</div><div class=scroll><table><thead><tr><th>Instrument / object</th><th>Side / quantity</th><th>Entry / trigger</th><th>SL / TP</th><th>Checks and reasons</th></tr></thead><tbody id=\"positions-{}\">{}</tbody></table></div></section>",
@@ -560,7 +680,7 @@ pub fn page(report: &Value) -> String {
             checks(&account["account_checks"]), incidents(&account["incidents"]), text(&account["account_id"]), rows));
     }
     format!(
-        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>Jiaoyi — trade assessments</title><style>body{{font:15px system-ui,sans-serif;max-width:1400px;margin:2rem auto;padding:0 1rem;color:#17252f;background:#f7fafb}}section{{background:white;border:1px solid #ccd7dc;border-radius:8px;padding:1rem;margin:1rem 0}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;padding:.65rem;border-bottom:1px solid #dde5e8;vertical-align:top}}small{{color:#53636d}}.scroll{{overflow:auto}}.checks{{padding:.5rem 0}}a{{color:#075985}}</style><h1>All-trades assessment</h1><p>№SETUP-ASSESSMENT · {generated} · plan №18,092</p><h2>§1 — Goal and evidence</h2><p>Goal: risk:reward 1:1.38 and ≥73% net wins over the latest 20 qualified closed positions, separately per strategy/account. <b>Financial progress is not measured by these setup checks.</b></p><p id=live-update-status role=status>Updates paused until this page is visible and focused.</p><p>Only existing open-position rows in known open markets receive live updates, every five seconds while this page is active. Pending entries, closed-market rows and account summaries retain their displayed snapshot times. <a href=\"/owner/assessments\">Recheck all snapshots</a> after a market opens or when evidence is unavailable. Background trade assessment and protection continue independently of this page. A passed check does not predict profit; this page cannot place or change orders.</p><noscript><p>JavaScript is disabled; use Recheck for current snapshots.</p></noscript><h2>§2 — Current account assessments</h2>{sections}<p><a href=\"/owner/setup-assessments\">Full assessment data</a> · <a href=\"/operations\">Performance and goal evidence</a></p><script type=module src=\"/owner/assessments.mjs\"></script></html>"
+        "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width, initial-scale=1\"><title>Jiaoyi — trade assessments</title><style>body{{font:15px system-ui,sans-serif;max-width:1400px;margin:2rem auto;padding:0 1rem;color:#17252f;background:#f7fafb}}section{{background:white;border:1px solid #ccd7dc;border-radius:8px;padding:1rem;margin:1rem 0}}table{{width:100%;border-collapse:collapse}}th,td{{text-align:left;padding:.65rem;border-bottom:1px solid #dde5e8;vertical-align:top}}small{{color:#53636d}}.scroll{{overflow:auto}}.checks{{padding:.5rem 0}}a{{color:#075985}}</style><h1>All-trades assessment</h1><p>№SETUP-ASSESSMENT · {generated} · plan №18,092</p><h2>§1 — Goal and evidence</h2><p>Goal: risk:reward 1:1.38 and ≥73% net wins over the latest 20 qualified closed positions, separately per strategy/account. <b>Financial progress is not measured by these setup checks.</b></p><p id=live-update-status role=status>Updates paused until this page is visible and focused.</p><p>While active, this page checks open markets every five seconds and looks for new positions every 30 seconds when empty. Pending entries, closed-market rows and account summaries retain their displayed snapshot times. <a href=\"/owner/assessments\">Recheck all snapshots</a> after a market opens or when evidence is unavailable. Background trade assessment and protection continue independently of this page. A passed check does not predict profit; this page cannot place or change orders.</p><noscript><p>JavaScript is disabled; use Recheck for current snapshots.</p></noscript><h2>§2 — Current account assessments</h2>{sections}<p><a href=\"/owner/setup-assessments\">Full assessment data</a> · <a href=\"/operations\">Performance and goal evidence</a></p><script type=module src=\"/owner/assessments.mjs\"></script></html>"
     )
 }
 
@@ -568,6 +688,59 @@ pub fn page(report: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn protection_only_joins_the_exact_current_private_book() {
+        let s1 = crate::trading::LivenessMap::default();
+        let s3 = crate::trading::LivenessMap::default();
+        let now = chrono::Utc::now();
+        let o = json!({"id":1,"kind":"position","side":"buy","entry":42.,"volume":500,"symbol_id":9,
+             "stop_loss":41.,"take_profit":null,"strategy":{"entry_key":"s3:orb1:7:9:1"}});
+        let book = json!({"accounts":[{"account_id":7,"assessed_at":now,"book_at":now,
+             "evidence_complete":true,"objects":[o]}]});
+        let plan = json!({"position_id":1,"symbol_id":9,"side":"buy","entry":42.,"volume":500,
+            "open_entry_key":"s3:orb1:7:9:1","stop_loss":41.,"broker_tp":null,"target_required":true,"tp1":43.,
+            "target_status":"broker_target_missing","repair":"<script>"});
+        let publish = |at| {
+            crate::trading::protection::publish(
+                &s3,
+                7,
+                jiaoyi_core::allowlist::Environment::Demo,
+                "S3",
+                at,
+                std::iter::once(plan.clone()),
+            )
+        };
+        publish(now);
+        let mut good = book.clone();
+        attach_protection(&mut good, &s1, &s3);
+        let row = &good["accounts"][0]["objects"][0];
+        assert_eq!(row["protection"]["alerts"], json!(["TP"]));
+        assert_eq!(row["protection"]["remaining_volume"], 500);
+        assert!(protection_html(row).contains("Review TP in cTrader"));
+        assert!(!protection_html(row).contains("<script>"));
+        assert!(!serde_json::to_string(&s3.lock().unwrap()[&7])
+            .unwrap()
+            .contains("broker_target_missing"));
+        for key in [
+            "entry",
+            "volume",
+            "symbol_id",
+            "stop_loss",
+            "take_profit",
+            "strategy",
+            "side",
+        ] {
+            let mut bad = book.clone();
+            bad["accounts"][0]["objects"][0][key] = json!(99);
+            attach_protection(&mut bad, &s1, &s3);
+            assert!(bad["accounts"][0]["objects"][0]["protection"].is_null());
+        }
+        publish(now - chrono::Duration::seconds(61));
+        let mut stale = book;
+        attach_protection(&mut stale, &s1, &s3);
+        assert!(stale["accounts"][0]["objects"][0]["protection"].is_null());
+    }
 
     #[test]
     fn owner_tp1_is_scoped_current_and_separate_from_broker_protection() {

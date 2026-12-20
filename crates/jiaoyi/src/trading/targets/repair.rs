@@ -133,13 +133,13 @@ pub(in crate::trading) async fn confirm(pool: &PgPool, t: &OpeningTarget) -> any
 }
 
 type Prepared = (OpeningTarget, anyhow::Result<NativeTarget>);
-pub(in crate::trading) struct Queue {
+pub(crate) struct Queue {
     send: mpsc::Sender<(String, OpeningTarget)>,
-    pub(in crate::trading) ready: mpsc::Receiver<Prepared>,
+    pub(crate) ready: mpsc::Receiver<Prepared>,
     next: HashMap<i64, tokio::time::Instant>,
 }
 
-pub(in crate::trading) fn queue<'a>(
+pub(crate) fn queue<'a>(
     pool: &'a PgPool,
     session: &'a AccountSession<'_>,
 ) -> (Queue, impl std::future::Future<Output = ()> + 'a) {
@@ -150,7 +150,7 @@ pub(in crate::trading) fn queue<'a>(
             let prepared =
                 tokio::time::timeout(Duration::from_secs(10), prepare(pool, session, &symbol, &t))
                     .await
-                    .context("S1 TP contract check timed out")
+                    .context("TP contract check timed out")
                     .and_then(|r| r);
             if answers.send((t, prepared)).await.is_err() {
                 break;
@@ -176,17 +176,27 @@ impl Queue {
         syms: &HashMap<i64, Sym>,
         book: &Book,
     ) {
-        self.next.retain(|id, _| book.repairs.contains_key(id));
+        self.poll_targets(ctx.session, &book.repairs, |id| {
+            syms.get(&id).map(|s| s.name.clone())
+        });
+    }
+
+    pub(crate) fn poll_targets(
+        &mut self,
+        session: &AccountSession<'_>,
+        targets: &HashMap<i64, OpeningTarget>,
+        name: impl Fn(i64) -> Option<String>,
+    ) {
+        self.next.retain(|id, _| targets.contains_key(id));
         let now = tokio::time::Instant::now();
-        for (id, t) in &book.repairs {
+        for (id, t) in targets {
             if self.next.get(id).is_some_and(|n| now < *n) {
                 continue;
             }
-            let Some(sym) = syms.get(&t.symbol_id) else {
+            let Some(sym) = name(t.symbol_id) else {
                 continue;
             };
-            let quote = ctx
-                .session
+            let quote = session
                 .connection()
                 .broker_dated_quote_snapshot(t.account_id, t.symbol_id);
             if !quote
@@ -200,7 +210,7 @@ impl Queue {
             {
                 continue;
             }
-            if self.send.try_send((sym.name.clone(), t.clone())).is_err() {
+            if self.send.try_send((sym, t.clone())).is_err() {
                 break;
             }
             self.next.insert(*id, now + Duration::from_secs(30));
@@ -215,7 +225,11 @@ async fn prepare(
     t: &OpeningTarget,
 ) -> anyhow::Result<NativeTarget> {
     ensure!(session.account().id() == t.account_id, "TP account changed");
-    confirm(pool, t).await?;
+    if t.open_key.starts_with("s3:") {
+        crate::strategy3::protection::confirm(pool, t).await?;
+    } else {
+        confirm(pool, t).await?;
+    }
     reviewed::verify(pool, session)
         .await
         .context("account authority unverified")?;

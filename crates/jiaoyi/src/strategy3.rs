@@ -12,6 +12,7 @@ mod fast_observations;
 pub(crate) mod opening_range;
 pub use opening_range::prepare_breakout_margin;
 pub mod preopen;
+pub(crate) mod protection;
 mod session_end;
 #[cfg(test)]
 mod shadow_broker_tests;
@@ -948,6 +949,14 @@ pub struct S3Ledger<'a> {
 }
 
 impl Ledger for S3Ledger<'_> {
+    async fn confirm_opening_target(
+        &self,
+        t: &gate::reviewed::OpeningTarget,
+    ) -> Result<(), String> {
+        protection::confirm(self.inner.pool, t)
+            .await
+            .map_err(|e| e.to_string())
+    }
     fn admission_namespace(&self) -> String {
         self.inner.admission_namespace()
     }
@@ -1448,6 +1457,7 @@ pub struct Trader<'a, 'c> {
     protected_through: HashMap<i64, DateTime<Utc>>,
     authority_recovery: Option<crate::trading::AuthorityRecovery>,
     authority_started: bool,
+    repairs: HashMap<i64, gate::reviewed::OpeningTarget>,
     authority_pending_count: usize,
     /// The loops' liveness, shared with `/health` (each reconcile run beats
     /// it). A trader driven on its own keeps its own map.
@@ -1826,6 +1836,7 @@ impl<'a, 'c> Trader<'a, 'c> {
             protected_through: HashMap::new(),
             authority_recovery: None,
             authority_started: false,
+            repairs: HashMap::new(),
             authority_pending_count: 0,
             live: Default::default(),
         };
@@ -2128,6 +2139,8 @@ impl<'a, 'c> Trader<'a, 'c> {
                 .filter(|u| u.entry_key.starts_with("s3:"))
                 .collect();
         let mut seen = Vec::new();
+        self.repairs.clear();
+        let mut protection_rows = Vec::new();
         let mut authority_pending = Vec::new();
         self.program_positions = 0;
         for p in &res.position {
@@ -2215,6 +2228,17 @@ impl<'a, 'c> Trader<'a, 'c> {
                 sym.and_then(|s| s.limits).map(|l| l.digits),
                 p.take_profit,
             );
+            let repair = plan.and_then(|p| p.repair.as_ref()).map(|r| {
+                protection::readback(
+                    r,
+                    p.position_id,
+                    authority.side,
+                    p.stop_loss,
+                    p.take_profit,
+                    expected,
+                )
+            });
+            let status = repair.unwrap_or(status);
             self.d
                 .note(
                     sym.map(|s| s.name.as_str()),
@@ -2327,6 +2351,48 @@ impl<'a, 'c> Trader<'a, 'c> {
                 e.entry = p.price;
             }
             e.tp1_sent |= tp1_sent;
+            if let Some(t) = protection::candidate(
+                account_id,
+                self.env,
+                e,
+                sym.and_then(|s| s.limits),
+                expected,
+                now,
+            )
+            .filter(|t| {
+                repair.is_none()
+                    && t.open_key == authority.entry_key
+                    && p.price == Some(t.entry)
+                    && end_attempts == 0
+            }) {
+                self.repairs.insert(p.position_id, t);
+            }
+            let first = if e.partial {
+                p.price
+                    .zip(e.tp1_distance)
+                    .zip(sym.and_then(|s| s.limits))
+                    .map(|((entry, d), l)| {
+                        let scale = 10f64.powi(l.digits);
+                        ((entry + if e.side == Side::Buy { d } else { -d }) * scale).round() / scale
+                    })
+            } else {
+                expected
+            };
+            protection_rows.push(json!({"position_id":e.position_id,"symbol_id":e.symbol_id,
+               "open_entry_key":authority.entry_key,"volume":e.volume,"side":e.side,"entry":p.price,
+               "stop_loss":e.stop,"broker_tp":e.take_profit,"expected_broker_tp":expected,
+               "tp1":first,"tp2":if e.partial {expected}else{None},"target_status":status,"target_required":true,
+               "tp1_attempted":e.tp1_sent, "repair":if repair.is_some() || e.take_profit.is_some(){repair}else if self.repairs.contains_key(&e.position_id){Some("awaiting_fresh_quote_and_checks")}else{Some("review_required")}}));
+        }
+        if book_revision == self.session.connection().entry_revision(account_id) {
+            crate::trading::protection::publish(
+                &self.live,
+                account_id,
+                self.env,
+                "S3",
+                now,
+                protection_rows.into_iter(),
+            );
         }
         self.authority_pending_count = authority_pending.len();
         self.own.retain(|id, _| seen.contains(id));
@@ -5087,7 +5153,13 @@ pub async fn run_session_with_policy(
         period,
     );
     breakout_report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(r0.reconcile_secs));
+    let interval = if crate::trading::targets::designated(account_id, env) {
+        r0.reconcile_secs.min(30)
+    } else {
+        r0.reconcile_secs
+    };
+    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(interval));
+    reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     reconcile_tick.tick().await;
     let mut clock = tokio::time::interval(Duration::from_secs(1));
     let mut exits = tokio::time::interval(crate::fast_monitor::INTERVAL);
@@ -5125,9 +5197,15 @@ pub async fn run_session_with_policy(
     tokio::pin!(fx_preparation);
     initializing.complete();
     // Allocate the long-lived quote and admission state machine once per account.
+    let (mut repairs, worker) = crate::trading::targets::repair::queue(pool, session);
+    tokio::pin!(worker);
     let mut management = Box::pin(async {
         loop {
+            repairs.poll_targets(session, &t.repairs, |id| {
+                t.syms.get(&id).map(|s| s.name.clone())
+            });
             tokio::select! {
+                Some((candidate,result))=repairs.ready.recv()=>t.restore_target(candidate,result).await?,
                 Some(cost)=cost_rx.recv(), if enabled => t.apply_costs(cost),
                 event=opening_range::next_event(&mut t.orb_events), if enabled => {
                     t.handle_orb_event(event?).await?;
@@ -5222,6 +5300,7 @@ pub async fn run_session_with_policy(
     // database or an execution receipt. Only the actor owns trading state.
     tokio::select! {
         result=&mut management=>result,
+        _=&mut worker=>anyhow::bail!("TP preparation stopped"),
         result=&mut orb_reader, if enabled => result,
         _=&mut evidence_writer, if enabled => Ok(()),
         result=&mut orb_warm, if enabled => result,

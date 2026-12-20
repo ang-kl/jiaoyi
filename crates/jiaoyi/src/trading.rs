@@ -37,7 +37,8 @@
 mod demo;
 pub(crate) use demo::refresh as reconcile_demo_book;
 mod pending_metal;
-mod targets;
+pub(crate) mod protection;
+pub(crate) mod targets;
 pub(crate) use pending_metal::accounted_pending_order;
 
 use std::collections::{HashMap, HashSet};
@@ -91,6 +92,8 @@ pub struct Liveness {
     /// Session-local owner dashboard data, never exposed in public health.
     #[serde(skip)]
     pub(crate) adaptive_tp1: HashMap<i64, Value>,
+    #[serde(skip)]
+    pub(crate) protection: HashMap<i64, Value>,
     pub started_at: Option<DateTime<Utc>>,
     pub last_reconcile_run_at: Option<DateTime<Utc>>,
     pub last_quote_at: Option<DateTime<Utc>>,
@@ -689,7 +692,7 @@ impl Ledger for TimedLedger<'_> {
             .await
     }
 
-    async fn confirm_s1_target(
+    async fn confirm_opening_target(
         &self,
         target: &gate::reviewed::OpeningTarget,
     ) -> Result<(), String> {
@@ -1256,6 +1259,8 @@ struct Pending {
 /// Strategy 1's book on one session.
 #[derive(Default)]
 struct Book {
+    protection_live: Option<LivenessMap>,
+    adaptive_split: bool,
     reviews: Option<targets::reviewed::Desk>,
     auto_targets: bool,
     repairs: HashMap<i64, gate::reviewed::OpeningTarget>,
@@ -1751,6 +1756,18 @@ async fn reconcile(
         released.push(u.entry_key);
     }
     let protection = targets::audit(ctx, book, syms).await?;
+    if let Some(live) = &book.protection_live {
+        if revision == session.connection().entry_revision(account_id) {
+            protection::publish(
+                live,
+                account_id,
+                ctx.env,
+                "S1",
+                book_requested_at,
+                protection.iter().map(|a| a.detail.clone()),
+            );
+        }
+    }
     // Decisions are deduplicated. Emit a fresh, complete inventory separately so
     // a vanished position, replacement ID or protection change is observable even
     // if the count stayed constant. Other strategies and manual rows are read only.
@@ -2030,6 +2047,14 @@ pub async fn run_session_with_policy(
     tokio::pin!(recovery_worker);
     let (reviews, jobs) = targets::reviewed::desk(env, account_id, deposit.as_deref(), live);
     let mut book = Book {
+        protection_live: Some(live.clone()),
+        adaptive_split: targets::adaptive_account(
+            account_id,
+            env,
+            std::env::var("JIAOYI_S1_ADAPTIVE_SPLIT_ACCOUNTS")
+                .ok()
+                .as_deref(),
+        ),
         reviews,
         auto_targets: targets::designated(account_id, env),
         grace: grace_of(&r0),
@@ -2693,8 +2718,22 @@ async fn on_quote(
             return Ok(());
         }
     };
+    // Calculate a comparison for each eligible new split. Only an explicitly
+    // selected account can send it. Keep the actual choice with the intent.
+    let adaptive = plan
+        .filter(|_| book.auto_targets)
+        .and_then(|p| targets::adaptive_split(p, l, side, sym.bid.zip(sym.ask)));
+    let configured = plan;
+    let plan = adaptive.filter(|_| book.adaptive_split).or(configured);
     let mut ledger = TimedLedger::new(pool, Some(r.version));
-    ledger.plan = plan.map(|p| json!(p));
+    ledger.plan = plan.map(|p| {
+        let mut row=json!(p);
+        if let Some(candidate)=adaptive {
+            row["adaptive_split"]=json!({"policy":"s1_daily_ema_atr_v1","applied":book.adaptive_split,
+                 "configured":configured,"candidate":candidate,"bar_date":l.last_completed});
+        }
+        row
+    });
     let cmd = Command::Open {
         symbol_id: sym.id,
         side,
@@ -2751,7 +2790,7 @@ async fn on_quote(
             sent_detail["relative_stop"] = json!(rel);
             if let Some(plan) = plan {
                 sent_detail["relative_take_profit"] = json!(plan.broker_e5);
-                sent_detail["s1_take_profit"] = json!(plan);
+                sent_detail["s1_take_profit"] = json!(ledger.plan);
             }
             sent_detail["sizing"] = json!(sized.mode);
             d.note(

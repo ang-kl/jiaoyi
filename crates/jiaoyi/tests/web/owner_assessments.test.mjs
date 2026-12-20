@@ -343,3 +343,38 @@ test('expired-window retries are bounded and a closed or unknown reply stops imm
     } finally {h.stop();}
   }
 });
+
+test('an initially empty account discovers a backed position without reloading and pauses on blur', async () => {
+  const timer = clock();
+  let reads = 0;
+  let focused = true;
+  const until = new Date(Date.now() + 120000).toISOString();
+  const label = {closest: () => null};
+  const rows = [];
+  const card = {tagName:'ARTICLE', dataset:{positionKey:'9:34',marketOpenUntil:until},
+    classList:{add(){},remove(){},contains:()=>false}, querySelector:()=>null};
+  const container = {dataset:{positionLayout:'cards'},querySelector:key=>key==='[data-position-key]' ? rows[0] : {remove(){}},
+    append:row=>rows.push(row)};
+  const doc = {
+    visibilityState:'visible',hasFocus:()=>focused,addEventListener(){},querySelectorAll:()=>rows,
+    getElementById:id=>id==='live-update-status'?label:id==='positions-9'?container:null,
+    createElement:()=>({content:{firstElementChild:card}})
+  };
+  const win={setTimeout:timer.set,clearTimeout:timer.clear,addEventListener(){},fetch:async()=>{
+    const hasPosition=++reads>1;
+    return {ok:true,json:async()=>({accounts:[{account_id:9,evidence_complete:true,
+      position_ids:hasPosition?[34]:[],positions:hasPosition?[{id:34,card_html:'<article></article>',
+        live_update:{eligible:true,market_open_until:until,valid_until:until}}]:[]}]})};
+  }};
+  const updater=startOwnerPage(doc,win);
+  await flush();
+  await timer.advance(29999);
+  assert.equal(reads,1);
+  await timer.advance(1);
+  assert.deepEqual(rows,[card]);
+  focused=false;
+  updater.sync();
+  await timer.advance(60000);
+  assert.equal(reads,2);
+  assert.equal(timer.count(),0);
+});

@@ -1,7 +1,7 @@
 //! Strategy 1 broker targets and optional staged exits. Opening plans are immutable. Each reviewed
 //! batch only applies to positions with no opening plan.
 mod native;
-pub(super) mod repair;
+pub(crate) mod repair;
 pub(super) mod reviewed;
 use super::*;
 use jiaoyi_core::settings::{Scope, Snapshot};
@@ -20,7 +20,7 @@ pub(super) enum Targets {
     Staged { first: i64, last: i64, split: i64 },
 }
 
-pub(super) fn designated(account: i64, env: Environment) -> bool {
+pub(crate) fn designated(account: i64, env: Environment) -> bool {
     matches!(
         (env, account),
         (Environment::Live, gate::reviewed::LIVE_ACCOUNT) | (Environment::Demo, demo::ACCOUNT)
@@ -127,6 +127,63 @@ impl Targets {
             .ok_or("S1 target outside positive price range")?;
         Ok(plan)
     }
+}
+
+// Only the opening actor computes this, on completed daily levels already
+// used by S1. No new IO, no change to a recorded plan or an owner opt-out.
+// The existing configured distances remain floors. Use at most the smaller
+// of one ATR and the gap between the two legs. Preserve the split ratio.
+pub(super) fn adaptive_split(
+    base: Plan,
+    levels: &Levels,
+    side: Side,
+    quote: Option<(f64, f64)>,
+) -> Option<Plan> {
+    base.partial?;
+    let (bid, ask) = quote?;
+    if levels.side != Some(side)
+        || bid > ask
+        || !(0..=5).contains(&base.digits)
+        || ![bid, ask, levels.atr, levels.ema_fast, levels.ema_slow]
+            .iter()
+            .all(|x| x.is_finite() && *x > 0.)
+    {
+        return None;
+    }
+    let separation = match side {
+        Side::Buy => levels.ema_fast - levels.ema_slow,
+        Side::Sell => levels.ema_slow - levels.ema_fast,
+    };
+    // Do not extend prices on a move smaller than the observed spread.
+    let tick = 10_i64.pow((5 - base.digits) as u32);
+    let room = base.broker_e5.checked_sub(base.first_e5)?;
+    let extra = (((separation - (ask - bid)).min(levels.atr) * 100_000.).floor() as i64).min(room);
+    if extra < tick || base.first_e5 <= 0 {
+        return None;
+    }
+    let final_ticks = extra / tick;
+    let first_ticks = i64::try_from(
+        i128::from(final_ticks) * i128::from(base.first_e5) / i128::from(base.broker_e5),
+    )
+    .ok()?;
+    if first_ticks == 0 {
+        return None;
+    }
+    let adjusted = Plan {
+        first_e5: base.first_e5.checked_add(first_ticks.checked_mul(tick)?)?,
+        broker_e5: base.broker_e5.checked_add(final_ticks.checked_mul(tick)?)?,
+        ..base
+    };
+    adjusted.prices(side, Some(if side == Side::Buy { ask } else { bid }))?;
+    Some(adjusted)
+}
+
+pub(super) fn adaptive_account(account: i64, env: Environment, configured: Option<&str>) -> bool {
+    designated(account, env)
+        && configured.is_some_and(|list| {
+            list.split(',')
+                .any(|id| id.trim().parse::<i64>() == Ok(account))
+        })
 }
 
 impl Plan {
@@ -251,7 +308,7 @@ pub(super) async fn audit(
     for o in book.own.values_mut() {
         let sym = syms.get(&o.symbol_id);
         let plan = plans.get(&o.entry_key);
-        let mut detail = json!({"position_id":o.position_id,"open_entry_key":o.entry_key,
+        let mut detail = json!({"position_id":o.position_id,"symbol_id":o.symbol_id,"open_entry_key":o.entry_key,
             "side":o.side,"volume":o.volume,"entry":o.entry,"stop_loss":o.stop,
             "broker_tp":o.broker_tp,"plan":plan.and_then(|x|x.plan.as_ref())});
         let review = book
@@ -401,6 +458,26 @@ pub(super) async fn audit(
             "missing"
         };
         detail["target_status"] = json!(state);
+        detail["target_required"] = json!(
+            plan.is_some_and(|p| p.plan.is_some() || p.native.is_some())
+                || repair_enabled
+                || review.is_some()
+        );
+        if detail["plan"]["partial"].is_i64() {
+            detail["tp2"] = detail["expected_broker_tp"].clone();
+            if let Some((first, terminal)) = serde_json::from_value::<Plan>(
+                detail["plan"]["adaptive_split"]["candidate"].clone(),
+            )
+            .ok()
+            .and_then(|p| p.prices(o.side, o.entry))
+            {
+                detail["adaptive_comparison"] = json!({"tp1":first,"tp2":terminal,"applied":detail["plan"]["adaptive_split"]["applied"]});
+            }
+        }
+        if detail["plan"].is_null() && review.is_none() && detail["expected_broker_tp"].is_number()
+        {
+            detail["tp1"] = detail["expected_broker_tp"].clone();
+        }
         let native = detail["native_status"]
             .as_str()
             .filter(|s| *s != "no_native_intent" && *s != state)
@@ -459,6 +536,7 @@ fn evaluate(
         return "single_tp1_verified";
     };
     if attempted {
+        detail["tp1_attempted"] = json!(true);
         return "tp2_verified_tp1_intent_recorded";
     }
     if o.volume != plan.volume {
@@ -678,6 +756,53 @@ mod tests {
         last: 100,
         split: 50,
     };
+
+    #[test]
+    fn adaptive_splits_are_account_scoped_bounded_and_never_create_a_leg() {
+        let live = gate::reviewed::LIVE_ACCOUNT;
+        assert!(!adaptive_account(live, Environment::Live, None));
+        assert!(!adaptive_account(live, Environment::Live, Some("*")));
+        assert!(!adaptive_account(
+            live,
+            Environment::Demo,
+            Some(&live.to_string())
+        ));
+        assert!(!adaptive_account(123, Environment::Live, Some("123")));
+        assert!(adaptive_account(
+            live,
+            Environment::Live,
+            Some(&live.to_string())
+        ));
+        for side in [Side::Buy, Side::Sell] {
+            let levels = Levels {
+                last_completed: Utc::now().date_naive(),
+                side: Some(side),
+                level: 100.,
+                atr: 0.1,
+                ema_fast: if side == Side::Buy { 101. } else { 99. },
+                ema_slow: 100.,
+            };
+            let base = EXAMPLE.plan(10000, 500000, LOT, side, Some(100.)).unwrap();
+            let quote = Some((100., 100.01));
+            let p = adaptive_split(base, &levels, side, quote).unwrap();
+            assert_eq!((p.volume, p.partial), (base.volume, base.partial));
+            assert_eq!((p.first_e5, p.broker_e5), (7500, 15000));
+            assert_eq!(adaptive_split(base, &levels, side, None), None);
+            assert_eq!(
+                adaptive_split(base, &levels, side, Some((101., 100.))),
+                None
+            );
+            let single = Targets::Automatic
+                .plan(10000, 500000, LOT, side, Some(100.))
+                .unwrap();
+            assert_eq!(adaptive_split(single, &levels, side, quote), None);
+            let weak = Levels {
+                ema_fast: 100.,
+                ..levels
+            };
+            assert_eq!(adaptive_split(base, &weak, side, quote), None);
+        }
+    }
 
     #[test]
     fn automatic_targets_are_scoped_and_use_the_actual_fx_fill() {
