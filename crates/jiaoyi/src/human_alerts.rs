@@ -186,7 +186,12 @@ impl Alert {
             }
             reason => reason,
         };
-        let title = if self.symbol == MARGIN_SCOPE {
+        let title = if let Some(scope) = self.symbol.strip_prefix("protection/") {
+            format!(
+                "Live {} protection alert - position {}",
+                self.strategy, scope
+            )
+        } else if self.symbol == MARGIN_SCOPE {
             format!(
                 "Live {} entries blocked by the account-wide margin check",
                 self.strategy
@@ -325,6 +330,22 @@ mod tests {
         let message = alert.message();
         assert!(message.contains("Live S3 entries blocked by the account-wide margin check"));
         assert!(message.contains("no verified stop loss"));
+    }
+
+    #[test]
+    fn protection_alerts_do_not_claim_entry_was_blocked() {
+        let alert = Alert {
+            id: 1,
+            account_id: 3,
+            strategy: "S1".into(),
+            symbol: "protection/27/TP".into(),
+            reason: "Missing broker target".into(),
+            observed_at: Utc::now(),
+        };
+        assert!(alert
+            .message()
+            .contains("Live S1 protection alert - position 27/TP"));
+        assert!(!alert.message().contains("blocked"));
     }
 
     #[test]

@@ -94,7 +94,7 @@ async fn owner_setup_assessments(
     }
     let accounts: Vec<i64> = s.allowed_accounts.iter().copied().collect();
     let mut report = crate::setup_assessment::report(&accounts, true);
-    crate::owner_assessments::attach_tp1(&mut report, &s.trading_loops);
+    crate::owner_assessments::attach_protection(&mut report, &s.trading_loops, &s.strategy3_loops);
     crate::owner_assessments::private_response(Json(report).into_response())
 }
 
@@ -108,7 +108,7 @@ async fn owner_setup_page(
     }
     let accounts: Vec<i64> = s.allowed_accounts.iter().copied().collect();
     let mut report = crate::setup_assessment::report(&accounts, true);
-    crate::owner_assessments::attach_tp1(&mut report, &s.trading_loops);
+    crate::owner_assessments::attach_protection(&mut report, &s.trading_loops, &s.strategy3_loops);
     crate::owner_assessments::private_response(
         Html(crate::owner_assessments::page(&report)).into_response(),
     )
@@ -143,7 +143,7 @@ async fn owner_live_positions(
     }
     let accounts: Vec<i64> = s.allowed_accounts.iter().copied().collect();
     let mut report = crate::setup_assessment::report(&accounts, true);
-    crate::owner_assessments::attach_tp1(&mut report, &s.trading_loops);
+    crate::owner_assessments::attach_protection(&mut report, &s.trading_loops, &s.strategy3_loops);
     crate::owner_assessments::private_response(
         Json(crate::owner_assessments::live_positions(&report)).into_response(),
     )
@@ -334,7 +334,11 @@ async fn status_page(
     let accounts: Vec<i64> = s.allowed_accounts.iter().copied().collect();
     let mut positions = crate::setup_assessment::report(&accounts, owner);
     if owner {
-        crate::owner_assessments::attach_tp1(&mut positions, &s.trading_loops);
+        crate::owner_assessments::attach_protection(
+            &mut positions,
+            &s.trading_loops,
+            &s.strategy3_loops,
+        );
     }
     let recorders = s.recorders.lock().unwrap().clone();
     let loops = s.trading_loops.lock().unwrap().clone();

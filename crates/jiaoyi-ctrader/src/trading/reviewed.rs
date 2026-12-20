@@ -270,6 +270,46 @@ impl Protection {
 }
 
 impl Ticket {
+    /// A cancelled order can carry a rejected LP deal. Isolate it only
+    /// when complete broker history independently proves zero execution.
+    /// Every other deal must still pass the original opening-only proof.
+    pub fn after_rejected_deal(
+        &self,
+        order_id: i64,
+        deal_id: i64,
+        symbol_id: i64,
+        orders: &pb::ProtoOaOrderListByPositionIdRes,
+        deals: &pb::ProtoOaDealListByPositionIdRes,
+    ) -> Option<Self> {
+        let mut matching = deals.deal.iter().filter(|d| d.deal_id == deal_id);
+        let d = matching.next()?;
+        if deal_id <= 0
+            || matching.next().is_some()
+            || d.order_id != order_id
+            || d.position_id != self.position()
+            || d.symbol_id != symbol_id
+            || d.trade_side != pb::ProtoOaTradeSide::Buy as i32
+            || d.volume != self.0.volume
+            || d.filled_volume != 0
+            || d.execution_price.is_some_and(|p| p != 0.)
+            || d.close_position_detail.is_some()
+            || !matches!(
+                pb::ProtoOaDealStatus::try_from(d.deal_status),
+                Ok(pb::ProtoOaDealStatus::Rejected | pb::ProtoOaDealStatus::InternallyRejected)
+            )
+            || !orders.order.iter().any(|o| {
+                o.order_id == order_id
+                    && o.order_type == pb::ProtoOaOrderType::Market as i32
+                    && o.is_stop_out != Some(true)
+            })
+        {
+            return None;
+        }
+        let mut rest = deals.clone();
+        rest.deal.retain(|x| x.deal_id != deal_id);
+        self.after_zero_fill_cancel(order_id, symbol_id, orders, &rest)
+    }
+
     /// One replacement only for the sealed Live ETH short. A cancellation
     /// can follow a partial fill. Match the original broker order and require
     /// complete, consistent order and deal evidence for the same position.

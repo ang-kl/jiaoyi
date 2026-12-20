@@ -116,7 +116,11 @@ impl NativeTarget {
     pub fn restore(plan: OpeningTarget, min_points: u32) -> Option<Self> {
         let l = plan.limits;
         if !matches!(plan.account_id, super::ACCOUNT | super::LIVE_ACCOUNT)
-            || !plan.open_key.starts_with("s1:")
+            || !(plan.open_key.starts_with("s1:")
+                || ["s3", "s3:orb1"].iter().any(|prefix| {
+                    plan.open_key
+                        .starts_with(&format!("{prefix}:{}:{}:", plan.account_id, plan.symbol_id))
+                }))
             || plan.position_id <= 0
             || plan.symbol_id <= 0
             || !(0..=5).contains(&l.digits)
@@ -182,7 +186,12 @@ impl NativeTarget {
                     && a.side == t.side
                     && t.side == g.side
                     && t.position_id == p.position_id
-                    && p.trade_data.label.as_deref() == Some("jiaoyi-s1")
+                    && p.trade_data.label.as_deref()
+                        == Some(if t.open_key.starts_with("s3:") {
+                            "jiaoyi-s3"
+                        } else {
+                            "jiaoyi-s1"
+                        })
                     && a.remaining_volume == t.volume
                     && p.price == Some(t.entry)
                     && p.stop_loss == Some(t.stop)
@@ -207,7 +216,11 @@ impl NativeTarget {
             Source::Reviewed(p) => &p.open_key,
             Source::Opening(t) => &t.open_key,
         };
-        format!("s1-native-tp:{open_key}")
+        if open_key.starts_with("s3:") {
+            format!("s3-native-tp:{open_key}")
+        } else {
+            format!("s1-native-tp:{open_key}")
+        }
     }
 
     // An SLTP amendment replaces both sides. A linked order can reflect a

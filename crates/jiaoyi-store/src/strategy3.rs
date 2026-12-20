@@ -164,13 +164,23 @@ pub struct OpenPlan {
     pub position_id: i64,
     pub detail: Value,
     pub fill_price: Option<f64>,
+    pub repair: Option<TerminalRepair>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalRepair {
+    pub position_id: Option<i64>,
+    pub stop: Option<f64>,
+    pub target: Option<f64>,
 }
 
 /// The plans of the account's filled Strategy 3 opens, by position.
 pub async fn open_plans(pool: &PgPool, account_id: i64) -> Result<Vec<OpenPlan>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT o.entry_key, f.position_id, o.detail, f.fill_price
-         FROM strategy3_orders o JOIN strategy3_fills f ON f.entry_key = o.entry_key
+        "SELECT o.entry_key, f.position_id, o.detail, f.fill_price, r.entry_key IS NOT NULL AS attempted,
+                r.position_id AS repair_pid, r.stop_price, r.take_profit
+         FROM strategy3_orders o JOIN strategy3_fills f ON f.entry_key = o.entry_key AND f.account_id=o.account_id
+         LEFT JOIN trading_intents r ON r.account_id=o.account_id AND r.entry_key='s3-native-tp:'||o.entry_key
          WHERE o.account_id = $1 AND o.kind = 'open' AND f.position_id IS NOT NULL
          ORDER BY f.id",
     )
@@ -180,6 +190,11 @@ pub async fn open_plans(pool: &PgPool, account_id: i64) -> Result<Vec<OpenPlan>,
     Ok(rows
         .into_iter()
         .map(|r| OpenPlan {
+            repair: r.get::<bool, _>("attempted").then(|| TerminalRepair {
+                position_id: r.get("repair_pid"),
+                stop: r.get("stop_price"),
+                target: r.get("take_profit"),
+            }),
             entry_key: r.get("entry_key"),
             position_id: r.get("position_id"),
             detail: r.get("detail"),

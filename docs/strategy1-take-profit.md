@@ -89,10 +89,62 @@ An empty successful snapshot differs from a failed read. Check its timestamp.
    Confirm the actual TP and an equal or tighter stop from a fresh broker read.
    A timeout, refusal after persistence or subsequent removal requires review.
    Reconnects continue to audit these positions without resending the request.
-5. Manual, unproven and other-strategy positions are observation only for
-   this mechanism. Strategy 3 compares the fill and recorded pullback or
-   opening-range distance with the broker TP in `s3_protection`. A missing
-   or changed Strategy 3 TP needs separate review.
+5. S1 and S3 each manage only their own verified positions. Manual and
+   unproven positions remain observation only.
+
+### Strategy 3 and owner readback
+
+On the two designated accounts, S3 checks the broker on its regular
+interval or every 30 seconds, whichever is faster. A missing terminal
+on an intact current pullback or opening-range trade can be restored
+once, before the original exit deadline. The actor uses the recorded
+fill and the registered opening distance. It requires a single full
+fill with matching quantity, side and symbol, clear close history,
+an existing stop and a current, unambiguous broker book. Contract
+preparation runs outside the quote loop. Both the worker and the
+protected writer check the original evidence. No blind retry follows a
+persisted `s3-native-tp:<opening key>` intent. The S3 order uses the
+protection amendment kind `trail` with action `restore_missing_tp`.
+
+Confirm `repair_verified` from cTrader before treating the repair as
+successful. A replacement must preserve the exact stop and stop options.
+Readback accepts a subsequent tighter stop. A missing, weaker or changed
+protection stays visible for owner review. Neither strategy reconstructs
+a missing stop from current market prices.
+
+The authenticated owner views match account, opening key, position,
+symbol, side, price, remaining volume and both broker fields. They show
+the planned TP1 and any planned TP2 separately from the broker TP.
+The `protection` object in `/owner/setup-assessments` includes the
+observation timestamp, status, remaining broker volume in hundredths of
+a unit, alerts and available recovery evidence. Unmatched or stale
+observations cannot confirm a plan. Empty dashboards check for new
+positions every 30 seconds while visible and focused. This reads the
+observer cache. Live protection warnings use the existing configured
+owner notification channel, deduplicated by strategy, position and
+field. Both environments display warnings in the authenticated view.
+
+### Adaptive comparison for new S1 splits
+
+For new, legally splittable S1 entries on these accounts, the opening
+intent also records a comparison when the last completed daily EMA
+separation exceeds the observed spread. In price units, the extension
+is the smallest of the sign-aligned EMA separation less spread, ATR(20)
+and the configured gap between TP1 and TP2. Round down to whole ticks.
+Apply that extension to TP2 and scale TP1's extension by the original
+TP1/TP2 distance ratio. Both legs must gain at least one tick. The
+calculation reuses S1's completed daily bars and has no extra broker
+requests. This is an experimental comparison with no established
+performance advantage.
+
+By default the owner-configured split still trades at its original
+distances. The optional `JIAOYI_S1_ADAPTIVE_SPLIT_ACCOUNTS` list of
+comma-separated cTrader account IDs selects adjusted distances at
+session start. Only the two designated account and environment pairs
+are eligible. A missing input or an invalid extension retains the
+configured plan. The selected prices freeze at entry. The full-size 1R
+default, trailing-only option, historical tickets, existing positions,
+initial risk, volume and entry rules remain unchanged.
 
 ### Missing terminal after a planned partial exit (18811)
 
@@ -121,7 +173,7 @@ the latest observed state. Reconcile any disputed position in cTrader.
 - `single_tp1_verified` indicates a full-volume broker TP1.
 - `tp2_verified_tp1_armed` indicates a matching TP2 and an eligible software partial close.
 - `broker_target_missing` can queue a guarded repair. `s1_tp_repair_held` and `s1_native_tp_refused` explain failed checks. A mismatch leaves the existing broker TP intact.
-- `s1_native_tp_sent` means a request was made. Check for `native_full_tp_verified` or `native_final_tp_verified`. Review `native_tp_missing_after_intent` and `native_tp_or_stop_mismatch` against broker history before any further action.
+- `s1_native_tp_sent` means a request was made. Check for `native_full_tp_verified` or `native_final_tp_verified`. Review `native_tp_missing_after_intent`, `native_target_mismatch`, `native_stop_mismatch` and `native_stop_and_target_mismatch` against broker history before any further action. An equal or tighter stop passes independently of the TP.
 - A missing stop, changed volume or unverified terminal disarms software TP1.
 - `tp2_verified_tp1_intent_recorded` means a close intent exists. Confirm outcomes in `strategy1_fills` under `tp1` and reconcile any uncertainty with broker deals.
 
@@ -217,6 +269,13 @@ filled and unresolved requests. The audit exposes the underlying status
 in `close_receipt`. A submitted request remains uncertain until reconciled.
 
 Only the originally reviewed Live ETHUSD short can receive one replacement.
+A single deal reference on the cancellation can qualify for a separate
+history lookup when the raw broker message identifies a rejected market
+close with zero executed volume, no execution price and no closing fill.
+The complete broker histories must independently confirm that exact
+rejected deal and cancelled order. Multiple references, conflicting
+identities, truncated histories, any execution or a subsequent close
+intent keep recovery on hold.
 The original close must be the only close intent for that position. A
 correlated cancellation event, matching receipt with no fill and complete
 broker history must identify the same order with explicit zero executed

@@ -302,11 +302,11 @@ pub trait Ledger {
     ) -> impl Future<Output = Result<bool, String>> + Send;
     /// Require a second, independent read of the frozen terminal and competing
     /// actions. A generic ledger cannot opt into automatic TP repair.
-    fn confirm_s1_target(
+    fn confirm_opening_target(
         &self,
         _target: &reviewed::OpeningTarget,
     ) -> impl Future<Output = Result<(), String>> + Send {
-        async { Err("no S1 opening target evidence".into()) }
+        async { Err("no opening target evidence".into()) }
     }
     /// Current lifecycle authority. Historical ownership alone is insufficient.
     fn management_authority(
@@ -1380,10 +1380,10 @@ pub async fn send_s1_native<L: Ledger>(
     wait: Duration,
 ) -> Result<Sent, SendError> {
     let crate::entry_guard::Signal::S1Native(target) = &guard.signal else {
-        return refuse("missing S1 native target guard").map_err(Into::into);
+        return refuse("missing native target guard").map_err(Into::into);
     };
     if guard.account_id != session.account().id() || Some(guard.account_id) != target.account() {
-        return refuse("S1 native target account mismatch").map_err(Into::into);
+        return refuse("native target account mismatch").map_err(Into::into);
     }
     let trader = session.trader().await.map_err(|_| Refused {
         reason: "cannot verify broker login for native TP".into(),
@@ -1774,7 +1774,7 @@ async fn send_inner<L: Ledger>(
                     },
                 ) = guard
                 else {
-                    return refuse("missing S1 native target guard").map_err(Into::into);
+                    return refuse("missing native target guard").map_err(Into::into);
                 };
                 if g.account_id != account_id
                     || g.side != *side
@@ -1786,7 +1786,7 @@ async fn send_inner<L: Ledger>(
                     || rec.order.iter().any(|o| target.conflicts(o, &protection))
                 {
                     return refuse(
-                        "S1 native target ownership, size, protection or closing order changed",
+                        "native target ownership, size, protection or closing order changed",
                     )
                     .map_err(Into::into);
                 }
@@ -1798,7 +1798,7 @@ async fn send_inner<L: Ledger>(
                     })?;
                 if let Some(opening) = target.opening() {
                     ledger
-                        .confirm_s1_target(opening)
+                        .confirm_opening_target(opening)
                         .await
                         .map_err(|reason| Refused { reason })?;
                 }
@@ -2007,7 +2007,7 @@ async fn send_inner<L: Ledger>(
             entry_key: Some(entry_key.to_string()),
             payload_type: 0,
             kind: if matches!(cmd, Command::AttachS1Target {..}) {
-                "S1_NATIVE_TP_VALIDATED_BEFORE_SEND"
+                if entry_key.starts_with("s3-native-tp:") { "S3_NATIVE_TP_VALIDATED_BEFORE_SEND" } else { "S1_NATIVE_TP_VALIDATED_BEFORE_SEND" }
             } else if matches!(cmd, Command::Close { .. }) {
                 "TP1_VALIDATED_BEFORE_SEND"
             } else {

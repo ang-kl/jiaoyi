@@ -1,6 +1,6 @@
 // Browser observation only. No trading command or background worker is controlled here.
 export function createLiveUpdater({isActive, canPoll, fetchUpdate, applyUpdate, status, onPause = () => {},
-    setTimer = setTimeout, clearTimer = clearTimeout}) {
+    pollDelay = () => 5000, setTimer = setTimeout, clearTimer = clearTimeout}) {
   let timer = null;
   let flight = null;
   let generation = 0;
@@ -41,7 +41,7 @@ export function createLiveUpdater({isActive, canPoll, fetchUpdate, applyUpdate, 
       clearTimer(timeout);
       if (flight === current) flight = null;
       if (wanted && isActive() && canPoll() && timer === null) {
-        if (current.generation === generation) timer = setTimer(run, 5000);
+        if (current.generation === generation) timer = setTimer(run, pollDelay());
         else void run();
       }
     }
@@ -90,12 +90,16 @@ export function startOwnerPage(doc, win) {
   // permits at most two metadata reads, five seconds apart. The first may race
   // the observer's one-second publication. Unknown/closed windows never poll.
   const checkedWindows = new Map();
-  const canPoll = () => rows().some(row => {
+  const openWindow = () => rows().some(row => {
     const window = row.dataset.marketOpenUntil;
     const until = Date.parse(window);
     const checked = checkedWindows.get(row.dataset.positionKey);
     return Number.isFinite(until) && (until > Date.now() || checked?.window !== window || checked.attempts < 2);
   });
+  // Inventory discovery reads the authenticated observer cache, never
+  // the broker. Empty accounts have no row to advertise an open window.
+  const discovery = () => !rows().length || !!doc.querySelector?.('[data-empty-position]');
+  const canPoll = () => openWindow() || discovery();
   let expiryTimer = null;
   const clearExpiry = () => { if (expiryTimer !== null) win.clearTimeout(expiryTimer); expiryTimer = null; };
   function hideTarget(row) {
@@ -142,7 +146,12 @@ export function startOwnerPage(doc, win) {
   }
   const updater = createLiveUpdater({
     isActive, canPoll,
-    status: message => { label.textContent = message; },
+    pollDelay: () => openWindow() ? 5000 : 30000,
+    status: message => {
+      label.textContent = !openWindow() && discovery() && message.startsWith('Waiting for fresh evidence')
+        ? 'Checking for new positions every 30 seconds while active. See snapshot times below.'
+        : message;
+    },
     onPause: () => {
       clearExpiry();
       for (const row of rows()) pauseRow(row, row.classList.contains('position-live') ? 'Snapshot — updates paused' : null);
@@ -175,6 +184,10 @@ export function startOwnerPage(doc, win) {
         const complete = account.evidence_complete === true && Array.isArray(account.position_ids);
         const present = new Set((Array.isArray(account.position_ids) ? account.position_ids : []).map(id => prefix + id));
         const accountRows = doc.getElementById('positions-' + account.account_id);
+        const summary = doc.getElementById('book-' + account.account_id);
+        if (summary) summary.textContent = complete
+          ? 'Verified snapshot · ' + present.size + ' open positions · Book ' + account.book_at + ' · Assessed ' + account.assessed_at
+          : 'Snapshot unavailable · previous rows are unverified';
         if (complete) {
           for (const [key, row] of current) {
             // A complete broker book can confirm closure even when the old
@@ -222,6 +235,11 @@ export function startOwnerPage(doc, win) {
           const note = fresh.querySelector('[data-update-status]');
           if (note) note.textContent = 'Updated';
           updated += 1;
+        }
+        if (complete && present.size && accountRows?.dataset.positionLayout === 'cards'
+            && !accountRows.querySelector('[data-position-key]')) {
+          const empty = accountRows.querySelector('[data-empty-position]');
+          if (empty) empty.textContent = 'Position detected. Recheck for the full broker snapshot while prices are unavailable.';
         }
         if (complete && account.position_ids.length === 0 && accountRows?.dataset.positionLayout === 'cards'
             && !accountRows.querySelector('[data-position-key]') && !accountRows.querySelector('[data-empty-position]')) {
