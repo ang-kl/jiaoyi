@@ -173,7 +173,7 @@ the latest observed state. Reconcile any disputed position in cTrader.
 - `single_tp1_verified` indicates a full-volume broker TP1.
 - `tp2_verified_tp1_armed` indicates a matching TP2 and an eligible software partial close.
 - `broker_target_missing` can queue a guarded repair. `s1_tp_repair_held` and `s1_native_tp_refused` explain failed checks. A mismatch leaves the existing broker TP intact.
-- `s1_native_tp_sent` means a request was made. Check for `native_full_tp_verified` or `native_final_tp_verified`. Review `native_tp_missing_after_intent` and `native_tp_or_stop_mismatch` against broker history before any further action.
+- `s1_native_tp_sent` means a request was made. Check for `native_full_tp_verified` or `native_final_tp_verified`. Review `native_tp_missing_after_intent`, `native_target_mismatch`, `native_stop_mismatch` and `native_stop_and_target_mismatch` against broker history before any further action. An equal or tighter stop passes independently of the TP.
 - A missing stop, changed volume or unverified terminal disarms software TP1.
 - `tp2_verified_tp1_intent_recorded` means a close intent exists. Confirm outcomes in `strategy1_fills` under `tp1` and reconcile any uncertainty with broker deals.
 

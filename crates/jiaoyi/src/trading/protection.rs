@@ -9,11 +9,17 @@ fn issues(row: &Value) -> [(&'static str, bool, &'static str); 2] {
         .as_f64()
         .zip(row["broker_tp"].as_f64())
         .is_some_and(|(a, b)| (a - b).abs() > 1e-8);
-    let status = row["target_status"].as_str();
+    let status = row["native_status"]
+        .as_str()
+        .or_else(|| row["target_status"].as_str());
     let sl_alert = !valid(&row["stop_loss"])
         || matches!(
             status,
-            Some("repair_stop_unverified" | "native_tp_or_stop_mismatch")
+            Some(
+                "repair_stop_unverified"
+                    | "native_stop_mismatch"
+                    | "native_stop_and_target_mismatch"
+            )
         );
     let tp_alert = (missing && row["target_required"] == true)
         || mismatch
@@ -23,7 +29,8 @@ fn issues(row: &Value) -> [(&'static str, bool, &'static str); 2] {
             Some(
                 "repair_identity_unverified"
                     | "repair_target_unverified"
-                    | "native_tp_or_stop_mismatch"
+                    | "native_target_mismatch"
+                    | "native_stop_and_target_mismatch"
                     | "native_tp_identity_unverified"
             )
         );
@@ -79,6 +86,14 @@ mod tests {
     use super::*;
     #[test]
     fn separate_stop_target_and_review_alerts_respect_opt_out() {
+        for (status, expected) in [
+            ("native_stop_mismatch", [true, false]),
+            ("native_target_mismatch", [false, true]),
+            ("native_stop_and_target_mismatch", [true, true]),
+        ] {
+            let row = json!({"stop_loss":1.,"broker_tp":2.,"target_required":true,"native_status":status});
+            assert_eq!(issues(&row).map(|(_, active, _)| active), expected);
+        }
         let row = json!({"stop_loss":1.,"broker_tp":null,"target_required":false});
         let flags = |row: &Value| issues(row).map(|(_, active, _)| active);
         assert_eq!(flags(&row), [false, false]);

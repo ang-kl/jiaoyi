@@ -185,29 +185,31 @@ impl Record {
         if self.position != Some(o.position_id) || self.split.is_none() {
             return State::Hold("native_tp_identity_unverified");
         }
-        if o.broker_tp.is_none() {
-            return if self.refused {
-                State::Declined
-            } else {
-                State::Hold("native_tp_missing_after_intent")
-            };
+        if self.refused && o.broker_tp.is_none() {
+            return State::Declined;
         }
-        if !self
+        let target_ok = self
             .target
-            .is_some_and(|p| p.is_finite() && p > 0. && Some(p) == o.broker_tp)
-            || !self.stop.zip(o.stop).is_some_and(|(before, now)| {
-                before.is_finite()
-                    && now.is_finite()
-                    && before > 0.
-                    && now > 0.
-                    && if o.side == Side::Buy {
-                        now >= before
-                    } else {
-                        now <= before
-                    }
-            })
-        {
-            return State::Hold("native_tp_or_stop_mismatch");
+            .is_some_and(|p| p.is_finite() && p > 0. && Some(p) == o.broker_tp);
+        let stop_ok = self.stop.zip(o.stop).is_some_and(|(before, now)| {
+            before.is_finite()
+                && now.is_finite()
+                && before > 0.
+                && now > 0.
+                && if o.side == Side::Buy {
+                    now >= before
+                } else {
+                    now <= before
+                }
+        });
+        match (stop_ok, target_ok) {
+            (false, false) => return State::Hold("native_stop_and_target_mismatch"),
+            (false, true) => return State::Hold("native_stop_mismatch"),
+            (true, false) if o.broker_tp.is_none() => {
+                return State::Hold("native_tp_missing_after_intent");
+            }
+            (true, false) => return State::Hold("native_target_mismatch"),
+            (true, true) => {}
         }
         if self.refused {
             return State::Hold("existing_broker_target");
@@ -463,18 +465,22 @@ mod tests {
         o.stop = Some(99.5);
         assert_eq!(record(2).inspect(&o), State::Split);
         o.side = Side::Sell;
-        assert!(matches!(record(2).inspect(&o), State::Hold(_)));
+        assert_eq!(record(2).inspect(&o), State::Hold("native_stop_mismatch"));
+        o.stop = Some(98.5);
+        assert_eq!(record(2).inspect(&o), State::Split);
         o.side = Side::Buy;
-        for (position, stop, tp) in [
-            (77, Some(98.), 106.),
-            (77, None, 106.),
-            (77, Some(99.), 107.),
-            (78, Some(99.), 106.),
+        for (position, stop, tp, reason) in [
+            (77, Some(98.), 106., "native_stop_mismatch"),
+            (77, None, 106., "native_stop_mismatch"),
+            (77, Some(99.), 107., "native_target_mismatch"),
+            (77, Some(99.5), 107., "native_target_mismatch"),
+            (77, Some(98.), 107., "native_stop_and_target_mismatch"),
+            (78, Some(99.), 106., "native_tp_identity_unverified"),
         ] {
             o.position_id = position;
             o.stop = stop;
             o.broker_tp = Some(tp);
-            assert!(matches!(record(2).inspect(&o), State::Hold(_)));
+            assert_eq!(record(2).inspect(&o), State::Hold(reason));
         }
     }
 }
